@@ -776,6 +776,16 @@ def test_second_reference_candle_enters_at_0925_and_uses_tp30():
     assert ctx.exits[0][2].lower() in ("target", "tp")
 
 
+def test_0925_starts_both_sides_armed_even_when_0924_closes_on_boundary():
+    strategy, ctx = make_replay()
+    rows = reference_minutes()
+    rows[-1] = candle("09:24", 97, 103, 95, 95)
+
+    replay(strategy, *rows, candle("09:25", 100, 112, 99, 111))
+
+    assert [(side, price) for side, price, *_ in ctx.entries] == [("BUY", 110)]
+
+
 def test_incomplete_second_reference_candle_fails_closed():
     strategy, _ = make_replay()
     incomplete = [row for row in reference_minutes() if row.start != at("09:21")]
@@ -814,9 +824,10 @@ def test_reentry_requires_completed_return_and_never_occurs_on_exit_minute():
         strategy,
         *reference_minutes(),
         candle("09:25", 100, 112, 99, 111),   # long at 110
-        candle("09:26", 111, 112, 104, 106),  # stop; no same-minute re-entry
+        candle("09:26", 111, 114, 104, 113),  # stop; outside close disarms both
         candle("09:27", 111, 114, 110.5, 113),  # still outside, so not re-armed
-        candle("09:28", 108, 109, 101, 105),  # completed wholly below high: re-arm
+        # Both wicks are outside, but the strict inside close arms both for 09:29.
+        candle("09:28", 108, 114, 94, 105),
         candle("09:29", 105, 112, 103, 111),  # fresh cross
     )
 
@@ -825,6 +836,24 @@ def test_reentry_requires_completed_return_and_never_occurs_on_exit_minute():
         ("BUY", 110),
     ]
     assert [opened.strftime("%H:%M") for _, _, opened, _ in ctx.entries] == ["09:25", "09:29"]
+
+
+def test_exit_minute_inside_close_allows_reentry_next_minute_but_not_same_minute():
+    strategy, ctx = make_replay()
+    replay(
+        strategy,
+        *reference_minutes(),
+        candle("09:25", 100, 112, 99, 106),  # long at 110; inside close arms 09:26
+        # Starts armed, stops the old trade, then crosses the high; same-minute re-entry is barred.
+        candle("09:26", 106, 112, 104, 107),
+        candle("09:27", 112, 114, 108, 113),  # next-minute armed gap entry
+    )
+
+    assert [(side, price) for side, price, *_ in ctx.entries] == [
+        ("BUY", 110),
+        ("BUY", 112),
+    ]
+    assert [opened.strftime("%H:%M") for _, _, opened, _ in ctx.entries] == ["09:25", "09:27"]
 
 
 def test_1529_flattens_at_close_and_cannot_open_a_new_position():
@@ -861,6 +890,8 @@ def test_rules_and_deployment_describe_exact_option_execution():
     assert "09:20" in text and "09:24" in text and "09:25" in text and "15:29" in text
     assert ("0.50" in text or "0.5" in text) and "call" in text and "put" in text
     assert "30" in text and "5" in text
+    assert "reference low < close < reference high" in text
+    assert "equality" in text and "wicks" in text and "while a trade is open" in text
 
     deployment = next(
         item for item in DEPLOYMENTS if item.key == "nifty-second-candle-breakout-options"
@@ -1083,17 +1114,77 @@ def test_buffered_entry_path_applies_the_same_entry_minute_stop_as_tester():
 def test_live_rearms_from_completed_minute_while_position_is_open():
     strategy, ctx = make_live()
     prime_live_trade(strategy, ctx, minute="09:59")
-    strategy.long_armed = False
+    strategy.long_armed = strategy.short_armed = False
     strategy._last_completed_minute = at("09:59")
     strategy._observed_minute = at("10:00")
     strategy._last_tick_at = at("10:00").replace(second=59)
-    ctx.history_candles = [candle("10:00", 108, 109, 106, 108)]
+    # Wick above the reference high is ignored; the position remains open and its close arms both.
+    ctx.history_candles = [candle("10:00", 108, 114, 106, 108)]
 
     asyncio.run(strategy.on_tick(Tick(ctx.symbol, 108.0, at("10:01"))))
 
     assert ctx.position == 65
-    assert strategy.long_armed
+    assert strategy.long_armed and strategy.short_armed
     assert strategy._last_completed_minute == at("10:00")
+
+
+def test_live_exit_minute_inside_close_allows_next_minute_gap_entry():
+    strategy, ctx = make_live()
+    prime_live_trade(strategy, ctx, minute="09:59")
+    strategy._entry_filled_minute = at("09:59")
+    ctx.history_candles = [candle("10:00", 111, 112, 104, 106)]
+
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 112.0, at("10:01"))))
+
+    assert len(ctx.exit_calls) == 1
+    assert strategy._last_exit_minute == at("10:00")
+    assert live_entry(ctx) == ("BUY", 112.0)
+    assert strategy._entry_minute == at("10:01")
+
+
+@pytest.mark.parametrize(
+    ("close", "expected_armed"),
+    [
+        (105.0, True),
+        (110.0, False),
+        (95.0, False),
+        (111.0, False),
+        (94.0, False),
+    ],
+)
+def test_live_completed_close_strictly_sets_both_sides_and_ignores_wicks(
+    close, expected_armed,
+):
+    strategy, ctx = make_live()
+    strategy.day = DAY
+    strategy.reference_high = 110.0
+    strategy.reference_low = 95.0
+    strategy.long_armed = not expected_armed
+    strategy.short_armed = expected_armed
+    strategy._last_completed_minute = at("09:59")
+    ctx.history_candles = [candle("10:00", 100, 115, 90, close)]
+
+    assert asyncio.run(strategy._sync_completed_minutes(at("10:01").replace(second=5)))
+
+    assert strategy.long_armed is expected_armed
+    assert strategy.short_armed is expected_armed
+
+
+def test_live_history_catchup_uses_latest_completed_close_for_both_sides():
+    strategy, ctx = make_live()
+    strategy.day = DAY
+    strategy.reference_high = 110.0
+    strategy.reference_low = 95.0
+    strategy._last_completed_minute = at("09:59")
+    ctx.history_candles = [
+        candle("10:00", 100, 115, 90, 105),  # inside: arm both
+        candle("10:01", 105, 116, 94, 110),  # equality: disarm both
+    ]
+
+    assert asyncio.run(strategy._sync_completed_minutes(at("10:02").replace(second=5)))
+
+    assert not strategy.long_armed and not strategy.short_armed
+    assert strategy._last_completed_minute == at("10:01")
 
 
 def test_reconnect_applies_older_completed_stop_before_current_target_tick():
@@ -1384,6 +1475,42 @@ def test_mid_minute_cold_start_suppresses_entry_until_next_minute():
     assert strategy._entry_minute == at("10:01")
 
 
+@pytest.mark.parametrize(
+    ("long_armed", "short_armed"),
+    [
+        (True, False),
+        ("false", "false"),
+        (None, None),
+    ],
+)
+def test_invalid_v5_armed_checkpoint_is_rejected_without_partial_restore(
+    long_armed, short_armed,
+):
+    params = NiftySecondCandleBreakoutOptions.Params()
+    ctx = LiveStrategyCtx()
+    ctx.strategy_state = {
+        "version": NiftySecondCandleBreakoutOptions.checkpoint_version,
+        "strategy": NiftySecondCandleBreakoutOptions.name,
+        "bar_seconds": 60,
+        "params": params.model_dump(mode="json"),
+        "day": DAY.isoformat(),
+        "reference_high": 110.0,
+        "reference_low": 95.0,
+        "long_armed": long_armed,
+        "short_armed": short_armed,
+        "direction": 0,
+        "entry_pending_direction": 0,
+    }
+
+    strategy = NiftySecondCandleBreakoutOptions(params, ctx, 60)
+    asyncio.run(strategy.on_start())
+
+    assert strategy.day is None
+    assert strategy.reference_high is None and strategy.reference_low is None
+    assert strategy.long_armed and strategy.short_armed
+    assert strategy._last_checkpoint is None
+
+
 def test_pending_put_checkpoint_restores_selected_symbol_and_short_direction():
     put_symbol = "NSE:NIFTY011225000PE"
     params = NiftySecondCandleBreakoutOptions.Params()
@@ -1413,7 +1540,7 @@ def test_pending_put_checkpoint_restores_selected_symbol_and_short_direction():
         "day": DAY.isoformat(),
         "reference_high": 110.0,
         "reference_low": 95.0,
-        "long_armed": True,
+        "long_armed": False,
         "short_armed": False,
         "last_completed_minute": at("09:59").isoformat(),
         "direction": -1,
