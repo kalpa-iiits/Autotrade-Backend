@@ -8,7 +8,7 @@ from datetime import date, timedelta
 import pytest
 
 from app.brokers import MissingCredentials, OrderError
-from app.brokers.base import immediate_order_listener
+from app.brokers.base import Depth, immediate_order_listener
 from app.brokers.fyers import FyersBroker, parse_option_greeks
 from tests.conftest import AUTH, TOKEN
 from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Side
@@ -261,6 +261,7 @@ def test_socket_order_bookkeeping_does_not_block_ticks_and_stays_ordered():
         broker.on_order_update(persist_in_order)
         broker.on_tick(on_tick)
         await broker.start()
+        await broker.subscribe(["NSE:SBIN-EQ"])
         data_sock, order_sock = FakeSocket.instances
 
         def update(oid, status):
@@ -448,6 +449,7 @@ def test_ticks_subscriptions_and_account_data():
         broker.on_tick(on_tick)
         await broker.start()
         data_sock = FakeSocket.instances[0]
+        assert data_sock.kwargs["litemode"] is False
 
         await broker.subscribe(["NSE:SBIN-EQ"])
         await broker.subscribe(["NSE:SBIN-EQ"])  # already subscribed: no second call
@@ -466,6 +468,188 @@ def test_ticks_subscriptions_and_account_data():
         positions = await broker.get_positions()
         assert [(p.symbol, p.quantity) for p in positions] == [("NSE:SBIN-EQ", 10)]
         assert (await broker.get_funds())["cash"] == 42000.0
+
+    asyncio.run(run())
+
+
+def test_fresh_full_mode_bbo_serves_depth_without_rest():
+    async def run():
+        broker, model = make_broker()
+
+        def unexpected_depth(_data):
+            raise AssertionError("fresh streamed BBO should avoid a depth REST request")
+
+        model.depth = unexpected_depth
+        await broker.start()
+        await broker.subscribe(["NSE:SBIN-EQ"])
+        data_sock = FakeSocket.instances[0]
+        data_sock.push("on_message", {
+            "symbol": "NSE:SBIN-EQ", "ltp": 800.0,
+            "bid_price": 799.5, "ask_price": 800.5, "type": "sf",
+        })
+        await asyncio.wait_for(broker._events.join(), timeout=0.2)
+
+        assert await broker.get_depth("NSE:SBIN-EQ") == Depth(bid=799.5, ask=800.5)
+
+        data_sock.push("on_message", {
+            "symbol": "NSE:SBIN-EQ", "ltp": 799.5,
+            "bid_price": 799.25, "ask_price": 0, "type": "sf",
+        })
+        await asyncio.wait_for(broker._events.join(), timeout=0.2)
+        assert await broker.get_depth("NSE:SBIN-EQ") == Depth(bid=799.25, ask=0)
+
+    asyncio.run(run())
+
+
+def test_stale_or_missing_streamed_bbo_falls_back_to_rest(monkeypatch):
+    import app.brokers.fyers as fyers_module
+
+    now = [100.0]
+    monkeypatch.setattr(fyers_module, "monotonic", lambda: now[0])
+
+    async def run():
+        broker, model = make_broker()
+        calls = []
+        original_depth = model.depth
+
+        def counted_depth(data):
+            calls.append(data)
+            return original_depth(data)
+
+        model.depth = counted_depth
+        await broker.start()
+        await broker.subscribe(["NSE:SBIN-EQ"])
+        data_sock = FakeSocket.instances[0]
+        data_sock.push("on_message", {
+            "symbol": "NSE:SBIN-EQ", "ltp": 800.0,
+            "bid_price": 799.5, "ask_price": 800.5, "type": "sf",
+        })
+        await asyncio.wait_for(broker._events.join(), timeout=0.2)
+
+        now[0] += fyers_module.LIVE_BBO_MAX_AGE + 0.001
+        assert await broker.get_depth("NSE:SBIN-EQ") == Depth(bid=799.5, ask=800.5)
+        assert await broker.get_depth("NSE:EMPTY-EQ") is None
+        assert calls == [
+            {"symbol": "NSE:SBIN-EQ", "ohlcv_flag": 1},
+            {"symbol": "NSE:EMPTY-EQ", "ohlcv_flag": 1},
+        ]
+
+    asyncio.run(run())
+
+
+def test_queued_pre_reconnect_market_update_is_discarded():
+    async def run():
+        broker, _ = make_broker()
+        ticks = []
+        blocked, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_event_pump():
+            blocked.set()
+            await release.wait()
+
+        async def on_tick(symbol, price):
+            ticks.append((symbol, price))
+
+        broker.on_tick(on_tick)
+        await broker.start()
+        await broker.subscribe(["NSE:SBIN-EQ"])
+        data_sock = FakeSocket.instances[0]
+        broker._schedule(hold_event_pump())
+        await blocked.wait()
+
+        data_sock.push("on_message", {
+            "symbol": "NSE:SBIN-EQ", "ltp": 800.0,
+            "bid_price": 799.5, "ask_price": 800.5, "type": "sf",
+        })
+        generation = broker._data_generation
+        reconnect = threading.Thread(target=data_sock.kwargs["on_connect"])
+        reconnect.start()
+        reconnect.join()
+        assert broker._data_generation == generation + 1
+
+        release.set()
+        await asyncio.wait_for(broker._events.join(), timeout=0.2)
+        assert ticks == []
+        assert "NSE:SBIN-EQ" not in broker._live_depth
+
+    asyncio.run(run())
+
+
+def test_queued_pre_unsubscribe_market_update_is_discarded():
+    async def run():
+        broker, _ = make_broker()
+        ticks = []
+        blocked, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_event_pump():
+            blocked.set()
+            await release.wait()
+
+        async def on_tick(symbol, price):
+            ticks.append((symbol, price))
+
+        broker.on_tick(on_tick)
+        await broker.start()
+        await broker.subscribe(["NSE:SBIN-EQ"])
+        data_sock = FakeSocket.instances[0]
+        broker._schedule(hold_event_pump())
+        await blocked.wait()
+
+        data_sock.push("on_message", {
+            "symbol": "NSE:SBIN-EQ", "ltp": 800.0,
+            "bid_price": 799.5, "ask_price": 800.5, "type": "sf",
+        })
+        await broker.unsubscribe(["NSE:SBIN-EQ"])
+        release.set()
+        await asyncio.wait_for(broker._events.join(), timeout=0.2)
+        assert ticks == []
+        assert "NSE:SBIN-EQ" not in broker._live_depth
+
+    asyncio.run(run())
+
+
+def test_queue_delay_drops_the_whole_stale_market_update(monkeypatch):
+    import app.brokers.fyers as fyers_module
+
+    now = [100.0]
+    monkeypatch.setattr(fyers_module, "monotonic", lambda: now[0])
+
+    async def run():
+        broker, model = make_broker()
+        ticks, rest_calls = [], []
+        blocked, release = asyncio.Event(), asyncio.Event()
+        original_depth = model.depth
+
+        async def hold_event_pump():
+            blocked.set()
+            await release.wait()
+
+        async def on_tick(symbol, price):
+            ticks.append((symbol, price))
+
+        def counted_depth(data):
+            rest_calls.append(data)
+            return original_depth(data)
+
+        model.depth = counted_depth
+        broker.on_tick(on_tick)
+        await broker.start()
+        await broker.subscribe(["NSE:SBIN-EQ"])
+        data_sock = FakeSocket.instances[0]
+        broker._schedule(hold_event_pump())
+        await blocked.wait()
+        data_sock.push("on_message", {
+            "symbol": "NSE:SBIN-EQ", "ltp": 800.0,
+            "bid_price": 799.5, "ask_price": 800.5, "type": "sf",
+        })
+
+        now[0] += fyers_module.LIVE_BBO_MAX_AGE + 0.001
+        release.set()
+        await asyncio.wait_for(broker._events.join(), timeout=0.2)
+        assert ticks == []
+        assert "NSE:SBIN-EQ" not in broker._live_depth
+        assert await broker.get_depth("NSE:SBIN-EQ") == Depth(bid=799.5, ask=800.5)
+        assert rest_calls == [{"symbol": "NSE:SBIN-EQ", "ohlcv_flag": 1}]
 
     asyncio.run(run())
 

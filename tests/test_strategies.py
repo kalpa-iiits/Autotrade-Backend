@@ -506,7 +506,87 @@ def test_fresh_option_chain_book_skips_redundant_entry_depth_request(options, mo
     assert "option-chain ask 200" in signals(quiet, inst["id"])[0]["message"]
 
 
-def test_fresh_streamed_option_price_skips_exit_depth_and_quote_requests(options, monkeypatch):
+def test_fresh_streamed_option_price_does_not_override_exit_best_bid(options, monkeypatch):
+    from app.brokers.paper import PaperBroker
+
+    quiet, inst = options()
+    SCRIPT.append(("buy", None, "entry", OPT))
+    tick(quiet)
+    runner = quiet.app.state.strategy_runner
+    runner.running[inst["id"]].strategy.low_latency_option_pricing = True
+    run(quiet, runner.on_tick, ACCOUNT, OPT, 260.0)
+    depth_calls = 0
+    original_depth = PaperBroker.get_depth
+
+    async def counted_depth(self, symbol):
+        nonlocal depth_calls
+        depth_calls += 1
+        return await original_depth(self, symbol)
+
+    async def unexpected_quotes(self, symbols):
+        raise AssertionError("best bid should avoid the LTP quote fallback")
+
+    monkeypatch.setattr(PaperBroker, "get_depth", counted_depth)
+    monkeypatch.setattr(PaperBroker, "get_quotes", unexpected_quotes)
+    SCRIPT.append(("sell", 1, "exit", OPT))
+    tick(quiet)
+
+    assert depth_calls == 1
+    assert option_orders(quiet)[1] == ("SELL", 199.0, "FILLED")
+    assert signals(quiet, inst["id"])[0]["message"] == "Limit 199.00 (bid 200)"
+
+
+def test_initial_exit_prefers_current_depth_over_fresh_option_chain_bid(options, monkeypatch):
+    from datetime import date
+
+    from app.brokers.base import OptionGreeks
+    from app.brokers.paper import PaperBroker
+
+    quiet, inst = options()
+    SCRIPT.append(("buy", None, "entry", OPT))
+    tick(quiet)
+    runner = quiet.app.state.strategy_runner
+    runner.running[inst["id"]].strategy.low_latency_option_pricing = True
+    runner._remember_option_books(ACCOUNT, [
+        OptionGreeks(
+            OPT, "CE", 25_000, date(2026, 12, 3), 0.5,
+            bid=260.0, ask=261.0,
+        ),
+    ])
+    BOOK["bid"] = 200.0
+
+    async def unexpected_quotes(self, symbols):
+        raise AssertionError("current best bid should avoid the LTP quote fallback")
+
+    monkeypatch.setattr(PaperBroker, "get_quotes", unexpected_quotes)
+    SCRIPT.append(("sell", 1, "exit", OPT))
+    tick(quiet)
+
+    assert option_orders(quiet)[1] == ("SELL", 199.0, "FILLED")
+    assert signals(quiet, inst["id"])[0]["message"] == "Limit 199.00 (bid 200)"
+
+
+def test_fresh_streamed_option_price_does_not_override_entry_best_ask(options, monkeypatch):
+    from app.brokers.paper import PaperBroker
+
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    runner.running[inst["id"]].strategy.low_latency_option_pricing = True
+    run(quiet, runner.on_tick, ACCOUNT, OPT, 150.0)
+
+    async def unexpected_quotes(self, symbols):
+        raise AssertionError("best ask should avoid the LTP quote fallback")
+
+    monkeypatch.setattr(PaperBroker, "get_quotes", unexpected_quotes)
+    SCRIPT.append(("buy", None, "entry", OPT))
+    tick(quiet)
+
+    assert option_orders(quiet) == [("BUY", 201.0, "FILLED")]
+    assert signals(quiet, inst["id"])[0]["message"] == "Limit 201.00 (ask 200)"
+
+
+def test_fresh_streamed_ltp_is_used_only_when_exit_bid_is_unavailable(options, monkeypatch):
+    from app.brokers.base import Depth
     from app.brokers.paper import PaperBroker
 
     quiet, inst = options()
@@ -516,13 +596,13 @@ def test_fresh_streamed_option_price_skips_exit_depth_and_quote_requests(options
     runner.running[inst["id"]].strategy.low_latency_option_pricing = True
     run(quiet, runner.on_tick, ACCOUNT, OPT, 200.0)
 
-    async def unexpected_depth(self, symbol):
-        raise AssertionError("fresh streamed option price should avoid depth")
+    async def no_bid(self, symbol):
+        return Depth(bid=0.0, ask=201.0)
 
     async def unexpected_quotes(self, symbols):
-        raise AssertionError("fresh streamed option price should avoid quote REST")
+        raise AssertionError("fresh streamed LTP should avoid a quote REST fallback")
 
-    monkeypatch.setattr(PaperBroker, "get_depth", unexpected_depth)
+    monkeypatch.setattr(PaperBroker, "get_depth", no_bid)
     monkeypatch.setattr(PaperBroker, "get_quotes", unexpected_quotes)
     SCRIPT.append(("sell", 1, "exit", OPT))
     tick(quiet)
@@ -667,6 +747,39 @@ def test_immediate_reprice_uses_fresh_depth_not_cached_entry_book(options, monke
 
     assert option_orders(quiet) == [("BUY", 200.0, "FILLED")]
     assert instance(quiet, inst["id"])["position"] == 1
+
+
+def test_immediate_exit_reprice_uses_stream_only_after_bid_is_missing(options, monkeypatch):
+    from app.brokers.base import Depth
+    from app.brokers.paper import PaperBroker
+
+    quiet, inst = options()
+    SCRIPT.append(("buy", None, "entry", OPT))
+    tick(quiet)
+    runner = quiet.app.state.strategy_runner
+    runner.running[inst["id"]].strategy.low_latency_option_pricing = True
+    run(quiet, runner.on_tick, ACCOUNT, OPT, 200.0)
+    depth_calls = 0
+
+    async def moving_depth(self, symbol):
+        nonlocal depth_calls
+        depth_calls += 1
+        # The initial exit is patient at the current bid. The immediate chase then sees
+        # that side empty and may use the sub-second stream instead of a quote REST call.
+        return Depth(bid=260.0 if depth_calls == 1 else 0.0, ask=261.0)
+
+    async def unexpected_quotes(self, symbols):
+        raise AssertionError("fresh stream should avoid quote REST after bid disappears")
+
+    monkeypatch.setattr(PaperBroker, "get_depth", moving_depth)
+    monkeypatch.setattr(PaperBroker, "get_quotes", unexpected_quotes)
+    SCRIPT.append(("sell", 1, "exit", OPT))
+    tick(quiet)
+    wait(quiet, 0.05)
+
+    assert depth_calls == 2
+    assert option_orders(quiet)[1] == ("SELL", 194.0, "FILLED")
+    assert instance(quiet, inst["id"])["position"] == 0
 
 
 def test_terminal_order_update_cancels_its_option_repricing_task(options, monkeypatch):

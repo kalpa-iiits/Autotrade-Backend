@@ -1082,6 +1082,7 @@ class StrategyRunner:
                         use_cache=bool(
                             inst.strategy and inst.strategy.low_latency_option_pricing
                         ),
+                        prefer_depth=closing,
                     )
                     if priced is None:
                         signal.outcome = "rejected"
@@ -1185,10 +1186,10 @@ class StrategyRunner:
             if bid > 0 or ask > 0:
                 self._option_books[(account_id, row.symbol)] = (observed, bid, ask)
 
-    def _cached_option_price(
+    def _cached_option_book_price(
         self, account_id: int, symbol: str, side: Side, buffer_pct: float,
     ) -> tuple[float, str] | None:
-        """Return a very recent broker-observed option price without another REST request."""
+        """Return a very recent broker-observed bid/ask without another REST request."""
         now = monotonic()
         cached = self._option_books.get((account_id, symbol))
         if cached is not None:
@@ -1201,7 +1202,13 @@ class StrategyRunner:
                     option_limit_price(best, side, buffer_pct),
                     f"option-chain {book_name} {best:g}; {age * 1000:.0f}ms old",
                 )
+        return None
 
+    def _cached_option_stream_price(
+        self, account_id: int, symbol: str, side: Side,
+    ) -> tuple[float, str] | None:
+        """Return a very recent streamed LTP only as a missing-book fallback."""
+        now = monotonic()
         streamed = self._stream_prices.get((account_id, symbol))
         if streamed is not None:
             observed, last = streamed
@@ -1267,7 +1274,8 @@ class StrategyRunner:
 
     async def _option_price(self, account_id: int, symbol: str, side: Side,
                             buffer_pct: float | None = None,
-                            use_cache: bool = True) -> tuple[float, str] | None:
+                            use_cache: bool = True,
+                            prefer_depth: bool = False) -> tuple[float, str] | None:
         """Option limit from best ask for a buy or best bid for a sell.
 
         LTP is queried only when the relevant market depth is unavailable, and is still used
@@ -1276,8 +1284,10 @@ class StrategyRunner:
         buffer_pct = (
             self.settings.option_limit_buffer_pct if buffer_pct is None else buffer_pct
         )
-        if use_cache:
-            if cached := self._cached_option_price(account_id, symbol, side, buffer_pct):
+        if use_cache and not prefer_depth:
+            if cached := self._cached_option_book_price(
+                account_id, symbol, side, buffer_pct,
+            ):
                 return cached
         depth = await self._depth(account_id, symbol)
         best = (depth.ask if side == Side.BUY else depth.bid) if depth else 0
@@ -1285,6 +1295,9 @@ class StrategyRunner:
             book_name = "ask" if side == Side.BUY else "bid"
             basis = f"{book_name} {best:g}"
             return option_limit_price(best, side, buffer_pct), basis
+        if use_cache:
+            if streamed := self._cached_option_stream_price(account_id, symbol, side):
+                return streamed
         last = await self._quote(account_id, symbol)
         if last:
             return option_limit_price(last, side, self.settings.option_ltp_buffer_pct), f"last {last:g}; no depth"
@@ -1311,7 +1324,9 @@ class StrategyRunner:
                     inst.account_id, signal.symbol, side, buffer_pct,
                     use_cache=bool(
                         inst.strategy and inst.strategy.low_latency_option_pricing
-                    )):
+                    ),
+                    prefer_depth=closing,
+            ):
                 order_type = OrderType.LIMIT
                 limit_price, basis = priced
                 if option_price_guard is not None and not closing:
@@ -1391,7 +1406,8 @@ class StrategyRunner:
                 buffer_pct = (cfg.option_exit_limit_buffer_pct if closing
                               else cfg.option_limit_buffer_pct)
                 priced = await self._option_price(
-                    inst.account_id, symbol, side, buffer_pct=buffer_pct, use_cache=False,
+                    inst.account_id, symbol, side, buffer_pct=buffer_pct,
+                    use_cache=True, prefer_depth=True,
                 )
                 target = priced[0] if priced else None
                 if not closing:

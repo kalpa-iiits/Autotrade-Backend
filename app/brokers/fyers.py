@@ -10,9 +10,11 @@ import asyncio
 import csv
 import io
 import logging
+import math
 import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -61,6 +63,9 @@ SOCKET_WATCHDOG_INTERVAL = 10.0  # seconds between liveness checks
 SOCKET_DOWN_CHECKS = 3  # ~30s down before we report a socket or restart it
 SOCKET_FAST_RESYNC_CHECKS = 60  # check the order book every 10s for the first ~10 min of an outage
 SHUTDOWN_DRAIN_TIMEOUT = 10.0
+# Full-mode SymbolUpdate carries exchange top-of-book bid/ask. Reuse it only briefly; stale
+# or missing streamed depth falls back to FYERS REST in ``get_depth``.
+LIVE_BBO_MAX_AGE = 1.0
 # A refused handshake or token: retrying with the same token can never succeed.
 _AUTH_REJECTED = re.compile(r"Handshake status 40[13]\b|valid token", re.IGNORECASE)
 
@@ -313,6 +318,8 @@ class FyersBroker(Broker):
         self._data_socket = None
         self._order_socket = None
         self._symbols: set[str] = set()
+        self._live_depth: dict[str, tuple[float, Depth]] = {}
+        self._data_generation = 0
         self._order_connects = 0
         self._socket_errors: dict[str, str] = {}  # "data"/"order" -> last error, until it reconnects
         self._auth_rejected: set[str] = set()  # sockets Fyers refused the token on
@@ -333,7 +340,9 @@ class FyersBroker(Broker):
         self._data_socket = self._data_socket_factory(
             access_token=self._socket_token,
             log_path=self._log_dir,
-            litemode=True,  # LTP only; switch off for full quote/depth fields
+            # Full SymbolUpdate includes exchange top-of-book bid/ask as well as LTP. This lets
+            # a held option exit use actual BBO without a REST round trip when the feed is fresh.
+            litemode=False,
             write_to_file=False,
             reconnect=True,
             reconnect_retry=SOCKET_RECONNECT_RETRIES,
@@ -381,6 +390,7 @@ class FyersBroker(Broker):
             except Exception:
                 log.warning("Error while closing %s", type(sock).__name__, exc_info=True)
         self._data_socket = self._order_socket = None
+        self._live_depth.clear()
         events = self._events
         if events is not None and self._pump is not None:
             try:
@@ -398,6 +408,9 @@ class FyersBroker(Broker):
             events.get_nowait().close()  # never-run coroutines: no "never awaited" warning
             events.task_done()
         self._events = None
+        # A market update already queued before shutdown may have repopulated the cache while
+        # the event pump drained. A stopped broker must expose no stale streamed book.
+        self._live_depth.clear()
         await self._drain_order_updates(timeout=SHUTDOWN_DRAIN_TIMEOUT)
 
     async def _run_watchdog(self) -> None:
@@ -447,6 +460,10 @@ class FyersBroker(Broker):
 
     def _on_data_connect(self) -> None:
         # Also fires after a reconnect, so re-subscribe everything we were watching.
+        # Invalidate both cached quotes and callbacks already queued from the older connection.
+        # Increment before clearing/re-subscribing so the first new-generation message is valid.
+        self._data_generation += 1
+        self._live_depth.clear()
         if self._symbols:
             self._data_socket.subscribe(symbols=sorted(self._symbols), data_type="SymbolUpdate")
         # The SDK calls this ~2s into every attempt, even a failing one: only a live socket counts.
@@ -498,7 +515,43 @@ class FyersBroker(Broker):
 
     def _on_tick_message(self, message) -> None:
         if isinstance(message, dict) and "ltp" in message and "symbol" in message:
-            self._schedule(self._emit_tick(message["symbol"], message["ltp"]))
+            # Capture on the SDK callback thread. Queue delay must not make an old BBO look
+            # freshly observed, and a reconnect can invalidate it before the event loop runs it.
+            self._schedule(self._apply_market_update(
+                dict(message), self._data_generation, monotonic(),
+            ))
+
+    async def _apply_market_update(
+        self, message: dict, generation: int, received_at: float,
+    ) -> None:
+        """Cache a valid full-mode top of book, then publish the message's LTP."""
+        symbol = message["symbol"]
+        # Do not publish a queued tick after its subscription was removed. Besides being stale
+        # to consumers, it could repopulate the runner's fast LTP cache after an option exit.
+        if generation != self._data_generation or symbol not in self._symbols:
+            return
+        age = monotonic() - received_at
+        if not 0 <= age <= LIVE_BBO_MAX_AGE:
+            # Queue backpressure made the whole market observation stale. Publishing only its
+            # LTP would make downstream code timestamp an old price as fresh and could trigger
+            # a strategy or price an emergency fallback from delayed data.
+            return
+
+        def positive_price(value) -> float:
+            try:
+                price = float(value)
+            except (TypeError, ValueError):
+                return 0.0
+            return price if math.isfinite(price) and price > 0 else 0.0
+
+        bid = positive_price(message.get("bid_price"))
+        ask = positive_price(message.get("ask_price"))
+        if bid or ask:
+            self._live_depth[symbol] = (received_at, Depth(bid=bid, ask=ask))
+        elif "bid_price" in message or "ask_price" in message:
+            # An explicitly empty book must not leave an older quote looking current.
+            self._live_depth.pop(symbol, None)
+        await self._emit_tick(symbol, message["ltp"])
 
     def _on_order_message(self, message) -> None:
         data = message.get("orders") if isinstance(message, dict) else None
@@ -542,6 +595,8 @@ class FyersBroker(Broker):
         if not gone:
             return
         self._symbols -= gone
+        for symbol in gone:
+            self._live_depth.pop(symbol, None)
         await asyncio.to_thread(
             self._data_socket.unsubscribe, symbols=sorted(gone), data_type="SymbolUpdate"
         )
@@ -804,6 +859,13 @@ class FyersBroker(Broker):
 
 
     async def get_depth(self, symbol: str) -> Depth | None:
+        cached = self._live_depth.get(symbol)
+        if cached is not None:
+            observed, depth = cached
+            age = monotonic() - observed
+            if 0 <= age <= LIVE_BBO_MAX_AGE:
+                return depth
+            self._live_depth.pop(symbol, None)
         resp = await asyncio.to_thread(self._model.depth, {"symbol": symbol, "ohlcv_flag": 1})
         if resp.get("s") != "ok":
             raise OrderError(resp.get("message", f"Could not fetch market depth for {symbol}"))

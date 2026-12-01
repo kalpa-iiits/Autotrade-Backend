@@ -378,6 +378,7 @@ def test_fyers_reconnect_triggers_resync_and_events_stay_in_order():
         broker.on_reconnect(on_reconnect)
         broker.on_tick(on_tick)
         await broker.start()
+        await broker.subscribe([SYM])
         data_sock, order_sock = FakeSocket.instances
 
         def burst():  # the SDK thread delivers a burst faster than listeners handle it
