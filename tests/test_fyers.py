@@ -8,9 +8,10 @@ from datetime import date, timedelta
 import pytest
 
 from app.brokers import MissingCredentials, OrderError
+from app.brokers.base import immediate_order_listener
 from app.brokers.fyers import FyersBroker, parse_option_greeks
 from tests.conftest import AUTH, TOKEN
-from app.orders.schemas import OrderStatus, OrderType, PlaceOrder, Side
+from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Side
 
 
 class FakeModel:
@@ -85,6 +86,7 @@ class FakeModel:
         if not data.get("timestamp"):
             return {"s": "ok", "data": {"expiryData": [
                 {"date": "17-11-2026", "expiry": "1794918600", "expiry_flag": "W"},
+                {"date": "24-11-2026", "expiry": "1795523400", "expiry_flag": "W"},
             ], "optionsChain": []}}
         return {"s": "ok", "data": {"optionsChain": [{
             "symbol": "NSE:NIFTY26N1724900CE", "option_type": "CE", "strike_price": 24900,
@@ -157,6 +159,38 @@ def test_option_chain_returns_live_greeks_for_requested_expiry():
     assert requests[1]["strikecount"] == 50
 
 
+def test_parallel_expiries_share_discovery_and_permit_each_physical_request():
+    async def run():
+        broker, model = make_broker()
+        permits = 0
+
+        async def permit():
+            nonlocal permits
+            permits += 1
+
+        expiries = (date(2026, 11, 17), date(2026, 11, 24))
+        await asyncio.gather(*(
+            broker.get_option_greeks(
+                "NSE:NIFTY50-INDEX", expiry, request_permit=permit,
+            )
+            for expiry in expiries
+        ))
+        first_refresh = permits, list(model.optionchain_requests)
+        await asyncio.gather(*(
+            broker.get_option_greeks(
+                "NSE:NIFTY50-INDEX", expiry, request_permit=permit,
+            )
+            for expiry in expiries
+        ))
+        return first_refresh, permits, model.optionchain_requests
+
+    (first_permits, first_requests), total_permits, requests = asyncio.run(run())
+    # One shared discovery plus one data request per expiry; later refreshes need data only.
+    assert first_permits == len(first_requests) == 3
+    assert sum(not request["timestamp"] for request in first_requests) == 1
+    assert total_permits == len(requests) == 5
+
+
 def test_option_greeks_parser_ignores_underlying_and_invalid_rows():
     rows = parse_option_greeks({"s": "ok", "data": {"optionsChain": [
         {"symbol": "NSE:NIFTY50-INDEX", "option_type": "", "strike_price": -1},
@@ -202,6 +236,135 @@ def test_place_order_maps_payload_and_tracks_socket_updates():
 
         await broker.stop()
         assert data_sock.closed and order_sock.closed
+
+    asyncio.run(run())
+
+
+def test_socket_order_bookkeeping_does_not_block_ticks_and_stays_ordered():
+    async def run():
+        broker, _ = make_broker()
+        release = asyncio.Event()
+        applied, persisted, ticks = [], [], []
+
+        async def apply_now(order):
+            applied.append((order.id, order.status))
+
+        async def persist_in_order(order):
+            if not persisted:
+                await release.wait()
+            persisted.append((order.id, order.status))
+
+        async def on_tick(symbol, price):
+            ticks.append((symbol, price))
+
+        broker.on_order_update(immediate_order_listener(apply_now))
+        broker.on_order_update(persist_in_order)
+        broker.on_tick(on_tick)
+        await broker.start()
+        data_sock, order_sock = FakeSocket.instances
+
+        def update(oid, status):
+            return {"s": "ok", "orders": {
+                "id": oid, "symbol": "NSE:SBIN-EQ", "qty": 10, "type": 1, "side": 1,
+                "status": status, "limitPrice": 800.0, "tradedPrice": 799.9, "message": "",
+            }}
+
+        order_sock.push("on_orders", update("one", 6))
+        order_sock.push("on_orders", update("two", 2))
+        data_sock.push("on_message", {"symbol": "NSE:SBIN-EQ", "ltp": 812.35})
+
+        for _ in range(100):
+            if len(applied) == 2 and ticks:
+                break
+            await asyncio.sleep(0.001)
+        assert [oid for oid, _ in applied] == ["one", "two"]
+        assert ticks == [("NSE:SBIN-EQ", 812.35)]
+        assert persisted == []  # the deliberately stuck listener did not hold the feed pump
+        assert broker.health()["order_updates_pending"] is True
+
+        release.set()
+        await broker._drain_order_updates()
+        assert [oid for oid, _ in persisted] == ["one", "two"]
+        assert broker.health()["order_updates_pending"] is False
+        await broker.stop()
+
+    asyncio.run(run())
+
+
+def test_direct_order_waits_for_deferred_durability_listener():
+    async def run():
+        broker, model = make_broker()
+        release = asyncio.Event()
+
+        async def persist(order):
+            await release.wait()
+
+        broker.on_order_update(persist)
+        placing = asyncio.create_task(broker.place_order(PlaceOrder(
+            action="place_order", symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=1,
+        )))
+        for _ in range(100):
+            if model.placed:
+                break
+            await asyncio.sleep(0.001)
+        assert model.placed and not placing.done()
+        release.set()
+        assert (await placing).id == "2410250001"
+
+    asyncio.run(run())
+
+
+def test_stale_rest_reply_waits_for_earlier_socket_update_to_persist():
+    async def run():
+        broker, _ = make_broker()
+        release = asyncio.Event()
+
+        async def persist(order):
+            await release.wait()
+
+        broker.on_order_update(persist)
+        filled = Order(
+            id="race", symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=1,
+            order_type=OrderType.MARKET, status=OrderStatus.FILLED,
+            filled_quantity=1, filled_price=800,
+        )
+        opened = filled.model_copy(update={
+            "status": OrderStatus.OPEN, "filled_quantity": 0, "filled_price": None,
+        })
+        await broker._record(filled, wait_for_deferred=False)
+        stale_reply = asyncio.create_task(broker._record(opened))
+        await asyncio.sleep(0)
+        assert not stale_reply.done()
+        release.set()
+        assert await stale_reply == filled
+
+    asyncio.run(run())
+
+
+def test_stop_drains_socket_events_and_deferred_order_updates():
+    async def run():
+        broker, _ = make_broker()
+        release = asyncio.Event()
+        persisted = []
+
+        async def persist(order):
+            await release.wait()
+            persisted.append(order.id)
+
+        broker.on_order_update(persist)
+        await broker.start()
+        order_sock = FakeSocket.instances[1]
+        order_sock.push("on_orders", {"s": "ok", "orders": {
+            "id": "before-stop", "symbol": "NSE:SBIN-EQ", "qty": 1,
+            "type": 2, "side": 1, "status": 2, "limitPrice": 0,
+            "tradedPrice": 800, "message": "",
+        }})
+        stopping = asyncio.create_task(broker.stop())
+        await asyncio.sleep(0.01)
+        assert not stopping.done() and persisted == []
+        release.set()
+        await stopping
+        assert persisted == ["before-stop"]
 
     asyncio.run(run())
 

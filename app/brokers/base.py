@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -14,6 +15,19 @@ OrderListener = Callable[[Order], Awaitable[None]]
 TickListener = Callable[[str, float], Awaitable[None]]
 # Called after a stream reconnected (not on the first connect): updates may have been missed.
 ReconnectListener = Callable[[], Awaitable[None]]
+# Called immediately before one physical broker API request. The callback may durably reserve
+# quota or raise OrderError; trigger-time calls omit it entirely.
+RequestPermit = Callable[[], Awaitable[None]]
+
+
+def immediate_order_listener(listener: OrderListener) -> OrderListener:
+    """Mark a quick in-memory listener that must run before deferred order bookkeeping.
+
+    A broker may release its market-data event pump after these listeners have applied an
+    update, while slower listeners continue on the broker's ordered background chain.
+    """
+    setattr(listener, "_immediate_order_listener", True)
+    return listener
 
 
 # Candle sizes every broker supports: daily and 1-minute.
@@ -94,6 +108,9 @@ class Broker(ABC):
         self._reconnect_listeners: list[ReconnectListener] = []
         # Last known state per order id, for brokers that report orders via _record.
         self._orders: dict[str, Order] = {}
+        # Slow order listeners (ledger, UI fan-out) retain their order without holding a broker's
+        # market-data pump. Ordinary order methods still await this chain before returning.
+        self._deferred_order_tail: asyncio.Task[None] | None = None
         self.ticks_received = 0
         self.last_tick_at: datetime | None = None
         # Latest problem with the streaming connection (shown on /health); None when fine.
@@ -117,13 +134,94 @@ class Broker(ABC):
             "ticks_received": self.ticks_received,
             "last_tick_at": self.last_tick_at.isoformat() if self.last_tick_at else None,
             "stream_error": self.stream_error,
+            "order_updates_pending": self._deferred_order_tail is not None,
         }
 
-    async def _emit_order(self, order: Order) -> None:
-        for listener in self._order_listeners:
-            await listener(order)
+    @property
+    def order_updates_pending(self) -> bool:
+        """Whether an order update is still waiting for durable/UI listeners."""
+        return self._deferred_order_tail is not None
 
-    async def _record(self, order: Order) -> Order:
+    async def _emit_order(self, order: Order, *, wait_for_deferred: bool = True) -> None:
+        immediate = [
+            listener for listener in self._order_listeners
+            if getattr(listener, "_immediate_order_listener", False)
+        ]
+        deferred = [
+            listener for listener in self._order_listeners
+            if not getattr(listener, "_immediate_order_listener", False)
+        ]
+
+        immediate_error: BaseException | None = None
+        try:
+            for listener in immediate:
+                await listener(order)
+        except BaseException as error:
+            # Bookkeeping must still receive the broker update if an in-memory consumer fails.
+            immediate_error = error
+
+        if deferred:
+            previous = self._deferred_order_tail
+
+            async def dispatch() -> None:
+                if previous is not None:
+                    try:
+                        await previous
+                    except (Exception, asyncio.CancelledError):
+                        # Its failure was logged by its own callback. Preserve ordering, then keep
+                        # later broker updates moving instead of poisoning the whole chain.
+                        pass
+                for listener in deferred:
+                    await listener(order)
+
+            task = asyncio.create_task(dispatch())
+            self._deferred_order_tail = task
+
+            def finished(done: asyncio.Task[None]) -> None:
+                if self._deferred_order_tail is done:
+                    self._deferred_order_tail = None
+                try:
+                    done.result()
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    log.exception("Error handling deferred broker order update %s", order.id)
+
+            task.add_done_callback(finished)
+            if wait_for_deferred:
+                await asyncio.shield(task)
+
+        if immediate_error is not None:
+            raise immediate_error
+
+    async def _drain_order_updates(self, timeout: float | None = None) -> None:
+        """Wait for deferred order listeners, including work appended while draining.
+
+        A timeout is used by shutdown paths so an unavailable database cannot hang process
+        termination forever. Normal order methods use no timeout and retain their durability
+        barrier before returning to the caller.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout if timeout is not None else None
+        while (tail := self._deferred_order_tail) is not None:
+            try:
+                if deadline is None:
+                    await asyncio.shield(tail)
+                else:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError
+                    await asyncio.wait_for(asyncio.shield(tail), timeout=remaining)
+            except asyncio.TimeoutError:
+                log.error("Timed out draining deferred broker order updates")
+                return
+            except (Exception, asyncio.CancelledError):
+                # The task's callback records the error. A later tail may still need draining.
+                pass
+            if self._deferred_order_tail is tail:
+                self._deferred_order_tail = None
+
+    async def _record(self, order: Order, *, wait_for_deferred: bool = True) -> Order:
         """Store the latest state of an order and broadcast it if anything changed. Repeated
         updates, and stale ones that would move the order backwards, are dropped.
         Returns the order's latest state."""
@@ -132,12 +230,14 @@ class Broker(ABC):
             if (prev.status, prev.filled_quantity, prev.filled_price) == (
                 order.status, order.filled_quantity, order.filled_price
             ) or moves_backwards(prev.status, prev.filled_quantity, order.status, order.filled_quantity):
+                if wait_for_deferred:
+                    await self._drain_order_updates()
                 return prev
             order.created_at = prev.created_at
             order.client_order_id = order.client_order_id or prev.client_order_id
         order.updated_at = _now()
         self._orders[order.id] = order
-        await self._emit_order(order)
+        await self._emit_order(order, wait_for_deferred=wait_for_deferred)
         return order
 
     async def _emit_tick(self, symbol: str, price: float) -> None:
@@ -227,6 +327,7 @@ class Broker(ABC):
 
     async def get_option_greeks(
         self, underlying: str, expiry: date, strike_count: int = 50,
+        *, request_permit: RequestPermit | None = None,
     ) -> list[OptionGreeks]:
         """Live Greeks for one expiry. Brokers without a Greeks API return an empty list."""
         return []

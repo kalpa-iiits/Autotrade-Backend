@@ -147,6 +147,60 @@ def test_retry_after_lost_reply_and_concurrent_retries_place_once(client):
     assert run(client, scenario) == 1
 
 
+def test_fresh_generated_order_id_skips_the_ledger_lookup(client, monkeypatch):
+    """A brand-new server-generated id cannot be a retry, so its first send stays DB-free."""
+    import app.core.broker_service as broker_service_module
+
+    class ImmediateBroker:
+        def __init__(self):
+            self.placed = []
+
+        async def place_order(self, req):
+            order = Order(
+                client_order_id=req.client_order_id,
+                symbol=req.symbol,
+                side=req.side,
+                quantity=req.quantity,
+                order_type=req.order_type,
+            )
+            self.placed.append(order)
+            return order
+
+        async def get_orders(self):
+            return self.placed
+
+    lookups = []
+
+    async def lookup(account_id, client_order_id):
+        lookups.append((account_id, client_order_id))
+        return None
+
+    monkeypatch.setattr(broker_service_module, "find_by_client_order_id", lookup)
+
+    async def no_broker():
+        raise AssertionError("not used")
+
+    service = BrokerService(settings, no_broker, name="paper", account_id=1)
+    service.broker = broker = ImmediateBroker()
+
+    async def scenario():
+        generated = await service.place_order(PlaceOrder(
+            action="place_order", symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=1,
+        ))
+        assert generated.client_order_id
+        assert lookups == []
+
+        explicit = await service.place_order(PlaceOrder(
+            action="place_order", symbol="NSE:TCS-EQ", side=Side.BUY, quantity=1,
+            client_order_id="explicit1",
+        ))
+        assert explicit.client_order_id == "explicit1"
+        assert lookups == [(1, "explicit1")]
+
+    run(client, scenario)
+    assert len(broker.placed) == 2
+
+
 def test_stop_orders_need_their_prices(client):
     from tests.conftest import AUTH
     body = {"symbol": "NSE:SBIN-EQ", "side": "SELL", "quantity": 1}

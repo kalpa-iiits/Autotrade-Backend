@@ -14,6 +14,7 @@ from app.accounts import store
 from app.accounts.models import BrokerAccount
 from app.accounts.vault import VaultError
 from app.brokers import Broker, MissingCredentials, create_broker
+from app.brokers.base import immediate_order_listener
 from app.core.broker_service import BrokerService
 from app.core.config import Settings
 from app.core.connections import ConnectionManager
@@ -35,10 +36,15 @@ class AccountRuntime:
         self.tickers_ws = ConnectionManager(settings.ws_queue_size)
         self.ledger = TradeLedger(account.id, account.broker)
         self.service = BrokerService(settings, self._build_broker, name=account.broker, account_id=account.id,
-                                     records_reliable=lambda: self.ledger.healthy)
+                                     records_reliable=self._records_reliable)
         self._settings = settings
 
         s = self.service
+        if runner is not None:
+            # Fills affect strategy safety before durable/UI listeners are allowed to yield.
+            # Keep the wrapper alive in BrokerService and mark it for Broker's fast dispatch.
+            runner_order = lambda order: runner.on_order(self.id, order)
+            s.on_order_update(immediate_order_listener(runner_order))
         s.on_order_update(self.ledger.on_order)  # orders, order_events, fills, positions tables
         s.on_order_update(self._publish_order)
         s.on_tick(self.ledger.on_tick)
@@ -46,8 +52,13 @@ class AccountRuntime:
         s.add_watcher(self.tickers_ws.watched)
         if runner is not None:
             s.add_watcher(lambda: runner.symbols(self.id))
-            s.on_order_update(lambda order: runner.on_order(self.id, order))
             s.on_tick(lambda symbol, price: runner.on_tick(self.id, symbol, price))
+
+    def _records_reliable(self) -> bool:
+        broker = self.service.broker
+        return self.ledger.healthy and not (
+            broker is not None and broker.order_updates_pending
+        )
 
     async def _build_broker(self) -> Broker:
         """Fresh from the database every (re)connect: new credentials or a new login apply."""
@@ -78,7 +89,11 @@ class AccountRuntime:
             log.warning("Account %s (%s): %s", self.id, self.broker, self.service.not_connected_reason)
 
     async def stop(self) -> None:
+        broker = self.service.broker
         await self.service.stop("Account stopped")
+        # Socket callbacks may have released the feed pump before their ledger/UI work finished.
+        if broker is not None:
+            await broker._drain_order_updates(timeout=10)
         await self.ledger.stop()
 
     def health(self) -> dict:

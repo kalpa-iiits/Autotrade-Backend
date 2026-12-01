@@ -8,7 +8,9 @@ stop, target, bracket, GTT, or OCO order is installed.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import asyncio
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -34,6 +36,17 @@ EXIT_RETRY = timedelta(seconds=5)
 # when it follows a continuously observed prior minute across that edge. Anything later is an
 # unknown partial minute and is suppressed rather than mislabelled as a backtest gap.
 OPEN_EDGE = timedelta(seconds=2)
+# Warm snapshots refresh at most once per second. A trigger may use one for up to two seconds;
+# beyond that it waits for a new broker snapshot rather than trading on an old delta.
+OPTION_SNAPSHOT_REFRESH_SECONDS = 1.0
+OPTION_SNAPSHOT_FRESH_SECONDS = 2.0
+OPTION_METADATA_RETRY_SECONDS = 5.0
+# Continuous one-second option-chain polling would exhaust a Standard FYERS daily data quota.
+# Warm aggressively only when NIFTY is close enough to an armed boundary to trigger soon.
+OPTION_SNAPSHOT_WARM_DISTANCE = 10.0
+# Reserve most of FYERS Standard's 5,000 daily data requests for history, depth, recovery and
+# other features. A real trigger may always refresh once synchronously after this warm budget.
+OPTION_SNAPSHOT_WARM_MAX_PER_DAY = 900
 
 
 def _minute_start(at: datetime) -> datetime:
@@ -45,8 +58,8 @@ def _signed_delta_is_valid(row: OptionGreeks, kind: str) -> bool:
 
 
 def pick_half_delta_contract(
-    contracts: list[OptionContract],
-    rows: list[OptionGreeks],
+    contracts: Sequence[OptionContract],
+    rows: Sequence[OptionGreeks],
     kind: str,
     expiry: date,
     target_abs_delta: float = 0.50,
@@ -81,6 +94,23 @@ def pick_half_delta_contract(
     return greek, listed[greek.symbol]
 
 
+@dataclass(frozen=True)
+class _OptionSnapshot:
+    contracts: tuple[OptionContract, ...]
+    greeks_by_expiry: dict[date, tuple[OptionGreeks, ...]]
+    loaded_at: float
+    # Foreground refreshes deliberately fetch only the triggered expiry. Preserve the age of
+    # every merged row so an older opposite-side result is never made to look fresh.
+    loaded_at_by_expiry: dict[date, float] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.loaded_at_by_expiry:
+            object.__setattr__(
+                self, "loaded_at_by_expiry",
+                {expiry: self.loaded_at for expiry in self.greeks_by_expiry},
+            )
+
+
 class HalfDeltaOptionLegs:
     """Translate signed NIFTY signals into long CE/PE option positions."""
 
@@ -88,6 +118,16 @@ class HalfDeltaOptionLegs:
         self._ctx = ctx
         self.target_abs_delta = target_abs_delta
         self.held = ctx.held_symbol
+        self._contracts: tuple[OptionContract, ...] | None = None
+        self._contracts_task: asyncio.Task[tuple[OptionContract, ...]] | None = None
+        self._contracts_refresh_started_at: float | None = None
+        self._option_snapshot: _OptionSnapshot | None = None
+        self._snapshot_task: asyncio.Task[_OptionSnapshot] | None = None
+        self._snapshot_background = False
+        self._snapshot_target_expiries: set[date] = set()
+        self._snapshot_dispatched_expiries: set[date] = set()
+        self._snapshot_expiry_tasks: dict[date, asyncio.Task] = {}
+        self._snapshot_refresh_started_at: float | None = None
 
     def __getattr__(self, name):
         return getattr(self._ctx, name)
@@ -109,6 +149,289 @@ class HalfDeltaOptionLegs:
         if len(candidates) == 1:
             self.held = candidates[0]
         return self.held
+
+    def warm_option_snapshot(self) -> None:
+        """Start a rate-limited refresh without delaying the spot-tick handler."""
+        if (not getattr(self._ctx, "entry_orders_available", True)
+                or not hasattr(self._ctx, "option_greeks")):
+            return
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        snapshot = self._option_snapshot
+        if snapshot is not None and 0 <= now - snapshot.loaded_at < OPTION_SNAPSHOT_REFRESH_SECONDS:
+            return
+        self._start_snapshot_refresh(now, background=True)
+
+    def warm_option_contracts(self) -> None:
+        """Preload the daily contract master without spending a live option-chain request."""
+        if self._contracts is not None:
+            return
+        task = self._contracts_task
+        if task is not None and not task.done():
+            return
+        now = asyncio.get_running_loop().time()
+        if (
+            self._contracts_refresh_started_at is not None
+            and now - self._contracts_refresh_started_at < OPTION_METADATA_RETRY_SECONDS
+        ):
+            return
+        self._contracts_refresh_started_at = now
+        task = asyncio.create_task(
+            self._load_option_contracts(), name="nifty-option-contract-metadata",
+        )
+        task.add_done_callback(self._consume_warmup_result)
+        self._contracts_task = task
+
+    async def _load_option_contracts(self) -> tuple[OptionContract, ...]:
+        contracts = tuple(await self._ctx.option_contracts())
+        self._contracts = contracts
+        return contracts
+
+    async def _get_option_contracts(self) -> tuple[OptionContract, ...]:
+        if self._contracts is not None:
+            return self._contracts
+        task = self._contracts_task
+        if task is not None and not task.done():
+            return await task
+        return await self._load_option_contracts()
+
+    def invalidate_option_snapshot(self) -> None:
+        """A new session may have a newly listed expiry; refresh its static metadata once."""
+        for task in (self._contracts_task, self._snapshot_task):
+            if task is not None and not task.done():
+                task.cancel()
+        self._contracts_task = None
+        self._snapshot_task = None
+        self._snapshot_background = False
+        self._snapshot_target_expiries = set()
+        self._snapshot_dispatched_expiries = set()
+        self._snapshot_expiry_tasks = {}
+        self._contracts = None
+        self._contracts_refresh_started_at = None
+        self._option_snapshot = None
+
+    def _start_snapshot_refresh(
+        self, now: float, *, force: bool = False, background: bool = False,
+        required_expiry: date | None = None,
+    ) -> asyncio.Task[_OptionSnapshot] | None:
+        task = self._snapshot_task
+        if task is not None and not task.done():
+            return task
+        warm_available = getattr(self._ctx, "option_chain_warm_available", None)
+        if (
+            background
+            and warm_available is not None
+            and not warm_available(OPTION_SNAPSHOT_WARM_MAX_PER_DAY)
+        ):
+            return None
+        if (not force and self._snapshot_refresh_started_at is not None
+                and now - self._snapshot_refresh_started_at < OPTION_SNAPSHOT_REFRESH_SECONDS):
+            return None
+        self._snapshot_refresh_started_at = now
+        target_expiries: set[date] = set()
+        dispatched_expiries: set[date] = set()
+        expiry_tasks: dict[date, asyncio.Task] = {}
+        task = asyncio.create_task(
+            self._refresh_option_snapshot(
+                background=background,
+                required_expiry=required_expiry,
+                target_expiries=target_expiries,
+                dispatched_expiries=dispatched_expiries,
+                expiry_tasks=expiry_tasks,
+            ),
+            name="nifty-half-delta-option-snapshot",
+        )
+        task.add_done_callback(self._consume_warmup_result)
+        self._snapshot_task = task
+        self._snapshot_background = background
+        self._snapshot_target_expiries = target_expiries
+        self._snapshot_dispatched_expiries = dispatched_expiries
+        self._snapshot_expiry_tasks = expiry_tasks
+        return task
+
+    @staticmethod
+    def _consume_warmup_result(task: asyncio.Task) -> None:
+        if not task.cancelled():
+            # A warm-up failure must not create an unhandled-task warning. A trigger retries the
+            # stale snapshot synchronously and logs a user-facing skip if the broker still fails.
+            task.exception()
+
+    async def _refresh_option_snapshot(
+        self,
+        *,
+        background: bool = False,
+        required_expiry: date | None = None,
+        target_expiries: set[date] | None = None,
+        dispatched_expiries: set[date] | None = None,
+        expiry_tasks: dict[date, asyncio.Task] | None = None,
+    ) -> _OptionSnapshot:
+        contracts = await self._get_option_contracts()
+        today = datetime.now(IST).date()
+        if required_expiry is None:
+            expiries = {
+                min(
+                    contract.expiry
+                    for contract in contracts
+                    if contract.kind == kind and contract.expiry >= today
+                )
+                for kind in ("CE", "PE")
+                if any(
+                    contract.kind == kind and contract.expiry >= today
+                    for contract in contracts
+                )
+            }
+        else:
+            expiries = {required_expiry}
+        if target_expiries is not None:
+            target_expiries.update(expiries)
+        loop = asyncio.get_running_loop()
+
+        async def load(expiry: date) -> tuple[date, tuple[OptionGreeks, ...], float]:
+            warm = getattr(self._ctx, "warm_option_greeks", None) if background else None
+            rows = tuple(
+                await warm(
+                    expiry,
+                    OPTION_SNAPSHOT_WARM_MAX_PER_DAY,
+                    (
+                        (lambda: dispatched_expiries.add(expiry))
+                        if dispatched_expiries is not None else None
+                    ),
+                )
+                if warm is not None
+                else await self._ctx.option_greeks(expiry)
+            )
+            observed = loop.time()
+            self._merge_option_snapshot(contracts, expiry, rows, observed)
+            return expiry, rows, observed
+
+        tasks = {
+            expiry: asyncio.create_task(load(expiry), name=f"nifty-option-expiry-{expiry}")
+            for expiry in sorted(expiries)
+        }
+        if expiry_tasks is not None:
+            expiry_tasks.update(tasks)
+        loaded = await asyncio.gather(
+            *tasks.values(), return_exceptions=True,
+        )
+        failures: list[BaseException] = []
+        successful: list[tuple[date, tuple[OptionGreeks, ...], float]] = []
+        for result in loaded:
+            if isinstance(result, BaseException):
+                failures.append(result)
+            else:
+                successful.append(result)
+        # CE and PE normally share an expiry, but the contract master can expose different nearest
+        # expiries. A failure for one must not discard a usable snapshot for the other side. Keep
+        # the former all-failed behavior so a trigger never treats a wholly failed refresh as an
+        # empty, fresh option chain.
+        if failures and not successful:
+            raise failures[0]
+        # Every successful expiry is merged as soon as its own network call completes, so a
+        # trigger can consume that side without waiting for an unrelated split expiry.
+        if self._option_snapshot is None:  # pragma: no cover - success always merges above
+            raise RuntimeError("option snapshot refresh produced no result")
+        return self._option_snapshot
+
+    def _merge_option_snapshot(
+        self,
+        contracts: tuple[OptionContract, ...],
+        expiry: date,
+        rows: tuple[OptionGreeks, ...],
+        observed: float,
+    ) -> None:
+        prior = self._option_snapshot
+        if prior is not None and prior.contracts == contracts:
+            greeks_by_expiry = dict(prior.greeks_by_expiry)
+            loaded_at_by_expiry = dict(prior.loaded_at_by_expiry)
+        else:
+            greeks_by_expiry = {}
+            loaded_at_by_expiry = {}
+        greeks_by_expiry[expiry] = rows
+        loaded_at_by_expiry[expiry] = observed
+        # Preserve each expiry's age when merging; the aggregate timestamp remains the oldest.
+        self._option_snapshot = _OptionSnapshot(
+            contracts,
+            greeks_by_expiry,
+            min(loaded_at_by_expiry.values()),
+            loaded_at_by_expiry,
+        )
+
+    async def _fresh_option_snapshot(self, required_expiry: date) -> _OptionSnapshot:
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        snapshot = self._option_snapshot
+        if snapshot is not None and required_expiry in snapshot.greeks_by_expiry:
+            observed = snapshot.loaded_at_by_expiry.get(required_expiry, snapshot.loaded_at)
+            if 0 <= now - observed <= OPTION_SNAPSHOT_FRESH_SECONDS:
+                return snapshot
+
+        task = self._snapshot_task
+        if task is not None and not task.done():
+            if not self._snapshot_background:
+                return await task
+            expiry_task = self._snapshot_expiry_tasks.get(required_expiry)
+            if (
+                expiry_task is not None
+                and required_expiry in self._snapshot_dispatched_expiries
+            ):
+                # This expiry's network request has passed its durable permit. Await only that
+                # child request, not the full two-expiry warm gather, then use its merged result.
+                try:
+                    await expiry_task
+                except Exception:
+                    # The spent warm request failed. Retry the real trigger through the unmetered
+                    # foreground path below instead of sacrificing the entry.
+                    pass
+                else:
+                    snapshot = self._option_snapshot
+                    if snapshot is not None and required_expiry in snapshot.greeks_by_expiry:
+                        observed = snapshot.loaded_at_by_expiry.get(
+                            required_expiry, snapshot.loaded_at,
+                        )
+                        if 0 <= loop.time() - observed <= OPTION_SNAPSHOT_FRESH_SECONDS:
+                            if len(self._snapshot_target_expiries) > 1:
+                                # The trigger has the only side it needs. Stop unrelated split-
+                                # expiry work so it cannot contend with entry pricing/order I/O.
+                                task.cancel()
+                                self._snapshot_task = None
+                                self._snapshot_background = False
+                                self._snapshot_target_expiries = set()
+                                self._snapshot_dispatched_expiries = set()
+                                self._snapshot_expiry_tasks = {}
+                            return snapshot
+            # A permit-blocked background refresh can delay an otherwise ready trigger. Cancel
+            # its asyncio work and fetch only the triggered expiry below. Any
+            # already-dispatched thread may finish, and its committed reservation remains spent.
+            task.cancel()
+            self._snapshot_task = None
+            self._snapshot_background = False
+            self._snapshot_target_expiries = set()
+            self._snapshot_dispatched_expiries = set()
+            self._snapshot_expiry_tasks = {}
+
+        # A real trigger bypasses the warm quota and requests only its own expiry.
+        task = self._start_snapshot_refresh(
+            loop.time(), force=True, required_expiry=required_expiry,
+        )
+        if task is None:  # pragma: no cover - an active task was already handled above
+            raise RuntimeError("option snapshot refresh could not be scheduled")
+        return await task
+
+    async def stop_option_snapshot_warmup(self) -> None:
+        tasks = (self._contracts_task, self._snapshot_task)
+        self._contracts_task = None
+        self._snapshot_task = None
+        self._snapshot_background = False
+        self._snapshot_target_expiries = set()
+        self._snapshot_dispatched_expiries = set()
+        self._snapshot_expiry_tasks = {}
+        for task in tasks:
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
 
     @property
     def position(self) -> int:
@@ -168,8 +491,11 @@ class HalfDeltaOptionLegs:
             self._ctx.log(f"skipped ({reason}): no NIFTY spot price available")
             return
         today = datetime.now(IST).date()
+        if not hasattr(self._ctx, "option_greeks"):
+            self._ctx.log(f"skipped ({reason}): broker does not provide live option Greeks")
+            return
         try:
-            contracts = await self._ctx.option_contracts()
+            contracts = await self._get_option_contracts()
         except (OrderError, RuntimeError) as error:
             self._ctx.log(f"skipped ({reason}): option contracts unavailable ({error})")
             return
@@ -182,14 +508,12 @@ class HalfDeltaOptionLegs:
             self._ctx.log(f"skipped ({reason}): no unexpired NIFTY {kind} contract")
             return
         expiry = expiries[0]
-        if not hasattr(self._ctx, "option_greeks"):
-            self._ctx.log(f"skipped ({reason}): broker does not provide live option Greeks")
-            return
         try:
-            rows = await self._ctx.option_greeks(expiry)
+            snapshot = await self._fresh_option_snapshot(expiry)
         except (OrderError, RuntimeError) as error:
-            self._ctx.log(f"skipped ({reason}): live option Greeks unavailable ({error})")
+            self._ctx.log(f"skipped ({reason}): live option snapshot unavailable ({error})")
             return
+        rows = snapshot.greeks_by_expiry.get(expiry, ())
         greek, contract = pick_half_delta_contract(
             contracts, rows, kind, expiry, self.target_abs_delta,
         )
@@ -245,6 +569,8 @@ class NiftySecondCandleBreakoutOptions(Strategy):
     capital_sizing = False
     reconcile_option_positions = True
     resume_pending_option_entries = False
+    low_latency_option_pricing = True
+    clock_interval = 1.0
     backtest_note = (
         "Strategy Tester reproduces the supplied one-minute NIFTY spot rules and reports "
         "NIFTY points x quantity, not historical option-premium P&L. Live TP/SL decisions "
@@ -269,12 +595,14 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             ]},
             {"kind": "entry_long", "title": "Buy a 0.50-delta call (CE)", "conditions": [
                 "While flat and long is armed, NIFTY spot touches or crosses the fixed high",
-                f"Buy the nearest-expiry listed CE closest to +{p.target_abs_delta:.2f} live delta",
+                f"Buy the nearest-expiry listed CE closest to +{p.target_abs_delta:.2f} delta "
+                f"from a live snapshot no more than {OPTION_SNAPSHOT_FRESH_SECONDS:g}s old",
                 "Re-arm only after a completed minute high is strictly below the fixed high",
             ]},
             {"kind": "entry_short", "title": "Buy a 0.50-delta put (PE)", "conditions": [
                 "While flat and short is armed, NIFTY spot touches or crosses the fixed low",
-                f"Buy the nearest-expiry listed PE closest to -{p.target_abs_delta:.2f} live delta",
+                f"Buy the nearest-expiry listed PE closest to -{p.target_abs_delta:.2f} delta "
+                f"from a live snapshot no more than {OPTION_SNAPSHOT_FRESH_SECONDS:g}s old",
                 "Re-arm only after a completed minute low is strictly above the fixed low",
             ]},
             {"kind": "risk", "title": "CloudTrader fixed TP/SL", "conditions": [
@@ -316,6 +644,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self._skip_entry_minute: datetime | None = None
         self._last_tick_at: datetime | None = None
         self._minute_prices: list[float] = []
+        self._minute_scan_index = 0
         self._last_checkpoint: dict | None = None
         self._reference_rows: list[Candle] = []
 
@@ -363,6 +692,10 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 return
         elif restored and not pending_order:
             self._clear_trade()
+
+    async def on_stop(self) -> None:
+        if isinstance(self.ctx, HalfDeltaOptionLegs):
+            await self.ctx.stop_option_snapshot_warmup()
 
     async def _contain_uncheckpointed_pending(self) -> None:
         """Keep an orphaned broker order managed while cancelling/flattening it.
@@ -528,6 +861,9 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self._skip_entry_minute = None
         self._last_tick_at = None
         self._minute_prices = []
+        self._minute_scan_index = 0
+        if isinstance(self.ctx, HalfDeltaOptionLegs):
+            self.ctx.invalidate_option_snapshot()
         self._clear_trade()
 
     def _clear_trade(self) -> None:
@@ -546,6 +882,35 @@ class NiftySecondCandleBreakoutOptions(Strategy):
 
     # ---------- live events ----------
 
+    def _warm_option_snapshot(self, now: datetime) -> None:
+        if (
+            isinstance(self.ctx, HalfDeltaOptionLegs)
+            and REFERENCE_FROM <= now.time() < FINAL_MINUTE
+        ):
+            self.ctx.warm_option_contracts()
+        price = self._minute_prices[-1] if self._minute_prices else self.ctx.last_price
+        close_to_armed_boundary = bool(
+            price is not None
+            and self.reference_high is not None
+            and self.reference_low is not None
+            and (
+                (self.long_armed and max(0.0, self.reference_high - price)
+                 <= OPTION_SNAPSHOT_WARM_DISTANCE)
+                or (self.short_armed and max(0.0, price - self.reference_low)
+                    <= OPTION_SNAPSHOT_WARM_DISTANCE)
+            )
+        )
+        if (
+            isinstance(self.ctx, HalfDeltaOptionLegs)
+            and close_to_armed_boundary
+            and not self.ctx.position
+            and not self._entry_pending_direction
+            and not self._cancel_only
+            and not getattr(self.ctx, "order_pending", False)
+            and ENTRIES_FROM <= now.time() < FINAL_MINUTE
+        ):
+            self.ctx.warm_option_snapshot()
+
     async def on_tick(self, tick: Tick) -> None:
         now = tick.at.astimezone(IST)
         if now.weekday() >= 5 or before_market_open(tick.at):
@@ -553,6 +918,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         await self._roll_session(now)
         self._observe(now, tick.price)
         await self._reconcile_transitions(now)
+        self._warm_option_snapshot(now)
         if self.ctx.position or self._entry_pending_direction or self._cancel_only:
             # Reconcile older completed candles before the new tick. After a reconnect, an
             # earlier stop must not lose to a target first seen in the current minute.
@@ -567,6 +933,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             return
         if not await self._ensure_reference(now):
             return
+        self._warm_option_snapshot(now)
         history_current = await self._sync_completed_minutes(now)
         await self._reconcile_transitions(now)
         if self.ctx.position:
@@ -590,11 +957,13 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             return
         await self._roll_session(now)
         await self._reconcile_transitions(now)
+        self._warm_option_snapshot(now)
         if (self.ctx.position or self._entry_pending_direction or self._cancel_only) and self.day != now.date():
             await self._request_exit(now, "overnight position found; flattening")
             return
         history_current = False
         if now.time() >= ENTRIES_FROM and await self._ensure_reference(now):
+            self._warm_option_snapshot(now)
             history_current = await self._sync_completed_minutes(now)
         minute = _minute_start(now)
         if (
@@ -648,6 +1017,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             else:
                 self._skip_entry_minute = None
             self._minute_prices = [float(price)]
+            self._minute_scan_index = 0
         else:
             self._minute_prices.append(float(price))
         self._observed_minute = minute
@@ -777,13 +1147,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         return True
 
     async def _maybe_enter(self, now: datetime) -> None:
-        breakout = self._first_breakout(
-            tuple(self._minute_prices),
-            self.reference_high,
-            self.reference_low,
-            self.long_armed,
-            self.short_armed,
-        )
+        breakout = self._next_live_breakout()
         if breakout is None:
             return
         direction = breakout.direction
@@ -814,6 +1178,46 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                     f"{exit_kind} {price:.2f} after entry in buffered NIFTY minute path",
                     event_minute=_minute_start(now),
                 )
+
+    def _next_live_breakout(self) -> _Breakout | None:
+        """Evaluate only prices appended since the previous live trigger check."""
+        if (not self._minute_prices
+                or self.reference_high is None or self.reference_low is None):
+            return None
+
+        prices = self._minute_prices
+        high, low = self.reference_high, self.reference_low
+        checked = min(self._minute_scan_index, len(prices))
+
+        if checked == 0:
+            opened = prices[0]
+            if self.long_armed and opened >= high:
+                self._minute_scan_index = len(prices)
+                return _Breakout(
+                    1, opened, "gap" if opened > high else "boundary", tuple(prices),
+                )
+            if self.short_armed and opened <= low:
+                self._minute_scan_index = len(prices)
+                return _Breakout(
+                    -1, opened, "gap" if opened < low else "boundary", tuple(prices),
+                )
+            checked = 1
+
+        for end_index in range(max(1, checked), len(prices)):
+            start, end = prices[end_index - 1], prices[end_index]
+            if end > start and self.long_armed and start < high <= end:
+                self._minute_scan_index = len(prices)
+                return _Breakout(
+                    1, high, "boundary", (high,) + tuple(prices[end_index:]),
+                )
+            if end < start and self.short_armed and end <= low < start:
+                self._minute_scan_index = len(prices)
+                return _Breakout(
+                    -1, low, "boundary", (low,) + tuple(prices[end_index:]),
+                )
+
+        self._minute_scan_index = len(prices)
+        return None
 
     def _install_trade(self, direction: int, entry: float, minute: datetime) -> None:
         self._direction = direction
@@ -850,13 +1254,17 @@ class NiftySecondCandleBreakoutOptions(Strategy):
     ) -> None:
         if not self.ctx.position and not self._entry_pending_direction and not self._cancel_only:
             return
-        # Persist the trigger even while an entry limit is partially filled/open. Once that
-        # order becomes terminal, the runner wakes us and the durable intent exits all fills.
+        # Persist the trigger before cancelling an entry limit that is partially filled/open.
+        # For a normal filled position, latch it together with ``exit_sent_at`` immediately
+        # before submission so one durable checkpoint covers the complete exit intent.
+        latched_now = False
         if self._exit_reason is None:
             self._exit_reason = reason
             self._last_exit_minute = event_minute or _minute_start(now)
-            await self._save_checkpoint()
+            latched_now = True
         if getattr(self.ctx, "order_pending", False):
+            if latched_now:
+                await self._save_checkpoint()
             if self._entry_pending_direction or self._cancel_only:
                 if self._exit_sent_at is not None and now - self._exit_sent_at < EXIT_RETRY:
                     return
@@ -881,6 +1289,8 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             await self._save_checkpoint()
             return
         if self._exit_sent_at is not None and now - self._exit_sent_at < EXIT_RETRY:
+            if latched_now:
+                await self._save_checkpoint()
             return
         self._exit_sent_at = now
         await self._save_checkpoint()

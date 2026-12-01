@@ -72,7 +72,11 @@ class Settings(BaseSettings):
     # or ./autotrade.lock for other databases.
     lock_file: str = ""
     # Order placements + cancels sent per account per second (Fyers and Kite allow 10).
-    broker_orders_per_second: float = 8.0
+    broker_orders_per_second: float = Field(8.0, gt=0, le=10)
+    # Protective exits/cancels may borrow one future token instead of waiting behind an entry.
+    # The debt is repaid by the same limiter, so sustained throughput remains unchanged. The
+    # default 8/s rate plus this single emergency request stays below the documented 10/s cap.
+    broker_exit_priority_borrow: float = Field(1.0, ge=0, le=1)
     # IST window (weekdays, "HH:MM-HH:MM") in which periodic broker checks run: the order-book
     # resync, strategy reconciliation and resume retries (app/core/market.py). Outside it
     # nothing can change at the broker, so the checks would only spend its daily API quota.

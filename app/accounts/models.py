@@ -1,6 +1,6 @@
 from datetime import date, datetime
 
-from sqlalchemy import JSON, Date, ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Date, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.db import Base, UTCDateTime, utcnow
@@ -29,3 +29,21 @@ class BrokerAccount(Base):
     status: Mapped[str] = mapped_column(String(8), default="active")
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, onupdate=utcnow)
+
+
+class BrokerApiUsage(Base):
+    """Durable per-account daily reservations for broker API resources.
+
+    A reservation is committed immediately before the physical request. This may conservatively
+    over-count a request if the process dies between the commit and the broker call, but it can
+    never forget spent quota after a restart.
+    """
+
+    __tablename__ = "broker_api_usage"
+
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("broker_accounts.id", ondelete="CASCADE"), primary_key=True,
+    )
+    trading_day: Mapped[date] = mapped_column(Date, primary_key=True)
+    resource: Mapped[str] = mapped_column(String(32), primary_key=True)
+    count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")

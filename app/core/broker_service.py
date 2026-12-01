@@ -3,12 +3,15 @@ it and a broker login can reconnect it. There is one per broker account."""
 
 import asyncio
 import logging
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Awaitable, Callable
+from zoneinfo import ZoneInfo
 
+from app.accounts.models import BrokerApiUsage
 from app.brokers import Broker, MissingCredentials, OrderError
 from app.brokers.base import OrderListener, TickListener
+from app.core import db
 from app.core.config import Settings
 from app.core.db import utcnow
 from app.core.market import in_market_hours
@@ -18,10 +21,20 @@ from app.orders.schemas import Order, OrderStatus, PlaceOrder, moves_backwards, 
 
 
 log = logging.getLogger(__name__)
+IST = ZoneInfo("Asia/Kolkata")
+OPTION_CHAIN_RESOURCE = "option_chain_warm"
 
 
 class BrokerNotConnected(OrderError):
     pass
+
+
+class DailyApiQuotaExceeded(OrderError):
+    pass
+
+
+def _today_ist() -> date:
+    return datetime.now(IST).date()
 
 
 def _state(order: Order) -> tuple[str, int, Decimal | None]:
@@ -61,7 +74,17 @@ class BrokerService:
         self._placing: dict[str, asyncio.Future[Order]] = {}
         # Client order ids whose placement failed without an answer: it may have gone through.
         self._unknown_outcome: set[str] = set()
-        self._orders_limit = RateLimiter(settings.broker_orders_per_second)
+        self._orders_limit = RateLimiter(
+            settings.broker_orders_per_second,
+            priority_borrow=(
+                settings.broker_exit_priority_borrow
+                if settings.broker_orders_per_second < 10 else 0
+            ),
+        )
+        # Background option-chain permits are serialized per account service. Each permitted
+        # physical request is committed before it is sent, so restart cannot reset the budget.
+        self._api_usage_lock = asyncio.Lock()
+        self._api_usage_counts: dict[tuple[date, str], int] = {}
         self._resync_lock = asyncio.Lock()
         self._resync_task: asyncio.Task | None = None
         self.last_resync_at: datetime | None = None
@@ -80,6 +103,50 @@ class BrokerService:
     def watched_symbols(self) -> set[str]:
         """Symbols to keep subscribed; re-subscribed whenever the broker (re)connects."""
         return set().union(*(w() for w in self._watchers))
+
+    def option_chain_warm_available(self, daily_limit: int) -> bool:
+        """Fast local gate after today's durable limit has been observed as exhausted."""
+        count = self._api_usage_counts.get((_today_ist(), OPTION_CHAIN_RESOURCE))
+        return count is None or count < daily_limit
+
+    async def reserve_option_chain_request(self, daily_limit: int) -> None:
+        """Durably reserve one physical background option-chain request for today.
+
+        The trigger path never calls this method. A committed reservation is deliberately not
+        rolled back after a broker error because the API request still consumed broker quota.
+        """
+        if self.account_id is None:
+            raise DailyApiQuotaExceeded("Option-chain quota requires a broker account")
+        if daily_limit <= 0:
+            raise DailyApiQuotaExceeded("Daily option-chain warm-up quota is disabled")
+        day = _today_ist()
+        key = (day, OPTION_CHAIN_RESOURCE)
+        async with self._api_usage_lock:
+            cached = self._api_usage_counts.get(key)
+            if cached is not None and cached >= daily_limit:
+                raise DailyApiQuotaExceeded(
+                    f"Daily option-chain warm-up quota exhausted ({daily_limit})"
+                )
+            async with db.session() as session, session.begin():
+                identity = (self.account_id, day, OPTION_CHAIN_RESOURCE)
+                usage = await session.get(BrokerApiUsage, identity)
+                count = usage.count if usage is not None else 0
+                if count >= daily_limit:
+                    self._api_usage_counts[key] = count
+                    raise DailyApiQuotaExceeded(
+                        f"Daily option-chain warm-up quota exhausted ({daily_limit})"
+                    )
+                count += 1
+                if usage is None:
+                    session.add(BrokerApiUsage(
+                        account_id=self.account_id,
+                        trading_day=day,
+                        resource=OPTION_CHAIN_RESOURCE,
+                        count=count,
+                    ))
+                else:
+                    usage.count = count
+            self._api_usage_counts[key] = count
 
     @property
     def connected(self) -> bool:
@@ -183,6 +250,7 @@ class BrokerService:
             "name": self.name,
             "connected": self.connected,
             "reason": None if self.connected else self.not_connected_reason,
+            "order_rate_limiter": self._orders_limit.snapshot(),
             "last_resync_at": self.last_resync_at.isoformat() if self.last_resync_at else None,
             "last_resync_error": self.last_resync_error,
             "resynced_orders": self.resynced_orders,
@@ -191,17 +259,23 @@ class BrokerService:
 
     # ---------- orders ----------
 
-    async def place_order(self, req: PlaceOrder) -> Order:
+    async def place_order(self, req: PlaceOrder, *, priority: bool = False) -> Order:
         """Place an order at most once per client order id (one is made up if missing).
         Placing again with the same id, also while the first call is still running, returns
         that order instead of sending a second one. Every order placement goes through here."""
         broker = self.require()
-        if req.client_order_id is None:
+        generated = req.client_order_id is None
+        if generated:
             req = req.model_copy(update={"client_order_id": new_client_order_id()})
         cid = req.client_order_id
         task = self._placing.get(cid)
         if task is None:
-            task = asyncio.ensure_future(self._place_once(broker, req))
+            # A locally generated id cannot already be in the ledger. Avoid a database round
+            # trip on the latency-critical first attempt; explicit ids still take the durable
+            # de-duplication path because callers may be retrying an earlier request.
+            task = asyncio.ensure_future(self._place_once(
+                broker, req, check_history=not generated, priority=priority,
+            ))
             self._placing[cid] = task
             task.add_done_callback(lambda _: self._placing.pop(cid, None))
         # Shielded: a caller that goes away (closed request) doesn't abandon a half-sent order.
@@ -212,17 +286,20 @@ class BrokerService:
         if not requests:
             return []
         broker = self.require()
+        generated = [request.client_order_id is None for request in requests]
         prepared = [
-            request if request.client_order_id is not None else request.model_copy(
+            request if not made_id else request.model_copy(
                 update={"client_order_id": new_client_order_id()},
             )
-            for request in requests
+            for request, made_id in zip(requests, generated, strict=True)
         ]
         # Mixed retries are safer through the mature single-order recovery path: each known or
         # unknown client id is checked against the ledger/orderbook before anything is resent.
         existing = [
-            await find_by_client_order_id(self.account_id, request.client_order_id)
-            for request in prepared
+            None if made_id else await find_by_client_order_id(
+                self.account_id, request.client_order_id,
+            )
+            for request, made_id in zip(prepared, generated, strict=True)
         ]
         if any(existing) or any(
             request.client_order_id in self._unknown_outcome for request in prepared
@@ -244,17 +321,21 @@ class BrokerService:
             self._unknown_outcome.discard(request.client_order_id)
         return orders
 
-    async def _place_once(self, broker: Broker, req: PlaceOrder) -> Order:
+    async def _place_once(
+        self, broker: Broker, req: PlaceOrder, *, check_history: bool = True,
+        priority: bool = False,
+    ) -> Order:
         cid = req.client_order_id
         # Already placed: the trade ledger recorded it when the broker reported it.
-        if (order := await find_by_client_order_id(self.account_id, cid)) is not None:
-            return order
-        if cid in self._unknown_outcome or not self.records_reliable():
+        if check_history:
+            if (order := await find_by_client_order_id(self.account_id, cid)) is not None:
+                return order
+        if cid in self._unknown_outcome or (check_history and not self.records_reliable()):
             # The last try got no answer (or the ledger missed updates), so it may have
             # reached the broker: look for it there.
             if found := next((o for o in await broker.get_orders() if o.client_order_id == cid), None):
                 return found
-        await self._orders_limit.acquire()
+        await self._orders_limit.acquire(priority=priority)
         try:
             order = await broker.place_order(req)
         except OrderError:
@@ -265,14 +346,16 @@ class BrokerService:
         self._unknown_outcome.discard(cid)
         return order
 
-    async def cancel_order(self, order_id: str) -> Order:
+    async def cancel_order(self, order_id: str, *, priority: bool = True) -> Order:
         """Every cancel goes through here (rate-limited like placements)."""
         broker = self.require()
-        await self._orders_limit.acquire()
+        await self._orders_limit.acquire(priority=priority)
         return await broker.cancel_order(order_id)
 
-    async def modify_order(self, order_id: str, limit_price: float) -> Order:
+    async def modify_order(
+        self, order_id: str, limit_price: float, *, priority: bool = False,
+    ) -> Order:
         """Every modify goes through here (rate-limited like placements)."""
         broker = self.require()
-        await self._orders_limit.acquire()
+        await self._orders_limit.acquire(priority=priority)
         return await broker.modify_order(order_id, limit_price)

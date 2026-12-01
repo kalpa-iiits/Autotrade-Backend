@@ -277,6 +277,20 @@ def test_rejection_is_recorded(deploy):
     assert instance(quiet, inst["id"])["position"] == 0
 
 
+def test_queued_ledger_update_pauses_entries_but_never_protective_exit(deploy, monkeypatch):
+    quiet = deploy(dep("a", quantity=1, max_position=2))
+    record = start_strategy(quiet, "a")
+    SCRIPT.append(("buy",))
+    tick(quiet)
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[record["id"]]
+    service = runtime(quiet).service
+    monkeypatch.setattr(service, "records_reliable", lambda: False)
+
+    assert runner._check(running, Side.SELL, 1, SYM) is None
+    assert "entries paused" in runner._check(running, Side.BUY, 1, SYM)
+
+
 OPT = "NSE:NIFTY26N0425000CE"  # an option, which the paper broker is taught a price for
 BOOK: dict = {}  # best "bid" / "ask" the paper broker reports for OPT; missing = last price
 
@@ -468,6 +482,83 @@ def test_option_entry_and_exit_use_depth_priced_limits(options):
     assert instance(quiet, inst["id"])["position"] == 0
 
 
+def test_fresh_option_chain_book_skips_redundant_entry_depth_request(options, monkeypatch):
+    from datetime import date
+
+    from app.brokers.base import OptionGreeks
+    from app.brokers.paper import PaperBroker
+
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    runner.running[inst["id"]].strategy.low_latency_option_pricing = True
+    runner._remember_option_books(ACCOUNT, [
+        OptionGreeks(OPT, "CE", 25_000, date(2026, 12, 3), 0.5, bid=199, ask=200),
+    ])
+
+    async def unexpected_depth(self, symbol):
+        raise AssertionError("fresh option-chain ask should avoid a depth REST request")
+
+    monkeypatch.setattr(PaperBroker, "get_depth", unexpected_depth)
+    SCRIPT.append(("buy", None, "entry", OPT))
+    tick(quiet)
+
+    assert option_orders(quiet) == [("BUY", 201.0, "FILLED")]
+    assert "option-chain ask 200" in signals(quiet, inst["id"])[0]["message"]
+
+
+def test_fresh_streamed_option_price_skips_exit_depth_and_quote_requests(options, monkeypatch):
+    from app.brokers.paper import PaperBroker
+
+    quiet, inst = options()
+    SCRIPT.append(("buy", None, "entry", OPT))
+    tick(quiet)
+    runner = quiet.app.state.strategy_runner
+    runner.running[inst["id"]].strategy.low_latency_option_pricing = True
+    run(quiet, runner.on_tick, ACCOUNT, OPT, 200.0)
+
+    async def unexpected_depth(self, symbol):
+        raise AssertionError("fresh streamed option price should avoid depth")
+
+    async def unexpected_quotes(self, symbols):
+        raise AssertionError("fresh streamed option price should avoid quote REST")
+
+    monkeypatch.setattr(PaperBroker, "get_depth", unexpected_depth)
+    monkeypatch.setattr(PaperBroker, "get_quotes", unexpected_quotes)
+    SCRIPT.append(("sell", 1, "exit", OPT))
+    tick(quiet)
+
+    assert option_orders(quiet)[1] == ("SELL", 194.0, "FILLED")
+    assert "stream last 200" in signals(quiet, inst["id"])[0]["message"]
+
+
+def test_low_latency_held_option_stream_is_released_after_exit(options, monkeypatch):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    running.strategy.low_latency_option_pricing = True
+    broker = runtime(quiet).service.broker
+    subscribed, unsubscribed = [], []
+
+    async def subscribe(symbols):
+        subscribed.extend(symbols)
+
+    async def unsubscribe(symbols):
+        unsubscribed.extend(symbols)
+
+    monkeypatch.setattr(broker, "subscribe", subscribe)
+    monkeypatch.setattr(broker, "unsubscribe", unsubscribe)
+    SCRIPT.extend([("buy", None, "entry", OPT), ("sell", 1, "exit", OPT)])
+
+    tick(quiet)
+    wait(quiet, 0.01)
+    tick(quiet)
+    wait(quiet, 0.01)
+
+    assert OPT in subscribed
+    assert OPT in unsubscribed
+    assert (ACCOUNT, OPT) not in runner._stream_prices
+
+
 def test_option_entry_price_guard_clamps_order_and_chase(options):
     quiet, inst = options()
     # The book ask is 200 and the normal entry buffer would submit 201. The strategy-level
@@ -551,6 +642,28 @@ def test_option_entry_reprices_immediately_before_first_interval(options, monkey
     SCRIPT.append(("buy", None, "entry", OPT))
     tick(quiet)
     wait(quiet, 0.05)  # much shorter than the configured one-second repeat interval
+
+    assert option_orders(quiet) == [("BUY", 200.0, "FILLED")]
+    assert instance(quiet, inst["id"])["position"] == 1
+
+
+def test_immediate_reprice_uses_fresh_depth_not_cached_entry_book(options, monkeypatch):
+    from datetime import date
+
+    from app.brokers.base import OptionGreeks
+
+    monkeypatch.setattr(settings, "option_reprice_interval", 1.0)
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    runner.running[inst["id"]].strategy.low_latency_option_pricing = True
+    runner._remember_option_books(ACCOUNT, [
+        OptionGreeks(OPT, "CE", 25_000, date(2026, 12, 3), 0.5, bid=189, ask=190),
+    ])
+    BOOK["ask"] = 199.0
+    SCRIPT.append(("buy", None, "entry", OPT))
+
+    tick(quiet)
+    wait(quiet, 0.05)  # the first chase runs immediately, before the one-second interval
 
     assert option_orders(quiet) == [("BUY", 200.0, "FILLED")]
     assert instance(quiet, inst["id"])["position"] == 1

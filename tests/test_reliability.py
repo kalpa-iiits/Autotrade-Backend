@@ -6,6 +6,7 @@ import asyncio
 import sqlite3
 import threading
 import time
+from datetime import date
 from decimal import Decimal
 
 import pytest
@@ -15,9 +16,11 @@ from pydantic import BaseModel
 from sqlalchemy import create_engine, select
 
 import app.main
+from app.accounts.models import BrokerApiUsage
 from app.brokers import zerodha
 from app.brokers.zerodha import ZerodhaBroker
 from app.core import db
+from app.core.broker_service import BrokerService, DailyApiQuotaExceeded
 from app.core.config import settings
 from app.core.connections import ConnectionManager
 from app.core.db import alembic_config
@@ -28,7 +31,7 @@ from app.orders.schemas import Order, OrderStatus, OrderType, Position, Side
 from app.strategies.base import Strategy, Tick
 from app.strategies.runner import StrategyError
 from app.trades.models import Fill
-from tests.conftest import TOKEN, run
+from tests.conftest import TOKEN, run, runtime
 from tests.test_fyers import FakeSocket, make_broker
 from tests.test_strategies import (  # noqa: F401
     CLOCK_SCRIPT,
@@ -495,6 +498,60 @@ def test_lock_file_defaults_next_to_the_sqlite_file(tmp_path):
 
 # ---------- rate limit ----------
 
+
+def test_option_chain_warm_quota_is_account_scoped_and_survives_service_restart(
+    client, monkeypatch,
+):
+    import app.core.broker_service as broker_service_module
+
+    day = [date(2026, 12, 1)]
+    monkeypatch.setattr(broker_service_module, "_today_ist", lambda: day[0])
+    response = client.post(
+        "/api/accounts", json={"broker": "paper", "label": "Other"}, headers=AUTH,
+    )
+    assert response.status_code == 201, response.text
+    other_account = response.json()["id"]
+
+    async def unused_broker():
+        raise AssertionError("quota reservation does not need a broker")
+
+    first = runtime(client).service
+    restarted = BrokerService(
+        settings, unused_broker, name="fyers", account_id=first.account_id,
+    )
+    other = runtime(client, other_account).service
+
+    async def scenario():
+        await first.reserve_option_chain_request(2)
+        # A fresh service has no in-memory count; it must reconstruct from the durable row.
+        await restarted.reserve_option_chain_request(2)
+        with pytest.raises(DailyApiQuotaExceeded):
+            await first.reserve_option_chain_request(2)
+        with pytest.raises(DailyApiQuotaExceeded):
+            await restarted.reserve_option_chain_request(2)
+
+        # The same daily limit belongs to each broker account, not the process or strategy.
+        await other.reserve_option_chain_request(2)
+        day[0] = date(2026, 12, 2)
+        await restarted.reserve_option_chain_request(2)
+
+        async with db.session() as session:
+            rows = list(await session.scalars(
+                select(BrokerApiUsage).order_by(
+                    BrokerApiUsage.account_id, BrokerApiUsage.trading_day,
+                )
+            ))
+        return [
+            (row.account_id, row.trading_day, row.resource, row.count) for row in rows
+        ]
+
+    assert run(client, scenario) == [
+        (first.account_id, date(2026, 12, 1), "option_chain_warm", 2),
+        (first.account_id, date(2026, 12, 2), "option_chain_warm", 1),
+        (other_account, date(2026, 12, 1), "option_chain_warm", 1),
+    ]
+
+
 def test_rate_limiter_spaces_out_calls():
     async def go():
         limiter = RateLimiter(rate=20, burst=1)
@@ -504,6 +561,121 @@ def test_rate_limiter_spaces_out_calls():
         return time.monotonic() - start
 
     assert asyncio.run(go()) >= 0.18  # 4 waits of 1/20 s
+
+
+def test_rate_limiter_reports_monotonic_token_waits_without_wall_clock_sleep():
+    async def go():
+        now = 0.0
+
+        def clock():
+            return now
+
+        async def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        limiter = RateLimiter(rate=2, burst=1, clock=clock, sleep=advance)
+        await limiter.acquire()  # the burst token is immediate
+        await limiter.acquire()  # the next token is available after 0.5 seconds
+        return limiter.snapshot()
+
+    stats = asyncio.run(go())
+    assert stats["acquisitions"] == 2
+    assert stats["throttled_acquisitions"] == 1
+    assert stats["pending"] == stats["cancelled_acquisitions"] == 0
+    assert stats["last_wait_seconds"] == stats["max_wait_seconds"] == 0.5
+    assert stats["total_wait_seconds"] == 0.5
+    assert stats["average_wait_seconds"] == 0.25
+
+
+def test_rate_limiter_reports_oldest_pending_age_and_cleans_up_cancellation():
+    async def go():
+        now = 0.0
+        sleeping = asyncio.Event()
+        never_release = asyncio.Event()
+
+        def clock():
+            return now
+
+        async def block(_seconds):
+            sleeping.set()
+            await never_release.wait()
+
+        limiter = RateLimiter(rate=1, burst=1, clock=clock, sleep=block)
+        await limiter.acquire()
+        waiting = asyncio.create_task(limiter.acquire())
+        await sleeping.wait()
+        now = 0.75
+        while_waiting = limiter.snapshot()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        return while_waiting, limiter.snapshot()
+
+    waiting, cancelled = asyncio.run(go())
+    assert waiting["pending"] == waiting["max_pending"] == 1
+    assert waiting["oldest_pending_seconds"] == 0.75
+    assert cancelled["pending"] == cancelled["oldest_pending_seconds"] == 0
+    assert cancelled["cancelled_acquisitions"] == 1
+
+
+def test_rate_limiter_protective_request_borrows_without_waiting_behind_entry():
+    async def go():
+        now = 0.0
+        normal_sleeping = asyncio.Event()
+        never_release = asyncio.Event()
+
+        def clock():
+            return now
+
+        async def block(_seconds):
+            normal_sleeping.set()
+            await never_release.wait()
+
+        limiter = RateLimiter(
+            rate=1, burst=1, priority_borrow=1, clock=clock, sleep=block,
+        )
+        await limiter.acquire()  # consume the ordinary burst token
+        normal = asyncio.create_task(limiter.acquire())
+        await normal_sleeping.wait()
+
+        # The normal caller is waiting for the next token, but it no longer holds the lock.
+        # A protective order consumes the reserved future token immediately.
+        await limiter.acquire(priority=True)
+        stats = limiter.snapshot()
+        normal.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await normal
+        return stats
+
+    stats = asyncio.run(go())
+    assert stats["priority_acquisitions"] == 1
+    assert stats["acquisitions"] == 2
+    assert stats["pending"] == 1
+
+
+def test_second_protective_request_waits_only_until_borrow_threshold():
+    async def go():
+        now = 0.0
+
+        def clock():
+            return now
+
+        async def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        limiter = RateLimiter(
+            rate=8, burst=1, priority_borrow=1, clock=clock, sleep=advance,
+        )
+        await limiter.acquire()
+        await limiter.acquire(priority=True)  # borrows immediately: token balance is -1
+        await limiter.acquire(priority=True)  # only 1/8s is needed to reach the zero threshold
+        return limiter.snapshot()
+
+    stats = asyncio.run(go())
+    assert stats["priority_acquisitions"] == 2
+    assert stats["last_wait_seconds"] == pytest.approx(0.125)
 
 
 # ---------- ledger failures ----------

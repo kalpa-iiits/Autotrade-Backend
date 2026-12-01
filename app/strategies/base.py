@@ -123,6 +123,12 @@ class Strategy(ABC):
     # with cloud-only risk state can disable that: their on_start() must cancel/contain the entry,
     # and the runner must not race that cancellation by making the entry more executable.
     resume_pending_option_entries: ClassVar[bool] = True
+    # Opt in only when a strategy deliberately maintains fresh option-chain/stream snapshots.
+    # Other option strategies retain the default fresh-depth REST pricing behavior.
+    low_latency_option_pricing: ClassVar[bool] = False
+    # A strategy with a hard local deadline may request a faster idle clock without increasing
+    # polling frequency for every other deployment.
+    clock_interval: ClassVar[float | None] = None
 
     # Timeframes this strategy may run on, and the one new deployments get by default.
     timeframes: ClassVar[tuple[str, ...]] = tuple(TIMEFRAMES)

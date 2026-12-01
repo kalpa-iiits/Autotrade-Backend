@@ -31,13 +31,14 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from time import monotonic
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from app.brokers import OrderError
-from app.brokers.base import Depth, OptionContract
+from app.brokers.base import Depth, OptionContract, OptionGreeks
 from app.core import db
 from app.core.broker_service import BrokerService
 from app.core.config import Settings
@@ -60,6 +61,12 @@ TERMINAL = {OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED}
 # Option contracts end in strike + CE/PE on every broker: NSE:NIFTY25O2825000CE, NFO:NIFTY25OCT25000CE.
 OPTION_SYMBOL = re.compile(r"\d(CE|PE)$")
 OPTION_TICK = Decimal("0.05")
+# An option-chain response was just observed by CloudTrader and already contains executable
+# bid/ask fields. Reusing that very recent book avoids a redundant depth REST round trip on
+# entry. A separately streamed LTP is kept even tighter and is used only with the existing
+# wider LTP protection buffer.
+OPTION_CHAIN_BOOK_MAX_AGE = 2.0
+OPTION_STREAM_PRICE_MAX_AGE = 1.0
 
 
 def option_limit_price(price: float, side: Side, buffer_pct: float) -> float:
@@ -272,7 +279,39 @@ class StrategyContext:
         service = self._runner.service(self._inst.account_id)
         if service is None:
             raise OrderError("Broker account not available")
-        return await service.require().get_option_greeks(self.symbol, expiry)
+        rows = await service.require().get_option_greeks(self.symbol, expiry)
+        if self._inst.strategy and self._inst.strategy.low_latency_option_pricing:
+            self._runner._remember_option_books(self._inst.account_id, rows)
+        return rows
+
+    async def warm_option_greeks(
+        self, expiry: date, daily_limit: int, request_started=None,
+    ):
+        """Background-only Greeks with a durable permit before every physical API request.
+
+        The ordinary ``option_greeks`` method deliberately has no permit callback, so a real
+        trigger bypasses warm-up quota persistence and remains on the broker hot path.
+        """
+        service = self._runner.service(self._inst.account_id)
+        if service is None:
+            raise OrderError("Broker account not available")
+
+        async def permit() -> None:
+            await service.reserve_option_chain_request(daily_limit)
+            if request_started is not None:
+                request_started()
+
+        rows = await service.require().get_option_greeks(
+            self.symbol, expiry, request_permit=permit,
+        )
+        if self._inst.strategy and self._inst.strategy.low_latency_option_pricing:
+            self._runner._remember_option_books(self._inst.account_id, rows)
+        return rows
+
+    def option_chain_warm_available(self, daily_limit: int) -> bool:
+        """Whether this account has not yet observed its durable warm quota as exhausted."""
+        service = self._runner.service(self._inst.account_id)
+        return bool(service and service.option_chain_warm_available(daily_limit))
 
     async def quote(self, symbol: str) -> float | None:
         """Last traded price for an auxiliary instrument such as the held option."""
@@ -420,6 +459,12 @@ class StrategyRunner:
         self._retry_wake = asyncio.Event()
         self._retry_task: asyncio.Task | None = None
         self._retry_forced = False  # retry_now: try even outside market hours
+        # Fresh option-chain bid/ask and streamed prices are local execution hints. They never
+        # replace the order chaser's fresh depth checks and expire quickly.
+        self._option_books: dict[tuple[int, str], tuple[float, float, float]] = {}
+        self._stream_prices: dict[tuple[int, str], tuple[float, float]] = {}
+        self._subscription_tasks: set[asyncio.Task] = set()
+        self._shutting_down = False
 
     def service(self, account_id: int) -> BrokerService | None:
         runtime = self.accounts.get(account_id)
@@ -429,7 +474,19 @@ class StrategyRunner:
 
     def symbols(self, account_id: int) -> set[str]:
         """Symbols this account's running strategies need; kept subscribed on its broker."""
-        return {inst.symbol for inst in self.running.values() if inst.account_id == account_id}
+        symbols = {
+            inst.symbol for inst in self.running.values() if inst.account_id == account_id
+        }
+        symbols.update(
+            inst.held_symbol
+            for inst in self.running.values()
+            if inst.account_id == account_id
+            and inst.held_symbol
+            and (inst.position or inst.pending_order_ids)
+            and inst.strategy is not None
+            and inst.strategy.low_latency_option_pricing
+        )
+        return symbols
 
     async def sync(self, deployments: list[Deployment]) -> None:
         """At startup: make strategy_instances match the deployments declared in code. Code
@@ -548,10 +605,17 @@ class StrategyRunner:
 
         if service.connected:
             try:
-                await service.broker.subscribe([config.symbol])
+                watched = [config.symbol]
+                if (
+                    inst.held_symbol
+                    and inst.strategy is not None
+                    and inst.strategy.low_latency_option_pricing
+                ):
+                    watched.append(inst.held_symbol)
+                await service.broker.subscribe(watched)
             except Exception as e:
                 # Stays running; the broker re-subscribes watched symbols when it (re)connects.
-                log.warning("Strategy %s: could not subscribe %s: %s", instance_id, config.symbol, e)
+                log.warning("Strategy %s: could not subscribe %s: %s", instance_id, watched, e)
 
     async def stop(self, instance_id: int, status: str = "stopped", error: str | None = None) -> None:
         inst = self.running.pop(instance_id, None)
@@ -570,9 +634,16 @@ class StrategyRunner:
             if inst is not None and self._stopping.get(instance_id) is inst:
                 del self._stopping[instance_id]
         service = self.service(inst.account_id) if inst is not None else None
-        if service is not None and service.connected and inst.symbol not in service.watched_symbols():
+        if service is not None and service.connected:
+            candidates = {inst.symbol}
+            if inst.held_symbol:
+                candidates.add(inst.held_symbol)
+            unwatched = sorted(candidates - service.watched_symbols())
             try:
-                await service.broker.unsubscribe([inst.symbol])
+                if unwatched:
+                    await service.broker.unsubscribe(unwatched)
+                    for symbol in unwatched:
+                        self._forget_option_price(inst.account_id, symbol)
             except Exception:
                 pass
 
@@ -585,6 +656,7 @@ class StrategyRunner:
 
     async def shutdown(self) -> None:
         """Server stopping: leave statuses as "running" so they resume on the next start."""
+        self._shutting_down = True
         if self._reconcile_task is not None:
             self._reconcile_task.cancel()
             self._reconcile_task = None
@@ -594,6 +666,14 @@ class StrategyRunner:
             self._retry_task = None
         for task in list(self._chases):
             task.cancel()
+        subscription_tasks = list(self._subscription_tasks)
+        if subscription_tasks:
+            _, pending = await asyncio.wait(subscription_tasks, timeout=5)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        self._subscription_tasks.clear()
         for inst in self.running.values():
             await self._end_worker(inst)
             if inst.strategy is not None:
@@ -759,8 +839,13 @@ class StrategyRunner:
     async def _clock(self, inst: RunningInstance) -> None:
         """Queues a clock event every `strategy_clock_interval` seconds while the instance has
         no ticks waiting (queued ticks wake it anyway), whether or not the feed is sending."""
+        interval = (
+            inst.strategy.clock_interval
+            if inst.strategy is not None and inst.strategy.clock_interval is not None
+            else self.settings.strategy_clock_interval
+        )
         while True:
-            await asyncio.sleep(self.settings.strategy_clock_interval)
+            await asyncio.sleep(interval)
             if inst.ticks.empty():
                 inst.enqueue(Clock(utcnow()))
 
@@ -803,6 +888,7 @@ class StrategyRunner:
     # ---------- broker events ----------
 
     async def on_tick(self, account_id: int, symbol: str, price: float) -> None:
+        self._stream_prices[(account_id, symbol)] = (monotonic(), float(price))
         tick = None
         for inst in list(self.running.values()):
             if inst.account_id != account_id or inst.symbol != symbol:
@@ -862,6 +948,14 @@ class StrategyRunner:
             # the strategy concurrently from the broker's order-update callback.
             if not inst.pending_order_ids and inst.worker is not None and not inst.worker.done():
                 inst.enqueue(Clock(utcnow()))
+        if (
+            inst.strategy is not None
+            and inst.strategy.low_latency_option_pricing
+            and inst.held_symbol == order.symbol
+            and not inst.positions.get(order.symbol)
+            and not inst.pending_order_ids
+        ):
+            self._unsubscribe_option(inst, order.symbol)
 
     def _start_chase(self, inst: RunningInstance, *args) -> None:
         """Start exactly one repricer for an order and bind it to terminal broker updates."""
@@ -890,8 +984,6 @@ class StrategyRunner:
             return "Broker account not available"
         if not service.connected:
             return f"Broker not connected: {service.not_connected_reason}"
-        if not service.records_reliable():
-            return "Trade ledger has unsaved order updates (see /health); orders paused"
         if inst.pending_order_ids:
             return f"Orders {sorted(inst.pending_order_ids)} are still open"
         auxiliary = bool(
@@ -906,7 +998,9 @@ class StrategyRunner:
             and new_position * current_position >= 0
         )
         if reduces_only:
-            return None  # limits must never stop a strategy from getting out of a position
+            return None  # persistence/risk limits must never stop a protective exit
+        if not service.records_reliable():
+            return "Trade ledger has queued or unsaved order updates (see /health); entries paused"
         if quantity > cfg.max_order_qty:
             return f"Quantity {quantity} is above max_order_qty {cfg.max_order_qty}"
         if abs(new_position) > cfg.max_position:
@@ -946,6 +1040,8 @@ class StrategyRunner:
                 )
             if symbol != inst.symbol and side == Side.BUY and signal.outcome == "placed":
                 inst.held_symbol = symbol
+                if inst.strategy and inst.strategy.low_latency_option_pricing:
+                    self._subscribe_option(inst, symbol)
             await self._record(signal, inst.account_id)
             return signal
 
@@ -983,6 +1079,9 @@ class StrategyRunner:
                     )
                     priced = await self._option_price(
                         inst.account_id, symbol, side, buffer_pct,
+                        use_cache=bool(
+                            inst.strategy and inst.strategy.low_latency_option_pricing
+                        ),
                     )
                     if priced is None:
                         signal.outcome = "rejected"
@@ -1077,20 +1176,114 @@ class StrategyRunner:
             log.info("No market depth for %s: %s", symbol, e)
             return None
 
+    def _remember_option_books(self, account_id: int, rows: list[OptionGreeks]) -> None:
+        """Remember executable fields from a freshly returned option-chain snapshot."""
+        observed = monotonic()
+        for row in rows:
+            bid = float(row.bid or 0)
+            ask = float(row.ask or 0)
+            if bid > 0 or ask > 0:
+                self._option_books[(account_id, row.symbol)] = (observed, bid, ask)
+
+    def _cached_option_price(
+        self, account_id: int, symbol: str, side: Side, buffer_pct: float,
+    ) -> tuple[float, str] | None:
+        """Return a very recent broker-observed option price without another REST request."""
+        now = monotonic()
+        cached = self._option_books.get((account_id, symbol))
+        if cached is not None:
+            observed, bid, ask = cached
+            age = now - observed
+            best = ask if side == Side.BUY else bid
+            if 0 <= age <= OPTION_CHAIN_BOOK_MAX_AGE and best > 0:
+                book_name = "ask" if side == Side.BUY else "bid"
+                return (
+                    option_limit_price(best, side, buffer_pct),
+                    f"option-chain {book_name} {best:g}; {age * 1000:.0f}ms old",
+                )
+
+        streamed = self._stream_prices.get((account_id, symbol))
+        if streamed is not None:
+            observed, last = streamed
+            age = now - observed
+            if 0 <= age <= OPTION_STREAM_PRICE_MAX_AGE and last > 0:
+                return (
+                    option_limit_price(last, side, self.settings.option_ltp_buffer_pct),
+                    f"stream last {last:g}; {age * 1000:.0f}ms old",
+                )
+        return None
+
+    def _subscribe_option(self, inst: RunningInstance, symbol: str) -> None:
+        """Warm a held option's streamed price off the order/strategy critical path."""
+        if self._shutting_down:
+            return
+        service = self.service(inst.account_id)
+        if service is None or not service.connected or service.broker is None:
+            return
+        task = asyncio.create_task(service.broker.subscribe([symbol]))
+        self._track_subscription_task(task, inst, symbol, "subscribe")
+
+    def _unsubscribe_option(self, inst: RunningInstance, symbol: str) -> None:
+        """Release an option stream after its position/order is fully terminal."""
+        if self._shutting_down:
+            self._forget_option_price(inst.account_id, symbol)
+            return
+        service = self.service(inst.account_id)
+        if service is None or not service.connected or service.broker is None:
+            self._forget_option_price(inst.account_id, symbol)
+            return
+
+        async def unsubscribe_if_unused() -> None:
+            if symbol in service.watched_symbols():
+                return
+            await service.broker.unsubscribe([symbol])
+            self._forget_option_price(inst.account_id, symbol)
+
+        task = asyncio.create_task(unsubscribe_if_unused())
+        self._track_subscription_task(task, inst, symbol, "unsubscribe")
+
+    def _forget_option_price(self, account_id: int, symbol: str) -> None:
+        self._option_books.pop((account_id, symbol), None)
+        self._stream_prices.pop((account_id, symbol), None)
+
+    def _track_subscription_task(
+        self, task: asyncio.Task, inst: RunningInstance, symbol: str, action: str,
+    ) -> None:
+        self._subscription_tasks.add(task)
+
+        def finished(done: asyncio.Task) -> None:
+            self._subscription_tasks.discard(done)
+            if done.cancelled():
+                return
+            try:
+                done.result()
+            except Exception:
+                log.warning(
+                    "Strategy %s: could not %s held option %s",
+                    inst.id, action, symbol, exc_info=True,
+                )
+
+        task.add_done_callback(finished)
+
     async def _option_price(self, account_id: int, symbol: str, side: Side,
-                            buffer_pct: float | None = None) -> tuple[float, str] | None:
+                            buffer_pct: float | None = None,
+                            use_cache: bool = True) -> tuple[float, str] | None:
         """Option limit from best ask for a buy or best bid for a sell.
 
         LTP is queried only when the relevant market depth is unavailable, and is still used
         to build a protected limit order rather than a market order.
         """
+        buffer_pct = (
+            self.settings.option_limit_buffer_pct if buffer_pct is None else buffer_pct
+        )
+        if use_cache:
+            if cached := self._cached_option_price(account_id, symbol, side, buffer_pct):
+                return cached
         depth = await self._depth(account_id, symbol)
         best = (depth.ask if side == Side.BUY else depth.bid) if depth else 0
         if best:
             book_name = "ask" if side == Side.BUY else "bid"
             basis = f"{book_name} {best:g}"
-            buffer_pct = (self.settings.option_limit_buffer_pct
-                          if buffer_pct is None else buffer_pct)
             return option_limit_price(best, side, buffer_pct), basis
         last = await self._quote(account_id, symbol)
         if last:
@@ -1115,7 +1308,10 @@ class StrategyRunner:
             buffer_pct = (self.settings.option_exit_limit_buffer_pct if closing
                           else self.settings.option_limit_buffer_pct)
             if priced := await self._option_price(
-                    inst.account_id, signal.symbol, side, buffer_pct):
+                    inst.account_id, signal.symbol, side, buffer_pct,
+                    use_cache=bool(
+                        inst.strategy and inst.strategy.low_latency_option_pricing
+                    )):
                 order_type = OrderType.LIMIT
                 limit_price, basis = priced
                 if option_price_guard is not None and not closing:
@@ -1130,10 +1326,13 @@ class StrategyRunner:
                 return
 
         try:
-            order = await service.place_order(PlaceOrder(
-                action="place_order", symbol=signal.symbol, side=side, quantity=quantity,
-                order_type=order_type, limit_price=limit_price, product=product,
-            ))
+            order = await service.place_order(
+                PlaceOrder(
+                    action="place_order", symbol=signal.symbol, side=side, quantity=quantity,
+                    order_type=order_type, limit_price=limit_price, product=product,
+                ),
+                priority=closing,
+            )
         except OrderError as e:
             signal.outcome, signal.message = "rejected", str(e)
             return
@@ -1192,7 +1391,8 @@ class StrategyRunner:
                 buffer_pct = (cfg.option_exit_limit_buffer_pct if closing
                               else cfg.option_limit_buffer_pct)
                 priced = await self._option_price(
-                    inst.account_id, symbol, side, buffer_pct=buffer_pct)
+                    inst.account_id, symbol, side, buffer_pct=buffer_pct, use_cache=False,
+                )
                 target = priced[0] if priced else None
                 if not closing:
                     if target is not None and option_price_guard is not None:
@@ -1209,7 +1409,7 @@ class StrategyRunner:
                 if target is None or sign * (target - limit) <= 0:
                     continue  # still priced to fill (or nothing to price from): give it time
                 try:
-                    order = await service.modify_order(order_id, target)
+                    order = await service.modify_order(order_id, target, priority=closing)
                 except Exception as e:  # e.g. the broker's limit on modifications per order
                     # A fill can win the race while the modify request is in flight. Pull the
                     # terminal broker state before attempting a redundant cancel.
@@ -1375,10 +1575,14 @@ class StrategyRunner:
         if checkpoint == inst.strategy_state:
             return
         async with db.session() as s, s.begin():
-            row = await s.get(StrategyInstance, inst.id)
-            if row is None:
+            updated = await s.scalar(
+                update(StrategyInstance)
+                .where(StrategyInstance.id == inst.id)
+                .values(strategy_state=checkpoint)
+                .returning(StrategyInstance.id)
+            )
+            if updated is None:
                 raise StrategyError(f"No strategy instance {inst.id}")
-            row.strategy_state = checkpoint
         inst.strategy_state = checkpoint
         inst.config.strategy_state = checkpoint
 

@@ -1,9 +1,9 @@
 """Fyers API v3 broker: real orders via REST, live ticks and order updates via WebSockets.
 
 The Fyers SDK is synchronous and runs its sockets on its own threads, so REST calls go
-through asyncio.to_thread and socket callbacks hop back onto the event loop through one queue,
-handled by one task: ticks and order updates reach listeners one at a time and in the order
-the sockets delivered them, as with the other brokers.
+through asyncio.to_thread and socket callbacks hop back onto the event loop through one queue.
+In-memory listeners see ticks and order updates there, in order; durable order bookkeeping
+continues on Broker's own ordered chain so it cannot hold up later ticks.
 """
 
 import asyncio
@@ -33,6 +33,7 @@ from app.brokers.base import (
     OptionContract,
     OptionGreeks,
     OrderError,
+    RequestPermit,
     Resolution,
 )
 from app.core.market import in_market_hours
@@ -59,6 +60,7 @@ SOCKET_RECONNECT_RETRIES = 50
 SOCKET_WATCHDOG_INTERVAL = 10.0  # seconds between liveness checks
 SOCKET_DOWN_CHECKS = 3  # ~30s down before we report a socket or restart it
 SOCKET_FAST_RESYNC_CHECKS = 60  # check the order book every 10s for the first ~10 min of an outage
+SHUTDOWN_DRAIN_TIMEOUT = 10.0
 # A refused handshake or token: retrying with the same token can never succeed.
 _AUTH_REJECTED = re.compile(r"Handshake status 40[13]\b|valid token", re.IGNORECASE)
 
@@ -318,6 +320,9 @@ class FyersBroker(Broker):
         self._watchdog_interval = watchdog_interval
         self._watchdog: asyncio.Task | None = None
         self._option_expiries: dict[tuple[str, date], str] = {}
+        # A discovery response lists every expiry. Single-flight it per underlying and cache all
+        # rows so concurrent CE/PE expiry loads spend one discovery request, not one each.
+        self._option_expiry_locks: dict[str, asyncio.Lock] = {}
 
     # ---------- lifecycle ----------
 
@@ -361,6 +366,9 @@ class FyersBroker(Broker):
             except asyncio.CancelledError:
                 pass
             self._watchdog = None
+        # Refuse callbacks before closing sockets. Messages already handed to the asyncio queue
+        # are drained below; callbacks racing shutdown close their never-scheduled coroutine.
+        self._loop = None
         # Close each socket on its own: an SDK error on one must not leave the other running.
         if self._order_socket is not None:
             prepare_order_socket_close(self._order_socket)
@@ -373,7 +381,12 @@ class FyersBroker(Broker):
             except Exception:
                 log.warning("Error while closing %s", type(sock).__name__, exc_info=True)
         self._data_socket = self._order_socket = None
-        self._loop = None
+        events = self._events
+        if events is not None and self._pump is not None:
+            try:
+                await asyncio.wait_for(events.join(), timeout=SHUTDOWN_DRAIN_TIMEOUT)
+            except asyncio.TimeoutError:
+                log.error("Timed out draining Fyers socket events during shutdown")
         if self._pump is not None:
             self._pump.cancel()
             try:
@@ -381,8 +394,11 @@ class FyersBroker(Broker):
             except asyncio.CancelledError:
                 pass
             self._pump = None
-        while self._events is not None and not self._events.empty():
-            self._events.get_nowait().close()  # never-run coroutines: no "never awaited" warning
+        while events is not None and not events.empty():
+            events.get_nowait().close()  # never-run coroutines: no "never awaited" warning
+            events.task_done()
+        self._events = None
+        await self._drain_order_updates(timeout=SHUTDOWN_DRAIN_TIMEOUT)
 
     async def _run_watchdog(self) -> None:
         """The SDK retries a dropped socket on its own, then gives up for good. Keep the banner
@@ -424,6 +440,8 @@ class FyersBroker(Broker):
                 await coro
             except Exception:
                 log.exception("Error handling a Fyers socket message")
+            finally:
+                self._events.task_done()
 
     # ---------- socket callbacks (run on SDK threads) ----------
 
@@ -485,15 +503,26 @@ class FyersBroker(Broker):
     def _on_order_message(self, message) -> None:
         data = message.get("orders") if isinstance(message, dict) else None
         if data and "id" in data:
-            self._schedule(self._record(_order_from_fyers(data)))
+            # Apply runner state now, but let durable/UI listeners finish on Broker's ordered
+            # background chain so an SQLite commit cannot hold up later market-data ticks.
+            self._schedule(self._record(_order_from_fyers(data), wait_for_deferred=False))
 
     def _schedule(self, coro) -> None:
         loop, events = self._loop, self._events
         if loop is None or events is None:
             coro.close()
             return
+
+        def enqueue() -> None:
+            # stop() gates producers before draining. A callback already crossing from an SDK
+            # thread must not append behind the drain after its queue was declared empty.
+            if self._loop is loop and self._events is events:
+                events.put_nowait(coro)
+            else:
+                coro.close()
+
         try:
-            loop.call_soon_threadsafe(events.put_nowait, coro)
+            loop.call_soon_threadsafe(enqueue)
         except RuntimeError:  # loop already closed (shutdown)
             coro.close()
 
@@ -547,32 +576,58 @@ class FyersBroker(Broker):
 
     async def get_option_greeks(
         self, underlying: str, expiry: date, strike_count: int = 50,
+        *, request_permit: RequestPermit | None = None,
     ) -> list[OptionGreeks]:
         """Fetch FYERS live delta/gamma/theta/vega/IV for a selected expiry."""
         key = (underlying, expiry)
         timestamp = self._option_expiries.get(key)
         if timestamp is None:
-            first = await asyncio.to_thread(self._model.optionchain, {
-                "symbol": underlying, "strikecount": 1, "timestamp": "", "greeks": "1",
-            })
-            if first.get("s") != "ok":
-                raise OrderError(first.get("message", f"Could not fetch option expiries for {underlying}"))
-            data = first.get("data") if isinstance(first.get("data"), dict) else first
-            wanted = expiry.strftime("%d-%m-%Y")
-            match = next((row for row in data.get("expiryData") or [] if row.get("date") == wanted), None)
-            if match is None or match.get("expiry") is None:
-                raise OrderError(f"FYERS option chain has no expiry {wanted} for {underlying}")
-            timestamp = str(match["expiry"])
-            self._option_expiries[key] = timestamp
-        response = await asyncio.to_thread(self._model.optionchain, {
+            lock = self._option_expiry_locks.setdefault(underlying, asyncio.Lock())
+            async with lock:
+                timestamp = self._option_expiries.get(key)
+                if timestamp is None:
+                    first = await self._option_chain_request({
+                        "symbol": underlying, "strikecount": 1,
+                        "timestamp": "", "greeks": "1",
+                    }, request_permit)
+                    if first.get("s") != "ok":
+                        raise OrderError(
+                            first.get(
+                                "message", f"Could not fetch option expiries for {underlying}",
+                            )
+                        )
+                    data = first.get("data") if isinstance(first.get("data"), dict) else first
+                    for row in data.get("expiryData") or []:
+                        raw_day, raw_timestamp = row.get("date"), row.get("expiry")
+                        if not raw_day or raw_timestamp is None:
+                            continue
+                        try:
+                            listed_day = datetime.strptime(str(raw_day), "%d-%m-%Y").date()
+                        except ValueError:
+                            continue
+                        self._option_expiries[(underlying, listed_day)] = str(raw_timestamp)
+                    timestamp = self._option_expiries.get(key)
+                    if timestamp is None:
+                        raise OrderError(
+                            f"FYERS option chain has no expiry {expiry:%d-%m-%Y} for {underlying}"
+                        )
+        response = await self._option_chain_request({
             "symbol": underlying,
             "strikecount": min(max(int(strike_count), 1), 50),
             "timestamp": timestamp,
             "greeks": "1",
-        })
+        }, request_permit)
         if response.get("s") != "ok":
             raise OrderError(response.get("message", f"Could not fetch option Greeks for {underlying}"))
         return parse_option_greeks(response, expiry)
+
+    async def _option_chain_request(
+        self, payload: dict, request_permit: RequestPermit | None,
+    ) -> dict:
+        """Make exactly one physical optionchain call after its optional durable permit."""
+        if request_permit is not None:
+            await request_permit()
+        return await asyncio.to_thread(self._model.optionchain, payload)
 
     # ---------- orders ----------
 
