@@ -39,13 +39,13 @@ from app.strategies.deployment import Deployment
 DEPLOYMENTS: list[Deployment] = [
     Deployment(
         key="nifty-second-candle-breakout-options",
-        label="NIFTY Second-Candle Breakout · TP30/SL5 · 0.50 Delta Options",
+        label="NIFTY Second-Candle Breakout · TP55/SL5 · 0.50 Delta Options",
         strategy=NiftySecondCandleBreakoutOptions,
         symbol="NSE:NIFTY50-INDEX",
         timeframe="1m",
         params=NiftySecondCandleBreakoutOptions.Params(
             stop_points=5,
-            target_points=30,
+            target_points=55,
             target_abs_delta=0.50,
         ),
         quantity=65,
