@@ -1,0 +1,992 @@
+import asyncio
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from app.brokers.base import Candle, OptionContract, OptionGreeks
+from app.strategies.base import Tick
+from app.strategies.builtin.nifty_second_candle_breakout_options import (
+    EXIT_RETRY,
+    HalfDeltaOptionLegs,
+    NiftySecondCandleBreakoutOptions,
+    pick_half_delta_contract,
+)
+from app.strategies.deployments import DEPLOYMENTS
+
+
+IST = ZoneInfo("Asia/Kolkata")
+DAY = date(2026, 1, 2)
+EXPIRY = date(2026, 12, 1)
+
+
+def option_chain() -> list[OptionContract]:
+    return [
+        OptionContract(f"NSE:NIFTY0112{strike}{kind}", kind, float(strike), EXPIRY, 65)
+        for strike in (24_900, 24_950, 25_000, 25_050, 25_100)
+        for kind in ("CE", "PE")
+    ]
+
+
+def option_greeks() -> list[OptionGreeks]:
+    return [
+        # Wrong-signed rows are deliberately closest to 0.50 and must be ignored.
+        OptionGreeks("NSE:NIFTY011224900CE", "CE", 24_900, EXPIRY, -0.500, bid=120, ask=121),
+        OptionGreeks("NSE:NIFTY011224950CE", "CE", 24_950, EXPIRY, +0.470, bid=110, ask=111),
+        OptionGreeks("NSE:NIFTY011225000CE", "CE", 25_000, EXPIRY, +0.510, bid=100, ask=101),
+        OptionGreeks("NSE:NIFTY011225100PE", "PE", 25_100, EXPIRY, +0.500, bid=120, ask=121),
+        OptionGreeks("NSE:NIFTY011225050PE", "PE", 25_050, EXPIRY, -0.430, bid=110, ask=111),
+        OptionGreeks("NSE:NIFTY011225000PE", "PE", 25_000, EXPIRY, -0.490, bid=100, ask=101),
+    ]
+
+
+def test_half_delta_picker_uses_positive_call_and_negative_put_delta():
+    contracts = option_chain()
+    rows = option_greeks()
+
+    call_greek, call = pick_half_delta_contract(contracts, rows, "CE", EXPIRY)
+    put_greek, put = pick_half_delta_contract(contracts, rows, "PE", EXPIRY)
+
+    assert call is not None and call.symbol == "NSE:NIFTY011225000CE"
+    assert call_greek is not None and call_greek.delta == pytest.approx(+0.51)
+    assert put is not None and put.symbol == "NSE:NIFTY011225000PE"
+    assert put_greek is not None and put_greek.delta == pytest.approx(-0.49)
+
+
+class OptionCtx:
+    def __init__(self, *, quantity: int = 140):
+        self.position = 0
+        self.quantity = quantity
+        self.last_price = 25_000.0
+        self.held_symbol = None
+        self.order_pending = False
+        self.entry_orders_available = True
+        self.calls: list[tuple[str, int, str, str | None]] = []
+        self.logs: list[str] = []
+
+    async def option_contracts(self):
+        return option_chain()
+
+    async def buy(self, quantity=None, reason=None, symbol=None, product=None, max_price=None):
+        self.calls.append(("BUY", quantity, symbol, reason))
+        self.position += quantity
+        self.held_symbol = symbol
+
+    async def sell(self, quantity=None, reason=None, symbol=None, product=None):
+        self.calls.append(("SELL", quantity, symbol, reason))
+        self.position -= quantity
+
+    def log(self, message):
+        self.logs.append(message)
+
+
+class GreeksOptionCtx(OptionCtx):
+    async def option_greeks(self, expiry):
+        assert expiry == EXPIRY
+        return option_greeks()
+
+
+def fixed_option_day(monkeypatch):
+    import app.strategies.builtin.nifty_second_candle_breakout_options as module
+
+    class Now:
+        @staticmethod
+        def now(tz=None):
+            return datetime(2026, 12, 1, 12, 0, tzinfo=tz)
+
+    monkeypatch.setattr(module, "datetime", Now)
+
+
+def test_option_signals_buy_half_delta_contracts_and_exit_the_held_symbol(monkeypatch):
+    fixed_option_day(monkeypatch)
+
+    async def scenario():
+        ctx = GreeksOptionCtx()
+        legs = HalfDeltaOptionLegs(ctx)
+        await legs.buy(reason="long reference-high cross")
+        assert legs.position == 130
+        await legs.exit("target +20")
+        await legs.sell(reason="short reference-low cross")
+        assert legs.position == -130
+        await legs.exit("stop -5")
+        return ctx
+
+    ctx = asyncio.run(scenario())
+    assert [(side, quantity, symbol) for side, quantity, symbol, _ in ctx.calls] == [
+        ("BUY", 130, "NSE:NIFTY011225000CE"),
+        ("SELL", 130, "NSE:NIFTY011225000CE"),
+        ("BUY", 130, "NSE:NIFTY011225000PE"),
+        ("SELL", 130, "NSE:NIFTY011225000PE"),
+    ]
+    assert "delta +0.510" in ctx.calls[0][3]
+    assert "delta -0.490" in ctx.calls[2][3]
+
+
+@pytest.mark.parametrize("with_empty_chain", [False, True])
+def test_option_entry_is_strictly_skipped_without_live_greeks(monkeypatch, with_empty_chain):
+    fixed_option_day(monkeypatch)
+
+    class NoGreeksCtx(OptionCtx):
+        pass
+
+    class EmptyGreeksCtx(OptionCtx):
+        async def option_greeks(self, expiry):
+            return []
+
+    async def scenario():
+        ctx = EmptyGreeksCtx() if with_empty_chain else NoGreeksCtx()
+        await HalfDeltaOptionLegs(ctx).buy(reason="long reference-high cross")
+        return ctx
+
+    ctx = asyncio.run(scenario())
+    assert ctx.calls == []
+    assert any("greek" in message.lower() and "skip" in message.lower() for message in ctx.logs)
+
+
+class ReplayCtx:
+    def __init__(self):
+        self.symbol = "NSE:NIFTY50-INDEX"
+        self.position = 0
+        self.quantity = 65
+        self.last_price = None
+        self.average_entry_price = None
+        self.strategy_state = {}
+        self.entries: list[tuple[str, float, datetime, str | None]] = []
+        self.exits: list[tuple[float, datetime, str | None]] = []
+        self.events: list[tuple] = []
+
+    def mark(self, price, at):
+        self.last_price = price
+
+    async def buy_at(self, price, at, reason=None, quantity=None):
+        self.position = quantity or self.quantity
+        self.average_entry_price = price
+        event = ("BUY", price, at, reason)
+        self.entries.append(event)
+        self.events.append(event)
+
+    async def sell_at(self, price, at, reason=None, quantity=None):
+        self.position = -(quantity or self.quantity)
+        self.average_entry_price = price
+        event = ("SELL", price, at, reason)
+        self.entries.append(event)
+        self.events.append(event)
+
+    async def exit_at(self, price, at, reason=None):
+        self.exits.append((price, at, reason))
+        self.events.append(("EXIT", price, at, reason))
+        self.position = 0
+        self.average_entry_price = None
+
+    async def save_strategy_state(self, state):
+        self.strategy_state = dict(state)
+
+
+def at(hhmm: str) -> datetime:
+    hour, minute = map(int, hhmm.split(":"))
+    return datetime.combine(DAY, time(hour, minute), IST)
+
+
+def candle(hhmm: str, open_: float, high: float, low: float, close: float) -> Candle:
+    return Candle(at(hhmm), open_, high, low, close)
+
+
+def reference_minutes() -> list[Candle]:
+    # The first five minutes are deliberately irrelevant. The fixed second-candle
+    # range, 09:20-09:24, is high 110 and low 95.
+    return [
+        candle("09:15", 100, 101, 99, 100),
+        candle("09:16", 100, 101, 99, 100),
+        candle("09:17", 100, 101, 99, 100),
+        candle("09:18", 100, 101, 99, 100),
+        candle("09:19", 100, 101, 99, 100),
+        candle("09:20", 100, 105, 99, 104),
+        candle("09:21", 104, 108, 103, 107),
+        candle("09:22", 107, 110, 105, 109),
+        candle("09:23", 109, 109, 95, 97),
+        candle("09:24", 97, 103, 96, 100),
+    ]
+
+
+def make_replay():
+    ctx = ReplayCtx()
+    strategy = NiftySecondCandleBreakoutOptions(
+        NiftySecondCandleBreakoutOptions.Params(), ctx, 60,
+    )
+    asyncio.run(strategy.on_start())
+    return strategy, ctx
+
+
+def replay(strategy, *candles):
+    async def scenario():
+        for row in candles:
+            await strategy.on_backtest_candle(row)
+
+    asyncio.run(scenario())
+
+
+def test_second_reference_candle_enters_at_0925_and_uses_tp20():
+    strategy, ctx = make_replay()
+    replay(
+        strategy,
+        *reference_minutes(),
+        candle("09:25", 100, 115, 99, 111),
+        candle("09:26", 111, 131, 110, 130),
+    )
+
+    assert [(side, price, opened.strftime("%H:%M")) for side, price, opened, _ in ctx.entries] == [
+        ("BUY", 110, "09:25"),
+    ]
+    assert ctx.exits[0][0] == 130
+    assert ctx.exits[0][2].lower() in ("target", "tp")
+
+
+def test_incomplete_second_reference_candle_fails_closed():
+    strategy, _ = make_replay()
+    incomplete = [row for row in reference_minutes() if row.start != at("09:21")]
+
+    with pytest.raises(RuntimeError, match="reference minutes"):
+        replay(strategy, *incomplete)
+
+
+def test_entry_minute_path_can_stop_short_at_five_points():
+    strategy, ctx = make_replay()
+    # Bullish minute path is O-L-H-C: cross the low first, then rally through the short stop.
+    replay(strategy, *reference_minutes(), candle("09:25", 100, 106, 94, 101))
+
+    assert [(side, price) for side, price, *_ in ctx.entries] == [("SELL", 95)]
+    assert ctx.exits[0][0] == 100
+    assert ctx.exits[0][2].lower() in ("stop", "sl")
+
+
+def test_older_position_with_stop_and_target_in_one_minute_takes_stop_first():
+    strategy, ctx = make_replay()
+    replay(
+        strategy,
+        *reference_minutes(),
+        candle("09:25", 100, 112, 99, 111),
+        candle("09:26", 111, 131, 104, 112),
+    )
+
+    assert ctx.entries[0][:2] == ("BUY", 110)
+    assert ctx.exits[0][0] == 105
+    assert ctx.exits[0][2].lower() in ("stop", "sl")
+
+
+def test_reentry_requires_completed_return_and_never_occurs_on_exit_minute():
+    strategy, ctx = make_replay()
+    replay(
+        strategy,
+        *reference_minutes(),
+        candle("09:25", 100, 112, 99, 111),   # long at 110
+        candle("09:26", 111, 112, 104, 106),  # stop; no same-minute re-entry
+        candle("09:27", 111, 114, 110.5, 113),  # still outside, so not re-armed
+        candle("09:28", 108, 109, 101, 105),  # completed wholly below high: re-arm
+        candle("09:29", 105, 112, 103, 111),  # fresh cross
+    )
+
+    assert [(side, price) for side, price, *_ in ctx.entries] == [
+        ("BUY", 110),
+        ("BUY", 110),
+    ]
+    assert [opened.strftime("%H:%M") for _, _, opened, _ in ctx.entries] == ["09:25", "09:29"]
+
+
+def test_1529_flattens_at_close_and_cannot_open_a_new_position():
+    strategy, ctx = make_replay()
+    replay(
+        strategy,
+        *reference_minutes(),
+        candle("09:25", 100, 112, 99, 111),
+        candle("15:29", 111, 112, 108, 109),
+    )
+    assert ctx.exits[-1][0] == 109
+    assert "15:29" in ctx.exits[-1][2] or "eod" in ctx.exits[-1][2].lower()
+
+    flat_strategy, flat_ctx = make_replay()
+    replay(
+        flat_strategy,
+        *reference_minutes(),
+        candle("15:29", 100, 115, 99, 111),
+    )
+    assert flat_ctx.entries == []
+
+
+def test_rules_and_deployment_describe_exact_option_execution():
+    params = NiftySecondCandleBreakoutOptions.Params()
+    assert params.stop_points == 5
+    assert params.target_points == 20
+
+    rules = NiftySecondCandleBreakoutOptions.rules(params)
+    text = " ".join(
+        [NiftySecondCandleBreakoutOptions.description, *NiftySecondCandleBreakoutOptions.tags]
+        + [rule["title"] for rule in rules]
+        + [condition for rule in rules for condition in rule["conditions"]]
+    ).lower()
+    assert "09:20" in text and "09:24" in text and "09:25" in text and "15:29" in text
+    assert ("0.50" in text or "0.5" in text) and "call" in text and "put" in text
+    assert "20" in text and "5" in text
+
+    deployment = next(
+        item for item in DEPLOYMENTS if item.key == "nifty-second-candle-breakout-options"
+    )
+    assert deployment.strategy is NiftySecondCandleBreakoutOptions
+    assert deployment.symbol == "NSE:NIFTY50-INDEX"
+    assert deployment.timeframe == "1m"
+    assert deployment.quantity == deployment.backtest_fixed_quantity == 65
+    assert deployment.max_order_qty == deployment.max_position == 1_800
+    assert deployment.strategy.capital_sizing is False
+
+
+class LiveStrategyCtx:
+    """Small synchronous-fill context for deterministic live-helper regressions."""
+
+    def __init__(self):
+        self.symbol = "NSE:NIFTY50-INDEX"
+        self.position = 0
+        self.quantity = 65
+        self.last_price = 100.0
+        self.held_symbol = None
+        self.order_pending = False
+        self.entry_orders_available = True
+        self.strategy_state = {}
+        self.history_candles: list[Candle] = []
+        self.buy_calls: list[tuple[str | None, object]] = []
+        self.sell_calls: list[tuple[str | None, object]] = []
+        self.exit_calls: list[tuple[str | None, object]] = []
+        self.saved: list[dict] = []
+        self.logs: list[str] = []
+
+    async def history(self, resolution="1", days=1):
+        assert resolution == "1"
+        return self.history_candles
+
+    async def buy(self, quantity=None, reason=None, product=None):
+        self.buy_calls.append((reason, product))
+        self.position += quantity or self.quantity
+
+    async def sell(self, quantity=None, reason=None, product=None):
+        self.sell_calls.append((reason, product))
+        self.position -= quantity or self.quantity
+
+    async def exit(self, reason=None, product=None):
+        self.exit_calls.append((reason, product))
+        self.position = 0
+
+    async def save_strategy_state(self, state):
+        self.strategy_state = dict(state)
+        self.saved.append(dict(state))
+
+    def log(self, message):
+        self.logs.append(message)
+
+
+def make_live(ctx=None):
+    ctx = ctx or LiveStrategyCtx()
+    strategy = NiftySecondCandleBreakoutOptions(
+        NiftySecondCandleBreakoutOptions.Params(), ctx, 60,
+    )
+    asyncio.run(strategy.on_start())
+    return strategy, ctx
+
+
+def prime_live_trade(strategy, ctx, *, direction=1, entry=110.0, minute="10:00"):
+    strategy.day = DAY
+    strategy.reference_high = 110.0
+    strategy.reference_low = 95.0
+    strategy._last_completed_minute = at("09:59")
+    strategy._install_trade(direction, entry, at(minute))
+    ctx.position = 65 if direction > 0 else -65
+
+
+def live_entry(ctx):
+    if ctx.buy_calls:
+        side, reason = "BUY", ctx.buy_calls[0][0]
+    elif ctx.sell_calls:
+        side, reason = "SELL", ctx.sell_calls[0][0]
+    else:
+        return None
+    return side, float(reason.split(" entry ", 1)[1].split(";", 1)[0])
+
+
+def feed_live_path(strategy, ctx, row):
+    path = strategy._path(row)
+
+    async def scenario():
+        for offset, price in zip((0, 20, 40, 59), path, strict=True):
+            await strategy.on_tick(Tick(ctx.symbol, price, row.start + timedelta(seconds=offset)))
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("row", "expected"), [
+    (candle("09:25", 100, 115, 99, 111), ("BUY", 110)),
+    (candle("09:25", 100, 106, 94, 99), ("SELL", 95)),
+    (candle("09:25", 112, 115, 111, 114), ("BUY", 112)),
+    (candle("09:25", 93, 94, 90, 91), ("SELL", 93)),
+    (candle("09:25", 100, 111, 94, 100), ("SELL", 95)),
+    (candle("09:25", 100, 111, 94, 99), ("BUY", 110)),
+])
+def test_live_trigger_matches_tester_for_the_same_assumed_minute_path(row, expected):
+    replay_strategy, replay_ctx = make_replay()
+    replay(replay_strategy, *reference_minutes(), row)
+
+    live_strategy, live_ctx = make_live()
+    live_strategy.day = DAY
+    live_strategy.reference_high = 110.0
+    live_strategy.reference_low = 95.0
+    live_strategy._last_completed_minute = at("09:24")
+    live_strategy._observed_minute = at("09:24")
+    live_strategy._last_tick_at = at("09:24") + timedelta(seconds=59)
+    feed_live_path(live_strategy, live_ctx, row)
+
+    assert (replay_ctx.entries[0][0], replay_ctx.entries[0][1]) == expected
+    assert live_entry(live_ctx) == expected
+
+
+def test_exact_minute_open_is_not_suppressed_on_cold_start():
+    strategy, ctx = make_live()
+    strategy.day = DAY
+    strategy.reference_high = 110.0
+    strategy.reference_low = 95.0
+    strategy._last_completed_minute = at("09:24")
+
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 112.0, at("09:25"))))
+
+    assert live_entry(ctx) == ("BUY", 112.0)
+    assert strategy._skip_entry_minute is None
+
+
+def test_delayed_first_tick_after_feed_gap_is_not_mislabelled_as_minute_open():
+    strategy, ctx = make_live()
+    strategy.day = DAY
+    strategy.reference_high = 110.0
+    strategy.reference_low = 95.0
+    strategy._last_completed_minute = at("10:00")
+    strategy._observed_minute = at("10:00")
+    strategy._last_tick_at = at("10:00").replace(second=5)
+
+    delayed = at("10:01").replace(second=40)
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 115.0, delayed)))
+
+    assert live_entry(ctx) is None
+    assert strategy._skip_entry_minute == at("10:01")
+
+
+def test_open_gap_is_buffered_until_reference_history_is_published():
+    class DelayedReferenceCtx(LiveStrategyCtx):
+        def __init__(self):
+            super().__init__()
+            self.history_calls = 0
+
+        async def history(self, resolution="1", days=1):
+            self.history_calls += 1
+            rows = reference_minutes()[5:]
+            return rows[:-1] if self.history_calls == 1 else rows
+
+    strategy, ctx = make_live(DelayedReferenceCtx())
+
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 112.0, at("09:25"))))
+    asyncio.run(strategy.on_clock(at("09:25").replace(second=6)))
+
+    assert ctx.history_calls == 2
+    assert live_entry(ctx) == ("BUY", 112.0)
+
+
+def test_buffered_entry_path_applies_the_same_entry_minute_stop_as_tester():
+    class DelayedReferenceCtx(LiveStrategyCtx):
+        def __init__(self):
+            super().__init__()
+            self.history_calls = 0
+
+        async def history(self, resolution="1", days=1):
+            self.history_calls += 1
+            rows = reference_minutes()[5:]
+            return rows[:-1] if self.history_calls == 1 else rows
+
+    strategy, ctx = make_live(DelayedReferenceCtx())
+
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 100.0, at("09:25"))))
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 112.0, at("09:25").replace(second=2))))
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 104.0, at("09:25").replace(second=4))))
+    asyncio.run(strategy.on_clock(at("09:25").replace(second=6)))
+
+    assert live_entry(ctx) == ("BUY", 110.0)
+    assert len(ctx.exit_calls) == 1
+    assert "SL 105.00" in ctx.exit_calls[0][0]
+    assert ctx.position == 0
+    assert strategy._last_exit_minute == at("09:25")
+
+
+def test_live_rearms_from_completed_minute_while_position_is_open():
+    strategy, ctx = make_live()
+    prime_live_trade(strategy, ctx, minute="09:59")
+    strategy.long_armed = False
+    strategy._last_completed_minute = at("09:59")
+    strategy._observed_minute = at("10:00")
+    strategy._last_tick_at = at("10:00").replace(second=59)
+    ctx.history_candles = [candle("10:00", 108, 109, 106, 108)]
+
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 108.0, at("10:01"))))
+
+    assert ctx.position == 65
+    assert strategy.long_armed
+    assert strategy._last_completed_minute == at("10:00")
+
+
+def test_reconnect_applies_older_completed_stop_before_current_target_tick():
+    strategy, ctx = make_live()
+    prime_live_trade(strategy, ctx, minute="09:59")
+    strategy._entry_filled_minute = at("09:59")
+    strategy._last_completed_minute = at("09:59")
+    ctx.history_candles = [candle("10:00", 111, 112, 104, 106)]
+
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 130.0, at("10:01").replace(second=30))))
+
+    assert len(ctx.exit_calls) == 1
+    assert "SL 105.00" in ctx.exit_calls[0][0]
+    assert "10:00" in ctx.exit_calls[0][0]
+
+
+def test_live_history_does_not_apply_pre_entry_low_to_entry_minute_stop():
+    strategy, ctx = make_live()
+    prime_live_trade(strategy, ctx)
+    # The low happened before the 110 breakout in this bullish minute. Completed-minute
+    # reconciliation must not treat it as a post-entry breach of the 105 stop.
+    ctx.history_candles = [candle("10:00", 100, 112, 90, 111)]
+
+    current = at("10:01").replace(second=5)
+    assert asyncio.run(strategy._sync_completed_minutes(current))
+
+    assert ctx.exit_calls == []
+    assert strategy._exit_reason is None
+    assert ctx.position == 65
+
+
+def test_live_history_applies_post_breakout_stop_in_entry_minute():
+    strategy, ctx = make_live()
+    prime_live_trade(strategy, ctx)
+    strategy._entry_filled_minute = at("10:00")
+    strategy._last_completed_minute = at("09:59")
+    # Bullish path O-L-H-C: 99 is before the 110 entry, then the 104 close crosses its 105 stop.
+    ctx.history_candles = [candle("10:00", 100, 112, 99, 104)]
+
+    current = at("10:01").replace(second=5)
+    assert asyncio.run(strategy._sync_completed_minutes(current))
+
+    assert len(ctx.exit_calls) == 1
+    assert "SL 105.00" in ctx.exit_calls[0][0]
+    assert ctx.position == 0
+
+
+def test_completed_stop_cancels_zero_fill_pending_entry():
+    class CancellableCtx(LiveStrategyCtx):
+        def __init__(self):
+            super().__init__()
+            self.cancel_reasons = []
+
+        async def cancel_pending_entry(self, reason):
+            self.cancel_reasons.append(reason)
+            self.order_pending = False
+
+    strategy, ctx = make_live(CancellableCtx())
+    strategy.day = DAY
+    strategy.reference_high = 110.0
+    strategy.reference_low = 95.0
+    strategy._last_completed_minute = at("10:00")
+    strategy._install_trade(1, 110.0, at("10:00"))
+    strategy._entry_pending_direction = 1
+    ctx.order_pending = True
+    ctx.history_candles = [candle("10:01", 111, 112, 104, 106)]
+
+    assert asyncio.run(strategy._sync_completed_minutes(at("10:02").replace(second=5)))
+
+    assert len(ctx.cancel_reasons) == 1
+    assert "SL 105.00" in ctx.cancel_reasons[0]
+    assert not ctx.order_pending
+    assert strategy._last_exit_minute == at("10:01")
+
+
+def test_stop_intent_latches_during_partial_entry_and_exits_when_pending_clears():
+    strategy, ctx = make_live()
+    prime_live_trade(strategy, ctx)
+    ctx.position = 30  # the live option entry has partially filled
+    ctx.order_pending = True
+    strategy._entry_pending_direction = 1
+    now = at("10:00").replace(second=30)
+
+    asyncio.run(strategy._manage_live_price(104.0, now))
+
+    assert ctx.exit_calls == []
+    assert strategy._exit_reason is not None and "stop" in strategy._exit_reason
+    assert ctx.saved[-1]["exit_reason"] == strategy._exit_reason
+
+    ctx.order_pending = False
+    asyncio.run(strategy._reconcile_transitions(now.replace(second=31)))
+
+    assert len(ctx.exit_calls) == 1
+    assert ctx.exit_calls[0][0] == strategy._exit_reason
+    assert ctx.position == 0
+
+
+def test_zero_fill_entry_is_cancelled_when_cloud_stop_fires():
+    class CancellableCtx(LiveStrategyCtx):
+        def __init__(self):
+            super().__init__()
+            self.cancel_reasons = []
+
+        async def cancel_pending_entry(self, reason):
+            self.cancel_reasons.append(reason)
+            self.order_pending = False
+
+    strategy, ctx = make_live(CancellableCtx())
+    strategy.day = DAY
+    strategy.reference_high = 110.0
+    strategy.reference_low = 95.0
+    strategy._install_trade(1, 110.0, at("10:00"))
+    strategy._entry_pending_direction = 1
+    ctx.order_pending = True
+
+    asyncio.run(strategy._manage_live_price(104.0, at("10:00").replace(second=30)))
+
+    assert len(ctx.cancel_reasons) == 1 and "stop" in ctx.cancel_reasons[0]
+    assert ctx.exit_calls == []
+    assert strategy._entry_pending_direction == 0
+    assert strategy.entry_price is strategy.stop is strategy.target is None
+
+
+def test_partial_entry_is_cancelled_then_flattened_without_cancelling_its_exit():
+    class PartialCtx(LiveStrategyCtx):
+        async def cancel_pending_entry(self, reason):
+            self.order_pending = False
+
+    strategy, ctx = make_live(PartialCtx())
+    strategy.day = DAY
+    strategy.reference_high = 110.0
+    strategy.reference_low = 95.0
+    strategy._install_trade(1, 110.0, at("10:00"))
+    strategy._entry_pending_direction = 1
+    ctx.position = 30
+    ctx.order_pending = True
+
+    asyncio.run(strategy._manage_live_price(104.0, at("10:00").replace(second=30)))
+
+    assert strategy._entry_pending_direction == 0
+    assert len(ctx.exit_calls) == 1
+    assert "stop" in ctx.exit_calls[0][0]
+    assert ctx.position == 0
+
+
+def test_failed_zero_fill_cancellation_is_retried_on_the_next_tick():
+    class RetryCancelCtx(LiveStrategyCtx):
+        def __init__(self):
+            super().__init__()
+            self.cancel_calls = 0
+
+        async def cancel_pending_entry(self, reason):
+            self.cancel_calls += 1
+            if self.cancel_calls > 1:
+                self.order_pending = False
+
+    strategy, ctx = make_live(RetryCancelCtx())
+    strategy.day = DAY
+    strategy.reference_high = 110.0
+    strategy.reference_low = 95.0
+    strategy._install_trade(1, 110.0, at("10:00"))
+    strategy._entry_pending_direction = 1
+    ctx.order_pending = True
+
+    asyncio.run(strategy._manage_live_price(104.0, at("10:00").replace(second=30)))
+    assert ctx.cancel_calls == 1 and ctx.order_pending
+    asyncio.run(strategy._manage_live_price(106.0, at("10:00").replace(second=36)))
+
+    assert ctx.cancel_calls == 2
+    assert not ctx.order_pending
+    assert strategy._entry_pending_direction == 0
+
+
+def test_live_clock_cancels_zero_fill_entry_at_152945():
+    class CancellableCtx(LiveStrategyCtx):
+        async def cancel_pending_entry(self, reason):
+            self.order_pending = False
+
+    strategy, ctx = make_live(CancellableCtx())
+    strategy.day = DAY
+    strategy.reference_high = 110.0
+    strategy.reference_low = 95.0
+    strategy._last_completed_minute = at("15:28")
+    strategy._install_trade(1, 110.0, at("15:28"))
+    strategy._entry_pending_direction = 1
+    ctx.order_pending = True
+
+    asyncio.run(strategy.on_clock(at("15:29").replace(second=45)))
+
+    assert not ctx.order_pending
+    assert strategy._entry_pending_direction == 0
+    assert strategy.entry_price is strategy.stop is strategy.target is None
+
+
+def test_partial_fill_uses_broker_first_fill_minute_for_history_recovery():
+    strategy, ctx = make_live()
+    strategy.day = DAY
+    strategy.reference_high = 110.0
+    strategy.reference_low = 95.0
+    strategy._last_completed_minute = at("09:59")
+    strategy._install_trade(1, 110.0, at("10:00"))
+    strategy._entry_pending_direction = 1
+    ctx.position = 30
+    ctx.order_pending = True
+    ctx.entry_fill_at = at("10:00").replace(second=10)
+
+    asyncio.run(strategy._reconcile_transitions(at("10:02")))
+
+    assert strategy._entry_filled_minute == at("10:00")
+    assert strategy._entry_pending_direction == 1
+    ctx.history_candles = [
+        candle("10:00", 100, 112, 90, 111),  # fill minute: pre-fill low is ignored
+        candle("10:01", 111, 112, 104, 106),  # older-position stop is valid
+    ]
+    asyncio.run(strategy._sync_completed_minutes(at("10:02").replace(second=5)))
+
+    assert len(ctx.exit_calls) == 0  # the still-open entry is cancelled before flattening
+    assert strategy._exit_reason is not None and "10:01" in strategy._exit_reason
+
+
+def test_live_clock_submits_end_of_day_exit_at_152945():
+    strategy, ctx = make_live()
+    prime_live_trade(strategy, ctx)
+    strategy._last_completed_minute = at("15:28")
+
+    asyncio.run(strategy.on_clock(at("15:29").replace(second=44)))
+    assert ctx.exit_calls == []
+
+    asyncio.run(strategy.on_clock(at("15:29").replace(second=45)))
+    assert len(ctx.exit_calls) == 1
+    assert "15:29:45" in ctx.exit_calls[0][0]
+    assert ctx.position == 0
+
+
+def test_mid_minute_cold_start_suppresses_entry_until_next_minute():
+    strategy, ctx = make_live()
+    strategy.day = DAY
+    strategy.reference_high = 110.0
+    strategy.reference_low = 95.0
+    strategy._last_completed_minute = at("09:59")
+
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 111.0, at("10:00").replace(second=30))))
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 112.0, at("10:00").replace(second=45))))
+    assert ctx.buy_calls == []
+    assert strategy._skip_entry_minute == at("10:00")
+
+    # Model a completed in-range 10:00 minute and verify that a new-minute gap is eligible.
+    strategy._last_completed_minute = at("10:00")
+    strategy.long_armed = True
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 112.0, at("10:01"))))
+
+    assert len(ctx.buy_calls) == 1
+    assert strategy.entry_price == 112.0
+    assert strategy._entry_minute == at("10:01")
+
+
+def test_pending_put_checkpoint_restores_selected_symbol_and_short_direction():
+    put_symbol = "NSE:NIFTY011225000PE"
+    params = NiftySecondCandleBreakoutOptions.Params()
+
+    class PendingOptionCtx(LiveStrategyCtx):
+        def __init__(self):
+            super().__init__()
+            self.cancel_calls = 0
+
+        async def option_contracts(self):
+            return option_chain()
+
+        async def cancel_pending_entry(self, reason):
+            self.cancel_calls += 1
+
+    ctx = PendingOptionCtx()
+    ctx.position = 0  # accepted PE entry has not filled yet
+    # The runner recovered the accepted PE from the pending broker order, while the
+    # pre-request strategy checkpoint raced and still contains a null held symbol.
+    ctx.held_symbol = put_symbol
+    ctx.order_pending = True
+    ctx.strategy_state = {
+        "version": NiftySecondCandleBreakoutOptions.checkpoint_version,
+        "strategy": NiftySecondCandleBreakoutOptions.name,
+        "bar_seconds": 60,
+        "params": params.model_dump(mode="json"),
+        "day": DAY.isoformat(),
+        "reference_high": 110.0,
+        "reference_low": 95.0,
+        "long_armed": True,
+        "short_armed": False,
+        "last_completed_minute": at("09:59").isoformat(),
+        "direction": -1,
+        "entry_price": 95.0,
+        "stop": 100.0,
+        "target": 75.0,
+        "entry_pending_direction": -1,
+        "entry_minute": at("10:00").isoformat(),
+        "last_exit_minute": None,
+        "exit_sent_at": None,
+        "exit_reason": None,
+        "held_symbol": None,
+    }
+
+    strategy = NiftySecondCandleBreakoutOptions(params, ctx, 60)
+    asyncio.run(strategy.on_start())
+
+    assert isinstance(strategy.ctx, HalfDeltaOptionLegs)
+    assert strategy.ctx.held == put_symbol
+    assert ctx.cancel_calls == 1
+    assert strategy._cancel_only
+    ctx.position = 65  # the pending long PE fills after restart
+    assert strategy.ctx.position == -65
+    assert strategy._direction == strategy._entry_pending_direction == -1
+    assert (strategy.entry_price, strategy.stop, strategy.target) == (95.0, 100.0, 75.0)
+
+
+def test_zero_fill_pending_entry_without_checkpoint_is_cancelled_and_contained():
+    class PendingOptionCtx(LiveStrategyCtx):
+        async def option_contracts(self):
+            return option_chain()
+
+        async def cancel_pending_entry(self, reason):
+            self.cancel_reason = reason
+            self.order_pending = False
+
+    ctx = PendingOptionCtx()
+    ctx.order_pending = True
+    ctx.held_symbol = "NSE:NIFTY011225000CE"
+    strategy = NiftySecondCandleBreakoutOptions(
+        NiftySecondCandleBreakoutOptions.Params(), ctx, 60,
+    )
+
+    asyncio.run(strategy.on_start())
+
+    assert not ctx.order_pending
+    assert "without checkpoint" in ctx.cancel_reason
+    assert strategy._entry_pending_direction == 0
+
+
+def test_cancel_only_checkpoint_survives_restart_until_pending_order_is_terminal():
+    class PendingOptionCtx(LiveStrategyCtx):
+        def __init__(self, *, cancellation_succeeds):
+            super().__init__()
+            self.cancellation_succeeds = cancellation_succeeds
+            self.cancel_calls = 0
+
+        async def cancel_pending_entry(self, reason):
+            self.cancel_calls += 1
+            if self.cancellation_succeeds:
+                self.order_pending = False
+
+    first = PendingOptionCtx(cancellation_succeeds=False)
+    first.order_pending = True
+    first.held_symbol = "NSE:NIFTY011225000CE"
+    strategy = NiftySecondCandleBreakoutOptions(
+        NiftySecondCandleBreakoutOptions.Params(), first, 60,
+    )
+    asyncio.run(strategy.on_start())
+
+    assert first.cancel_calls == 1
+    assert strategy._cancel_only
+    checkpoint = dict(first.strategy_state)
+    first_attempt = strategy._exit_sent_at
+    assert checkpoint["cancel_only"] is True and first_attempt is not None
+
+    restarted = PendingOptionCtx(cancellation_succeeds=True)
+    restarted.order_pending = True
+    restarted.held_symbol = "NSE:NIFTY011225000CE"
+    restarted.strategy_state = checkpoint
+    resumed = NiftySecondCandleBreakoutOptions(
+        NiftySecondCandleBreakoutOptions.Params(), restarted, 60,
+    )
+    asyncio.run(resumed.on_start())
+    asyncio.run(resumed._retry_exit(first_attempt + EXIT_RETRY))
+
+    assert restarted.cancel_calls == 1
+    assert not restarted.order_pending
+    assert not resumed._cancel_only
+    assert resumed._exit_reason is None
+
+
+def test_unidentified_pending_option_is_kept_alive_and_cancel_is_retried():
+    class MissingSymbolCtx(LiveStrategyCtx):
+        def __init__(self):
+            super().__init__()
+            self.cancel_calls = 0
+
+        async def cancel_pending_entry(self, reason):
+            self.cancel_calls += 1
+            if self.cancel_calls == 2:
+                self.order_pending = False
+
+    ctx = MissingSymbolCtx()
+    ctx.order_pending = True
+    strategy = NiftySecondCandleBreakoutOptions(
+        NiftySecondCandleBreakoutOptions.Params(), ctx, 60,
+    )
+
+    asyncio.run(strategy.on_start())
+    first_attempt = strategy._exit_sent_at
+    assert first_attempt is not None and strategy._cancel_only
+    asyncio.run(strategy._retry_exit(first_attempt + EXIT_RETRY))
+
+    assert ctx.cancel_calls == 2
+    assert not ctx.order_pending
+    assert not strategy._cancel_only
+
+
+def test_option_adapter_recovers_filled_contract_from_positions_before_exit():
+    ctx = OptionCtx(quantity=65)
+    symbol = "NSE:NIFTY011225000PE"
+    ctx.position = 65
+    ctx.positions = {symbol: 65}
+    legs = HalfDeltaOptionLegs(ctx)
+
+    assert legs.position == -65
+    asyncio.run(legs.exit("cloud stop"))
+
+    assert ctx.calls[-1][:3] == ("SELL", 65, symbol)
+
+
+def test_filled_option_without_checkpoint_is_immediately_flattened_on_start():
+    class FilledOptionCtx(LiveStrategyCtx):
+        def __init__(self):
+            super().__init__()
+            self.flattened: list[tuple[int, str, str]] = []
+
+        async def option_contracts(self):
+            return option_chain()
+
+        async def sell(self, quantity=None, reason=None, symbol=None, product=None):
+            self.flattened.append((quantity, symbol, reason))
+            self.position -= quantity
+
+    ctx = FilledOptionCtx()
+    ctx.position = 65
+    ctx.held_symbol = "NSE:NIFTY011225000CE"
+    strategy = NiftySecondCandleBreakoutOptions(
+        NiftySecondCandleBreakoutOptions.Params(), ctx, 60,
+    )
+
+    asyncio.run(strategy.on_start())
+
+    assert ctx.position == 0
+    assert ctx.flattened[0][:2] == (65, ctx.held_symbol)
+    assert "without compatible cloud risk state" in ctx.flattened[0][2]
+
+
+def test_filled_option_with_ambiguous_symbol_still_fails_closed_on_start():
+    class FilledOptionCtx(LiveStrategyCtx):
+        async def option_contracts(self):
+            return option_chain()
+
+    ctx = FilledOptionCtx()
+    ctx.position = 65
+    strategy = NiftySecondCandleBreakoutOptions(
+        NiftySecondCandleBreakoutOptions.Params(), ctx, 60,
+    )
+
+    with pytest.raises(RuntimeError, match="contract symbol cannot be recovered"):
+        asyncio.run(strategy.on_start())

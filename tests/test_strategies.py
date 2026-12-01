@@ -371,6 +371,87 @@ def test_restarted_option_chase_classifies_order_from_position(
     assert resumed[0][1:] == (order["id"], OPT, Side(side), float(limit), closing)
 
 
+def test_restarted_option_entry_chase_respects_strategy_startup_containment(options, monkeypatch):
+    quiet, instance_record = options()
+    response = quiet.post("/api/accounts/1/orders", json={
+        "symbol": OPT, "side": "BUY", "quantity": 65,
+        "order_type": "LIMIT", "limit_price": 1,
+    }, headers=AUTH)
+    assert response.status_code == 201, response.text
+    order = response.json()
+    assert order["status"] == "OPEN"
+
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[instance_record["id"]]
+    running.pending_order_id = order["id"]
+    running.strategy.resume_pending_option_entries = False
+    resumed = []
+
+    async def capture_chase(*args):
+        resumed.append(args)
+
+    monkeypatch.setattr(runner, "_chase", capture_chase)
+    run(quiet, runner._resume_pending_option_chase, running)
+    run(quiet, asyncio.sleep, 0)
+
+    assert resumed == []
+
+
+def test_startup_replays_option_fill_cached_before_instance_registration(options):
+    quiet, instance_record = options()
+    response = quiet.post("/api/accounts/1/orders", json={
+        "symbol": OPT, "side": "BUY", "quantity": 1,
+        "order_type": "LIMIT", "limit_price": 1,
+    }, headers=AUTH)
+    order = response.json()
+    assert response.status_code == 201 and order["status"] == "OPEN"
+
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[instance_record["id"]]
+    running.pending_order_id = order["id"]
+    terminal = Order(
+        id=order["id"], symbol=OPT, side=Side.BUY, quantity=1,
+        order_type=OrderType.LIMIT, limit_price=1,
+        status=OrderStatus.FILLED, filled_quantity=1, filled_price=200,
+    )
+    runner._recent_orders[(ACCOUNT, order["id"])] = terminal
+
+    runner._apply_recent_pending_updates(running)
+
+    assert running.position == 1
+    assert running.positions == {OPT: 1}
+    assert order["id"] not in running.pending_order_ids
+
+
+def test_failed_startup_cancel_applies_racing_cached_fill(options, monkeypatch):
+    quiet, instance_record = options()
+    response = quiet.post("/api/accounts/1/orders", json={
+        "symbol": OPT, "side": "BUY", "quantity": 1,
+        "order_type": "LIMIT", "limit_price": 1,
+    }, headers=AUTH)
+    order = response.json()
+    assert response.status_code == 201 and order["status"] == "OPEN"
+
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[instance_record["id"]]
+    running.pending_order_id = order["id"]
+    runner._recent_orders[(ACCOUNT, order["id"])] = Order(
+        id=order["id"], symbol=OPT, side=Side.BUY, quantity=1,
+        order_type=OrderType.LIMIT, limit_price=1,
+        status=OrderStatus.FILLED, filled_quantity=1, filled_price=200,
+    )
+
+    async def already_filled(_order_id):
+        raise RuntimeError("already filled")
+
+    monkeypatch.setattr(runtime(quiet).service, "cancel_order", already_filled)
+    run(quiet, runner._cancel_unfilled, running, order["id"], "startup containment")
+
+    assert running.position == 1
+    assert running.positions == {OPT: 1}
+    assert order["id"] not in running.pending_order_ids
+
+
 def test_option_entry_and_exit_use_depth_priced_limits(options):
     quiet, inst = options()
     SCRIPT.extend([("buy", None, "entry", OPT), ("sell", 1, "exit", OPT)])

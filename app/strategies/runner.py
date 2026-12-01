@@ -49,6 +49,7 @@ from app.strategies.backtest import Backtester
 from app.strategies.base import TIMEFRAMES, Strategy, Tick
 from app.strategies.deployment import Deployment
 from app.strategies.models import StrategyInstance, StrategySignal
+from app.trades.models import Fill
 
 if TYPE_CHECKING:
     from app.accounts.registry import AccountRegistry
@@ -189,6 +190,11 @@ class StrategyContext:
         return self._inst.last_fill_price
 
     @property
+    def entry_fill_at(self) -> datetime | None:
+        """Timestamp of the first fill that created the current strategy position."""
+        return self._inst.entry_fill_at
+
+    @property
     def order_pending(self) -> bool:
         """Whether this strategy instance currently has a non-terminal broker order."""
         return bool(self._inst.pending_order_ids)
@@ -204,6 +210,15 @@ class StrategyContext:
         """
         return self._inst.orders_today < self._inst.config.max_orders_per_day
 
+    async def cancel_pending_entry(self, reason: str) -> None:
+        """Cancel this instance's open entry order after its strategy invalidates the signal.
+
+        A terminal update may race this request; `_cancel_unfilled` safely treats that as done.
+        Strategies call this only while their own entry transition is pending.
+        """
+        for order_id in list(self._inst.pending_order_ids):
+            await self._runner._cancel_unfilled(self._inst, order_id, reason)
+
     @property
     def strategy_state(self) -> dict:
         """Last durable strategy checkpoint loaded when this instance started."""
@@ -215,8 +230,12 @@ class StrategyContext:
 
     @property
     def held_symbol(self) -> str | None:
-        """The other instrument (e.g. an option) this instance last bought, while it holds one."""
-        return self._inst.held_symbol if self._inst.position else None
+        """The auxiliary instrument held or still being bought by this instance.
+
+        Keep it visible during a zero-fill pending entry: option adapters need the selected
+        CE/PE symbol to interpret a later fill and to close it safely after a restart.
+        """
+        return self._inst.held_symbol if self._inst.position or self._inst.pending_order_ids else None
 
     async def buy(self, quantity: int | None = None, reason: str | None = None,
                   symbol: str | None = None,
@@ -337,6 +356,7 @@ class RunningInstance:
         self.lot_size = 1  # the instrument's trading lot, for capital sizing
         self.tick_size: float | None = None
         self.last_fill_price: float | None = None
+        self.entry_fill_at: datetime | None = None
         self.held_symbol: str | None = None  # another instrument it bought (an option), if any
         self.strategy_state: dict = dict(config.strategy_state or {})
         self.pending_order_ids: set[str] = set()
@@ -501,11 +521,11 @@ class StrategyRunner:
             if config.size_mode == "capital":
                 inst.lot_size = await service.broker.get_lot_size(config.symbol) or 1
         (inst.position, inst.positions, inst.filled, inst.pending_order_ids,
-         inst.last_fill_price) = await self._load_position(
+         inst.last_fill_price, inst.entry_fill_at) = await self._load_position(
             config, primary_symbol_only=dep.strategy.primary_symbol_only,
         )
         inst.orders_today = await self._orders_today(instance_id)
-        if inst.position:
+        if inst.position or inst.pending_order_ids:
             inst.held_symbol = await self._held_symbol(config)
         inst.strategy = dep.strategy(dep.params, StrategyContext(self, inst), TIMEFRAMES[config.timeframe])
         try:
@@ -517,6 +537,10 @@ class StrategyRunner:
         self.running[instance_id] = inst
         inst.worker = asyncio.create_task(self._work(inst))
         inst.clock = asyncio.create_task(self._clock(inst))
+        # A broker callback can arrive while on_start() is cancelling a recovered entry, before
+        # the instance is registered above. Replay that cached update now so a racing fill is
+        # visible to the strategy and its containment clock before any chaser is resumed.
+        self._apply_recent_pending_updates(inst)
         if self.settings.strategy_reconcile_interval > 0 and self._reconcile_task is None:
             self._reconcile_task = asyncio.create_task(self._reconciliation_loop())
         await self._set_status(instance_id, "running", None)
@@ -796,6 +820,13 @@ class StrategyRunner:
         if owner is not None and owner in self.running:
             self._apply_order(self.running[owner], order)
 
+    def _apply_recent_pending_updates(self, inst: RunningInstance) -> None:
+        """Replay callbacks cached before a starting instance entered ``running``."""
+        for order_id in list(inst.pending_order_ids):
+            update = self._recent_orders.get((inst.account_id, order_id))
+            if update is not None:
+                self._apply_order(inst, update)
+
     def _apply_order(self, inst: RunningInstance, order: Order) -> None:
         if order.status in TERMINAL:
             chase = self._chase_by_order.pop((inst.account_id, order.id), None)
@@ -808,6 +839,7 @@ class StrategyRunner:
         filled = order.filled_quantity or (order.quantity if order.status == OrderStatus.FILLED else 0)
         new = filled - inst.filled.get(order.id, 0)
         if new > 0:
+            previous_primary = inst.position
             inst.filled[order.id] = filled
             delta = new if order.side == Side.BUY else -new
             updated = symbol_position + delta
@@ -818,6 +850,10 @@ class StrategyRunner:
             tracks_primary = not inst.strategy or not inst.strategy.primary_symbol_only
             if tracks_primary or order.symbol == inst.symbol:
                 inst.position += delta
+                if inst.position == 0:
+                    inst.entry_fill_at = None
+                elif previous_primary == 0 or previous_primary * inst.position < 0:
+                    inst.entry_fill_at = order.updated_at
             if order.filled_price is not None and (tracks_primary or order.symbol == inst.symbol):
                 inst.last_fill_price = float(order.filled_price)
         if pending_finished:
@@ -1195,6 +1231,16 @@ class StrategyRunner:
         try:
             order = await self.service(inst.account_id).cancel_order(order_id)
         except Exception as e:  # e.g. it filled just now: its update clears pending_order_id
+            update = self._recent_orders.get((inst.account_id, order_id))
+            if update is not None:
+                self._apply_order(inst, update)
+            if order_id not in inst.pending_order_ids:
+                log.info(
+                    "Strategy %s: order %s became terminal while cancellation was in flight",
+                    inst.id,
+                    order_id,
+                )
+                return
             log.info("Strategy %s: could not cancel order %s (%s): %s", inst.id, order_id, why, e)
             return
         log.warning("Strategy %s: cancelled order %s: %s", inst.id, order_id, why)
@@ -1215,6 +1261,13 @@ class StrategyRunner:
                 continue
             side = Side(row.side)
             closing = self._is_closing_order(inst, row.symbol, side)
+            if not closing and not inst.strategy.resume_pending_option_entries:
+                log.warning(
+                    "Strategy %s: pending option entry %s left to startup containment",
+                    inst.id,
+                    row.id,
+                )
+                continue
             self._start_chase(
                 inst, row.id, row.symbol, side, float(row.limit_price), closing,
             )
@@ -1357,31 +1410,46 @@ class StrategyRunner:
 
     async def _load_position(
         self, config: StrategyInstance, primary_symbol_only: bool = False,
-    ) -> tuple[int, dict[str, int], dict[str, int], set[str], float | None]:
+    ) -> tuple[int, dict[str, int], dict[str, int], set[str], float | None, datetime | None]:
         """Rebuild positions, pending orders and latest actual fill after a restart."""
+        first_fill_at = (
+            select(func.min(Fill.filled_at))
+            .where(
+                Fill.account_id == OrderRecord.account_id,
+                Fill.order_id == OrderRecord.id,
+            )
+            .correlate(OrderRecord)
+            .scalar_subquery()
+        )
         async with db.session() as s:
             rows = (await s.execute(
                 select(OrderRecord.id, OrderRecord.symbol, OrderRecord.side, OrderRecord.filled_quantity,
-                       OrderRecord.status, OrderRecord.filled_price)
+                       OrderRecord.status, OrderRecord.filled_price, first_fill_at)
                 .join(StrategySignal, (StrategySignal.order_id == OrderRecord.id)
                       & (OrderRecord.account_id == config.account_id))
                 .where(StrategySignal.instance_id == config.id, StrategySignal.outcome == "placed")
                 .order_by(StrategySignal.id)
             )).all()
-        position, positions, filled, pending, last_fill = 0, {}, {}, set(), None
-        for order_id, symbol, side, qty, status, fill_price in rows:
+        position, positions, filled, pending = 0, {}, {}, set()
+        last_fill, entry_fill_at = None, None
+        for order_id, symbol, side, qty, status, fill_price, first_fill in rows:
             filled[order_id] = qty or 0
             delta = (qty or 0) if side == Side.BUY.value else -(qty or 0)
             positions[symbol] = positions.get(symbol, 0) + delta
             if not primary_symbol_only or symbol == config.symbol:
+                previous = position
                 position += delta
+                if position == 0:
+                    entry_fill_at = None
+                elif previous == 0 or previous * position < 0:
+                    entry_fill_at = first_fill
             if qty and fill_price is not None and (not primary_symbol_only or symbol == config.symbol):
                 last_fill = float(fill_price)
             if status not in {s.value for s in TERMINAL}:
                 self._order_owner[(config.account_id, order_id)] = config.id
                 pending.add(order_id)
         positions = {symbol: quantity for symbol, quantity in positions.items() if quantity}
-        return position, positions, filled, pending, last_fill
+        return position, positions, filled, pending, last_fill, entry_fill_at
 
     async def _orders_today(self, instance_id: int) -> int:
         async with db.session() as s:

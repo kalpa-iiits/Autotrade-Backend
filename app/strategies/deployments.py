@@ -19,6 +19,9 @@ from app.strategies.builtin.nifty_adaptive_premium_reset_13l import (
     NiftyAdaptivePremiumReset13LStrategy,
 )
 from app.strategies.builtin.nifty_intraday_limited_options import NiftyIntradayLimitedOptions
+from app.strategies.builtin.nifty_second_candle_breakout_options import (
+    NiftySecondCandleBreakoutOptions,
+)
 from app.strategies.builtin.nifty_trailing_reversal_hedged_futures import (
     NiftyTrailingReversalHedgedFutures,
     NiftyTrailingReversalOptimizedHedgedFutures,
@@ -34,6 +37,27 @@ from app.strategies.builtin.smart_money_concepts_options import (
 from app.strategies.deployment import Deployment
 
 DEPLOYMENTS: list[Deployment] = [
+    Deployment(
+        key="nifty-second-candle-breakout-options",
+        label="NIFTY Second-Candle Breakout · TP20/SL5 · 0.50 Delta Options",
+        strategy=NiftySecondCandleBreakoutOptions,
+        symbol="NSE:NIFTY50-INDEX",
+        timeframe="1m",
+        params=NiftySecondCandleBreakoutOptions.Params(
+            stop_points=5,
+            target_points=20,
+            target_abs_delta=0.50,
+        ),
+        quantity=65,
+        max_order_qty=1_800,
+        max_position=1_800,
+        # The rules impose no trade-count cap. At most one entry can occur per minute,
+        # so 1,000 orders is above the session's theoretical entry+exit maximum.
+        max_orders_per_day=1_000,
+        backtest_initial_capital=500_000,
+        backtest_fixed_quantity=65,
+        backtest_commission_per_unit=0,
+    ),
     Deployment(
         key="nifty-intraday-limited",
         label="NIFTY Limited-Trade Strategy · 700-point ITM Options",

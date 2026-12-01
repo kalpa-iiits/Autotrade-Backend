@@ -119,6 +119,10 @@ class Strategy(ABC):
     # broker account. This catches an order accepted just before a crash even when no database
     # signal was saved for its dynamically selected contract.
     reconcile_option_positions: ClassVar[bool] = False
+    # Most strategies resume repricing an open option entry after a process restart. Strategies
+    # with cloud-only risk state can disable that: their on_start() must cancel/contain the entry,
+    # and the runner must not race that cancellation by making the entry more executable.
+    resume_pending_option_entries: ClassVar[bool] = True
 
     # Timeframes this strategy may run on, and the one new deployments get by default.
     timeframes: ClassVar[tuple[str, ...]] = tuple(TIMEFRAMES)
