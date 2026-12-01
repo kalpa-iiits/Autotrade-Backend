@@ -561,7 +561,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
     name = "nifty_second_candle_breakout_options"
     description = (
         "NIFTY 09:20-09:24 fixed-range breakout with repeated fresh crosses, a "
-        "5-point stop and 20-point target, executed with 0.50-delta long options."
+        "5-point stop and 30-point target, executed with 0.50-delta long options."
     )
     tags = ("NIFTY", "1-minute", "Second candle", "0.50 delta", "Cloud TP/SL")
     timeframes = ("1m",)
@@ -580,7 +580,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
     class Params(BaseModel):
         model_config = ConfigDict(extra="forbid")
         stop_points: float = Field(5, gt=0, description="Fixed stop in NIFTY spot points")
-        target_points: float = Field(20, gt=0, description="Fixed target in NIFTY spot points")
+        target_points: float = Field(30, gt=0, description="Fixed target in NIFTY spot points")
         target_abs_delta: float = Field(
             0.50, gt=0, lt=1, description="Absolute live delta for the CE/PE entry",
         )

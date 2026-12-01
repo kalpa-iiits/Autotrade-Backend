@@ -105,7 +105,7 @@ def test_option_signals_buy_half_delta_contracts_and_exit_the_held_symbol(monkey
         legs = HalfDeltaOptionLegs(ctx)
         await legs.buy(reason="long reference-high cross")
         assert legs.position == 130
-        await legs.exit("target +20")
+        await legs.exit("target +30")
         await legs.sell(reason="short reference-low cross")
         assert legs.position == -130
         await legs.exit("stop -5")
@@ -760,19 +760,19 @@ def replay(strategy, *candles):
     asyncio.run(scenario())
 
 
-def test_second_reference_candle_enters_at_0925_and_uses_tp20():
+def test_second_reference_candle_enters_at_0925_and_uses_tp30():
     strategy, ctx = make_replay()
     replay(
         strategy,
         *reference_minutes(),
         candle("09:25", 100, 115, 99, 111),
-        candle("09:26", 111, 131, 110, 130),
+        candle("09:26", 111, 141, 110, 140),
     )
 
     assert [(side, price, opened.strftime("%H:%M")) for side, price, opened, _ in ctx.entries] == [
         ("BUY", 110, "09:25"),
     ]
-    assert ctx.exits[0][0] == 130
+    assert ctx.exits[0][0] == 140
     assert ctx.exits[0][2].lower() in ("target", "tp")
 
 
@@ -800,7 +800,7 @@ def test_older_position_with_stop_and_target_in_one_minute_takes_stop_first():
         strategy,
         *reference_minutes(),
         candle("09:25", 100, 112, 99, 111),
-        candle("09:26", 111, 131, 104, 112),
+        candle("09:26", 111, 141, 104, 112),
     )
 
     assert ctx.entries[0][:2] == ("BUY", 110)
@@ -850,7 +850,7 @@ def test_1529_flattens_at_close_and_cannot_open_a_new_position():
 def test_rules_and_deployment_describe_exact_option_execution():
     params = NiftySecondCandleBreakoutOptions.Params()
     assert params.stop_points == 5
-    assert params.target_points == 20
+    assert params.target_points == 30
 
     rules = NiftySecondCandleBreakoutOptions.rules(params)
     text = " ".join(
@@ -860,7 +860,7 @@ def test_rules_and_deployment_describe_exact_option_execution():
     ).lower()
     assert "09:20" in text and "09:24" in text and "09:25" in text and "15:29" in text
     assert ("0.50" in text or "0.5" in text) and "call" in text and "put" in text
-    assert "20" in text and "5" in text
+    assert "30" in text and "5" in text
 
     deployment = next(
         item for item in DEPLOYMENTS if item.key == "nifty-second-candle-breakout-options"
@@ -1103,7 +1103,7 @@ def test_reconnect_applies_older_completed_stop_before_current_target_tick():
     strategy._last_completed_minute = at("09:59")
     ctx.history_candles = [candle("10:00", 111, 112, 104, 106)]
 
-    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 130.0, at("10:01").replace(second=30))))
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 140.0, at("10:01").replace(second=30))))
 
     assert len(ctx.exit_calls) == 1
     assert "SL 105.00" in ctx.exit_calls[0][0]
@@ -1419,7 +1419,7 @@ def test_pending_put_checkpoint_restores_selected_symbol_and_short_direction():
         "direction": -1,
         "entry_price": 95.0,
         "stop": 100.0,
-        "target": 75.0,
+        "target": 65.0,
         "entry_pending_direction": -1,
         "entry_minute": at("10:00").isoformat(),
         "last_exit_minute": None,
@@ -1438,7 +1438,7 @@ def test_pending_put_checkpoint_restores_selected_symbol_and_short_direction():
     ctx.position = 65  # the pending long PE fills after restart
     assert strategy.ctx.position == -65
     assert strategy._direction == strategy._entry_pending_direction == -1
-    assert (strategy.entry_price, strategy.stop, strategy.target) == (95.0, 100.0, 75.0)
+    assert (strategy.entry_price, strategy.stop, strategy.target) == (95.0, 100.0, 65.0)
 
 
 def test_zero_fill_pending_entry_without_checkpoint_is_cancelled_and_contained():
