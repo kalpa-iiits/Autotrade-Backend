@@ -9,6 +9,7 @@ stop, target, bracket, GTT, or OCO order is installed.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
@@ -23,6 +24,7 @@ from app.strategies.base import Strategy, Tick, before_market_open
 
 
 IST = ZoneInfo("Asia/Kolkata")
+log = logging.getLogger(__name__)
 REFERENCE_FROM = time(9, 20)
 REFERENCE_UNTIL = time(9, 24)
 ENTRIES_FROM = time(9, 25)
@@ -652,6 +654,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self._minute_scan_index = 0
         self._last_checkpoint: dict | None = None
         self._reference_rows: list[Candle] = []
+        self._reference_checked = False
 
         restored = self._restore_checkpoint()
         self._last_checkpoint = self._checkpoint() if restored else None
@@ -888,6 +891,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self._last_completed_minute = None
         self._history_retry_at = None
         self._reference_rows = []
+        self._reference_checked = False
         self._last_exit_minute = None
         self._observed_minute = None
         self._skip_entry_minute = None
@@ -1443,22 +1447,49 @@ class NiftySecondCandleBreakoutOptions(Strategy):
 
         if REFERENCE_FROM <= start.time() <= REFERENCE_UNTIL:
             self._reference_rows.append(candle)
-            if start.time() == REFERENCE_UNTIL:
-                expected = [time(9, 20 + index) for index in range(5)]
-                got = [
-                    row.start.astimezone(IST).time().replace(second=0, microsecond=0)
-                    for row in self._reference_rows
-                ]
-                if got != expected:
-                    raise RuntimeError("missing one or more 09:20-09:24 reference minutes")
-                self.reference_high = max(float(row.high) for row in self._reference_rows)
-                self.reference_low = min(float(row.low) for row in self._reference_rows)
-                if self.reference_high <= self.reference_low:
-                    raise RuntimeError("invalid second-candle range; high is not above low")
-                self.long_armed = self.short_armed = True
-                self._last_completed_minute = start
             self.ctx.mark(float(candle.close), start)
             return
+        if not self._reference_checked and start.time() > REFERENCE_UNTIL:
+            self._reference_checked = True
+            expected = [
+                datetime.combine(start.date(), REFERENCE_FROM, tzinfo=IST)
+                + timedelta(minutes=index)
+                for index in range(5)
+            ]
+            by_start: dict[datetime, Candle] = {}
+            duplicates: set[datetime] = set()
+            for row in self._reference_rows:
+                row_start = row.start.astimezone(IST).replace(second=0, microsecond=0)
+                if row_start in by_start:
+                    duplicates.add(row_start)
+                else:
+                    by_start[row_start] = row
+            missing = [minute for minute in expected if minute not in by_start]
+            if missing or duplicates:
+                details = []
+                if missing:
+                    details.append(
+                        "missing " + ", ".join(minute.strftime("%H:%M") for minute in missing)
+                    )
+                if duplicates:
+                    details.append(
+                        "duplicate "
+                        + ", ".join(minute.strftime("%H:%M") for minute in sorted(duplicates))
+                    )
+                log.warning(
+                    "Skipping %s %s backtest session: unusable 09:20-09:24 reference (%s)",
+                    start.date().isoformat(), self.ctx.symbol, "; ".join(details),
+                )
+            else:
+                rows = [by_start[minute] for minute in expected]
+                reference_high = max(float(row.high) for row in rows)
+                reference_low = min(float(row.low) for row in rows)
+                if reference_high <= reference_low:
+                    raise RuntimeError("invalid second-candle range; high is not above low")
+                self.reference_high = reference_high
+                self.reference_low = reference_low
+                self.long_armed = self.short_armed = True
+                self._last_completed_minute = expected[-1]
         if self.reference_high is None or self.reference_low is None:
             self.ctx.mark(float(candle.close), start)
             return

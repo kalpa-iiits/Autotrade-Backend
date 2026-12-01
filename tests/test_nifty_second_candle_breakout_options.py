@@ -786,12 +786,63 @@ def test_0925_starts_both_sides_armed_even_when_0924_closes_on_boundary():
     assert [(side, price) for side, price, *_ in ctx.entries] == [("BUY", 110)]
 
 
-def test_incomplete_second_reference_candle_fails_closed():
-    strategy, _ = make_replay()
-    incomplete = [row for row in reference_minutes() if row.start != at("09:21")]
+@pytest.mark.parametrize("invalid_case", ["missing_0921", "missing_0924", "duplicate_0922"])
+def test_incomplete_reference_skips_only_that_day_and_recovers_next_day(
+    invalid_case, caplog,
+):
+    strategy, ctx = make_replay()
+    invalid = reference_minutes()
+    if invalid_case == "missing_0921":
+        invalid = [row for row in invalid if row.start != at("09:21")]
+    elif invalid_case == "missing_0924":
+        invalid = [row for row in invalid if row.start != at("09:24")]
+    else:
+        duplicate_index = next(
+            index for index, row in enumerate(invalid) if row.start == at("09:22")
+        )
+        invalid.insert(duplicate_index + 1, candle("09:22", 107, 150, 90, 109))
 
-    with pytest.raises(RuntimeError, match="reference minutes"):
-        replay(strategy, *incomplete)
+    next_day = DAY + timedelta(days=3)
+
+    def next_day_candle(row, offset=0):
+        return Candle(
+            row.start + timedelta(days=3),
+            row.open + offset,
+            row.high + offset,
+            row.low + offset,
+            row.close + offset,
+            row.volume,
+        )
+
+    with caplog.at_level("WARNING"):
+        replay(
+            strategy,
+            *invalid,
+            candle("09:25", 100, 250, 50, 150),
+            *(next_day_candle(row, 100) for row in reference_minutes()),
+            next_day_candle(candle("09:25", 100, 115, 99, 111), 100),
+        )
+
+    assert [(side, price, opened.date()) for side, price, opened, _ in ctx.entries] == [
+        ("BUY", 210, next_day),
+    ]
+    assert (strategy.reference_low, strategy.reference_high) == (195, 210)
+    assert DAY.isoformat() in caplog.text
+    assert invalid_case.split("_")[0] in caplog.text
+
+
+def test_backtest_reference_accepts_unique_out_of_order_rows():
+    strategy, ctx = make_replay()
+    rows = reference_minutes()
+
+    replay(
+        strategy,
+        *rows[:5],
+        rows[9], rows[6], rows[8], rows[5], rows[7],
+        candle("09:25", 100, 112, 99, 111),
+    )
+
+    assert [(side, price) for side, price, *_ in ctx.entries] == [("BUY", 110)]
 
 
 def test_entry_minute_path_can_stop_short_at_five_points():
