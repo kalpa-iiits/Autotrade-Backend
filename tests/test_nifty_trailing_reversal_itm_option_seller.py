@@ -1486,7 +1486,9 @@ def test_stale_replacement_quote_keeps_old_position():
     assert any("stale" in message for message in ctx.logs)
 
 
-def test_opening_gap_reversal_stays_latched_and_uses_gap_reference_until_quote_arrives():
+def test_opening_gap_reversal_stays_latched_and_uses_gap_reference_until_quote_arrives(
+    monkeypatch,
+):
     old = "NSE:NIFTY26N2425900PE"
     fresh = "NSE:NIFTY26N2423100CE"
     ctx = OptionSellerContext({old: -65})
@@ -1499,6 +1501,16 @@ def test_opening_gap_reversal_stays_latched_and_uses_gap_reference_until_quote_a
     )
     prior_session = datetime(2026, 11, 19, 15, 25, tzinfo=IST)
     gap_open = datetime(2026, 11, 20, 9, 15, tzinfo=IST)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return prior_session if tz is None else prior_session.astimezone(tz)
+
+    # Startup expiry reconciliation intentionally uses the wall clock. Keep this historical
+    # scenario anchored before the test contract's expiry so its result cannot depend on when
+    # the suite happens to run.
+    monkeypatch.setattr(seller_module, "datetime", FixedDatetime)
 
     async def replay():
         await strategy.on_start()
