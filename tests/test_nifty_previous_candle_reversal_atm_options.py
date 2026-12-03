@@ -1,0 +1,339 @@
+import asyncio
+from datetime import date, datetime, timedelta
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+from app.brokers.base import Candle, OptionContract
+from app.strategies.backtest import Simulation
+from app.strategies.base import Tick
+from app.strategies.builtin.nifty_previous_candle_reversal_atm_options import (
+    ATMOptionLegs,
+    NiftyPreviousCandleReversalATMOptions,
+    pick_atm_contract,
+)
+from app.strategies.deployment import Deployment
+
+
+IST = ZoneInfo("Asia/Kolkata")
+DAY = date(2026, 12, 3)
+SYM = "NSE:NIFTY50-INDEX"
+
+
+def contract(kind: str, strike: float, expiry: date = DAY, lot: int = 65) -> OptionContract:
+    return OptionContract(
+        f"NFO:NIFTY26D03{int(strike)}{kind}", kind, strike, expiry, lot,
+    )
+
+
+def option_chain() -> list[OptionContract]:
+    return [
+        contract("CE", 25_000, DAY - timedelta(days=1)),
+        *[
+            contract(kind, strike)
+            for strike in (24_950, 25_000, 25_050, 25_100)
+            for kind in ("CE", "PE")
+        ],
+        contract("CE", 25_000, DAY + timedelta(days=7)),
+        contract("PE", 25_000, DAY + timedelta(days=7)),
+    ]
+
+
+def params():
+    return NiftyPreviousCandleReversalATMOptions.Params(
+        max_quote_age_ms=250,
+        max_spread_pct=2,
+        max_close_seconds=3,
+    )
+
+
+def candle(at: datetime, open_: float, high: float, low: float, close: float) -> Candle:
+    return Candle(at, open_, high, low, close)
+
+
+def run_backtest(candles: list[Candle]) -> Simulation:
+    deployment = Deployment(
+        key="previous-candle-reversal-atm-test",
+        strategy=NiftyPreviousCandleReversalATMOptions,
+        symbol=SYM,
+        timeframe="1m",
+        params=params(),
+        quantity=1,
+        max_order_qty=10,
+        max_position=1,
+        max_orders_per_day=1_000,
+        backtest_fixed_quantity=1,
+        backtest_commission_per_unit=0,
+    )
+    simulation = Simulation(deployment, SYM, "1m", daily=[], fixed_quantity=1)
+    asyncio.run(simulation.run(candles))
+    return simulation
+
+
+class LiveOptionContext:
+    """Runner-shaped context: spot drives signals while the real position is a long option."""
+
+    def __init__(self, *, defer_closes: bool = False) -> None:
+        self.quantity = 65
+        self.position = 0
+        self.held_symbol = None
+        self.last_price = 25_000.0
+        self.last_fill_price = None
+        self.entry_fill_at = None
+        self.order_pending = False
+        self.entry_orders_available = True
+        self.strategy_state = {}
+        self.defer_closes = defer_closes
+        self.contract_calls = 0
+        self.orders: list[dict] = []
+        self.preselected: list[set[str]] = []
+        self.traces: list[str] = []
+        self.logs: list[str] = []
+        self.quote_at = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+
+    @property
+    def positions(self):
+        return {self.held_symbol: self.position} if self.position and self.held_symbol else {}
+
+    async def option_contracts(self):
+        self.contract_calls += 1
+        return option_chain()
+
+    async def preselect_option_symbols(self, symbols):
+        self.preselected.append(set(symbols))
+
+    async def executable_quote(self, symbol, side):
+        return SimpleNamespace(
+            price=100.0,
+            observed_at=self.quote_at,
+            source="stream",
+            bid=99.5,
+            ask=100.0,
+        )
+
+    async def quote(self, symbol):
+        return 100.0
+
+    async def buy(
+        self, quantity=None, reason=None, symbol=None, product=None,
+        option_price_guard=None, **_kwargs,
+    ):
+        quantity = quantity or self.quantity
+        self.orders.append({
+            "side": "BUY", "quantity": quantity, "symbol": symbol, "reason": reason,
+        })
+        self.position += quantity
+        self.held_symbol = symbol
+        self.last_fill_price = 100.0
+        self.entry_fill_at = self.quote_at
+        return SimpleNamespace(outcome="placed", message=None)
+
+    async def sell(
+        self, quantity=None, reason=None, symbol=None, product=None,
+        option_price_guard=None, **_kwargs,
+    ):
+        quantity = quantity or self.position or self.quantity
+        self.orders.append({
+            "side": "SELL", "quantity": quantity, "symbol": symbol, "reason": reason,
+        })
+        if self.defer_closes:
+            self.order_pending = True
+        else:
+            self.position = max(0, self.position - quantity)
+            if not self.position:
+                self.held_symbol = None
+        return SimpleNamespace(outcome="placed", message=None)
+
+    async def cancel_pending_entry(self, _reason):
+        self.order_pending = False
+
+    async def save_strategy_state(self, state):
+        self.strategy_state = dict(state)
+
+    async def history(self, resolution="1", days=1):
+        return []
+
+    def start_execution_trace(self, phase="entry"):
+        self.traces.append(phase)
+
+    def discard_execution_trace(self, phase=None):
+        return True
+
+    def log(self, message):
+        self.logs.append(message)
+
+    def complete_pending_close(self):
+        self.position = 0
+        self.held_symbol = None
+        self.order_pending = False
+        self.defer_closes = False
+
+
+async def send_tick(strategy, ctx: LiveOptionContext, price: float, at: datetime) -> None:
+    # StrategyRunner sets these immediately before dispatching the tick.
+    ctx.last_price = price
+    ctx.quote_at = at
+    await strategy.on_tick(Tick(SYM, price, at))
+
+
+async def seed_0915_candle(strategy, ctx: LiveOptionContext, start: datetime) -> None:
+    await send_tick(strategy, ctx, 25_000, start)
+    await send_tick(strategy, ctx, 25_010, start + timedelta(seconds=15))
+    await send_tick(strategy, ctx, 24_990, start + timedelta(seconds=30))
+    await send_tick(strategy, ctx, 25_000, start + timedelta(seconds=59))
+
+
+def test_atm_picker_uses_same_day_nearest_expiry_and_lower_strike_on_a_tie():
+    contracts = option_chain()
+    call = pick_atm_contract(contracts, "CE", 25_025, DAY)
+    put = pick_atm_contract(contracts, "PE", 25_025, DAY)
+
+    assert call is not None and (call.expiry, call.strike) == (DAY, 25_000)
+    assert put is not None and (put.expiry, put.strike) == (DAY, 25_000)
+    assert pick_atm_contract(contracts, "CE", 25_000, DAY + timedelta(days=8)) is None
+
+
+def test_strategy_declares_the_latency_and_option_safety_capabilities():
+    assert ATMOptionLegs is not None
+    assert NiftyPreviousCandleReversalATMOptions.timeframes == ("1m",)
+    assert NiftyPreviousCandleReversalATMOptions.capital_sizing is False
+    assert NiftyPreviousCandleReversalATMOptions.reconcile_option_positions is True
+    assert NiftyPreviousCandleReversalATMOptions.low_latency_option_pricing is True
+
+
+def test_live_enters_the_initial_atm_call_at_the_0916_open():
+    async def scenario():
+        ctx = LiveOptionContext()
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, 60)
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await strategy.on_start()
+        await seed_0915_candle(strategy, ctx, start)
+        await send_tick(strategy, ctx, 25_000, start + timedelta(minutes=1))
+        await asyncio.sleep(0)
+        await strategy.on_stop()
+        return ctx
+
+    ctx = asyncio.run(scenario())
+    assert [(order["side"], order["symbol"], order["quantity"])
+            for order in ctx.orders] == [
+        ("BUY", "NFO:NIFTY26D0325000CE", 65),
+    ]
+    assert ctx.traces and ctx.traces[0] == "entry"
+
+
+def test_equality_reversal_closes_the_call_before_opening_the_put():
+    async def scenario():
+        ctx = LiveOptionContext(defer_closes=True)
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, 60)
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await strategy.on_start()
+        await seed_0915_candle(strategy, ctx, start)
+        await send_tick(strategy, ctx, 25_000, start + timedelta(minutes=1))
+
+        # Previous low 24,990 minus the fixed 0.25 buffer. Equality must trigger.
+        await send_tick(
+            strategy, ctx, 24_989.75,
+            start + timedelta(minutes=1, seconds=10),
+        )
+        assert [(o["side"], o["symbol"]) for o in ctx.orders] == [
+            ("BUY", "NFO:NIFTY26D0325000CE"),
+            ("SELL", "NFO:NIFTY26D0325000CE"),
+        ]
+        assert ctx.order_pending
+
+        ctx.complete_pending_close()
+        await strategy.on_clock(start + timedelta(minutes=1, seconds=11))
+        await strategy.on_stop()
+        return ctx
+
+    ctx = asyncio.run(scenario())
+    assert [(o["side"], o["symbol"]) for o in ctx.orders] == [
+        ("BUY", "NFO:NIFTY26D0325000CE"),
+        ("SELL", "NFO:NIFTY26D0325000CE"),
+        ("BUY", "NFO:NIFTY26D0325000PE"),
+    ]
+
+
+def test_a_reversed_state_cannot_reverse_again_inside_the_same_minute():
+    async def scenario():
+        ctx = LiveOptionContext()
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, 60)
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await strategy.on_start()
+        await seed_0915_candle(strategy, ctx, start)
+        await send_tick(strategy, ctx, 25_000, start + timedelta(minutes=1))
+        await send_tick(strategy, ctx, 24_989.75, start + timedelta(minutes=1, seconds=10))
+        await strategy.on_clock(start + timedelta(minutes=1, seconds=11))
+
+        # This crosses the old high + 0.25, but the 09:16 candle already reversed.
+        await send_tick(strategy, ctx, 25_020, start + timedelta(minutes=1, seconds=40))
+        await strategy.on_clock(start + timedelta(minutes=1, seconds=41))
+        await strategy.on_stop()
+        return ctx
+
+    ctx = asyncio.run(scenario())
+    assert [(o["side"], o["symbol"][-2:]) for o in ctx.orders] == [
+        ("BUY", "CE"), ("SELL", "CE"), ("BUY", "PE"),
+    ]
+
+
+def test_backtest_uses_exact_buffered_touch_gap_fill_and_1529_close():
+    start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+    simulation = run_backtest([
+        candle(start, 25_000, 25_010, 24_990, 25_000),
+        # Long at 25,000; equality at previous low - 0.25 reverses at 24,989.75.
+        # This candle also crosses the old high + 0.25, but may reverse only once.
+        candle(start + timedelta(minutes=1), 25_000, 25_020, 24_989.75, 25_005),
+        # The short boundary is 25,020.25; this adverse gap fills at the 25,030 open.
+        candle(start + timedelta(minutes=2), 25_030, 25_035, 25_000, 25_020),
+        candle(start.replace(hour=15, minute=29), 25_020, 25_025, 25_010, 25_022),
+    ])
+
+    assert [(trade.direction, trade.entry_price, trade.exit_price)
+            for trade in simulation.trades] == [
+        ("LONG", 25_000, 24_989.75),
+        ("SHORT", 24_989.75, 25_030),
+        ("LONG", 25_030, 25_022),
+    ]
+    assert simulation.trades[-1].exit_reason and "end" in simulation.trades[-1].exit_reason.lower()
+    assert simulation.trades[-1].exit_at.astimezone(IST).strftime("%H:%M") == "15:29"
+
+
+def test_backtest_long_reversal_gap_uses_the_adverse_open():
+    start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+    simulation = run_backtest([
+        candle(start, 25_000, 25_010, 24_990, 25_000),
+        candle(start + timedelta(minutes=1), 25_000, 25_010, 24_995, 25_005),
+        # Previous low 24,995 makes 24,994.75 the boundary; open is below it.
+        candle(start + timedelta(minutes=2), 24_980, 24_990, 24_970, 24_985),
+        candle(start.replace(hour=15, minute=29), 24_985, 24_990, 24_975, 24_980),
+    ])
+
+    assert simulation.trades[0].direction == "LONG"
+    assert simulation.trades[0].entry_price == 25_000
+    assert simulation.trades[0].exit_price == 24_980
+    assert simulation.trades[1].direction == "SHORT"
+
+
+def test_warmed_initial_entry_does_not_fetch_contract_metadata_on_the_trigger_path():
+    async def scenario():
+        ctx = LiveOptionContext()
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, 60)
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await strategy.on_start()
+        await seed_0915_candle(strategy, ctx, start)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        warmed_calls = ctx.contract_calls
+        assert warmed_calls >= 1
+
+        await send_tick(strategy, ctx, 25_000, start + timedelta(minutes=1))
+        assert ctx.contract_calls == warmed_calls
+        await strategy.on_stop()
+        return ctx
+
+    ctx = asyncio.run(scenario())
+    assert ctx.orders and ctx.orders[0]["symbol"].endswith("CE")
+    assert any(
+        {"NFO:NIFTY26D0325000CE", "NFO:NIFTY26D0325000PE"}.issubset(symbols)
+        for symbols in ctx.preselected
+    )

@@ -1,0 +1,925 @@
+"""Previous one-minute NIFTY candle reversal executed with long ATM options.
+
+The signal is an always-in NIFTY spot state machine. The 09:15 candle is the first
+reference, the signal starts LONG at the 09:16 open, and every later boundary comes
+from the immediately preceding completed candle. Live execution maps LONG to one
+ATM call and SHORT to one ATM put. A reversal always closes the held option first;
+only a confirmed terminal fill may open the opposite option.
+
+The live hot path keeps candle state and the option catalogue in memory, pre-subscribes
+nearby ATM contracts, and opts into the runner's streamed-BBO pricing and monotonic
+execution telemetry. Historical option P&L is deliberately not simulated: Strategy
+Tester reports the exact spot-signal points described by the research rulebook.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.brokers import OrderError
+from app.brokers.base import Candle, OptionContract
+from app.orders.schemas import Product
+from app.strategies.base import Strategy, Tick, before_market_open
+
+
+IST = ZoneInfo("Asia/Kolkata")
+log = logging.getLogger(__name__)
+
+SESSION_OPEN = time(9, 15)
+INITIAL_ENTRY = time(9, 16)
+FINAL_MINUTE = time(15, 29)
+# The spot backtest exits at the 15:29 candle close. A live option must be sent while
+# that contract is still executable, so the execution overlay uses the last 15 seconds.
+LIVE_SQUARE_OFF = time(15, 29, 45)
+PENETRATION_POINTS = 0.25
+OPEN_EDGE = timedelta(seconds=2)
+EXIT_RETRY = timedelta(milliseconds=250)
+ATM_PRESELECT_PER_KIND = 3
+
+
+def _minute_start(at: datetime) -> datetime:
+    return at.astimezone(IST).replace(second=0, microsecond=0)
+
+
+def _direction(value: int) -> int:
+    return 1 if value > 0 else -1 if value < 0 else 0
+
+
+def pick_atm_contract(
+    contracts: Sequence[OptionContract],
+    kind: str,
+    spot: float,
+    today: date,
+) -> OptionContract | None:
+    """Pick the nearest-expiry ATM contract; an exact strike tie goes lower."""
+    expiries = sorted({
+        contract.expiry
+        for contract in contracts
+        if contract.kind == kind and contract.expiry >= today
+    })
+    if not expiries:
+        return None
+    expiry = expiries[0]
+    chain = [
+        contract
+        for contract in contracts
+        if contract.kind == kind and contract.expiry == expiry
+    ]
+    if not chain:
+        return None
+    return min(chain, key=lambda contract: (
+        abs(float(contract.strike) - float(spot)),
+        float(contract.strike),
+        contract.symbol,
+    ))
+
+
+@dataclass
+class _LiveBar:
+    start: datetime
+    open: float
+    high: float
+    low: float
+    close: float
+
+    @classmethod
+    def from_tick(cls, start: datetime, price: float) -> "_LiveBar":
+        value = float(price)
+        return cls(start, value, value, value, value)
+
+    def add(self, price: float) -> None:
+        value = float(price)
+        self.high = max(self.high, value)
+        self.low = min(self.low, value)
+        self.close = value
+
+    def checkpoint(self) -> dict:
+        return {
+            "start": self.start.isoformat(),
+            "open": self.open,
+            "high": self.high,
+            "low": self.low,
+            "close": self.close,
+        }
+
+    @classmethod
+    def restore(cls, value) -> "_LiveBar | None":
+        if not isinstance(value, dict):
+            return None
+        try:
+            start = datetime.fromisoformat(value["start"])
+            prices = tuple(float(value[name]) for name in ("open", "high", "low", "close"))
+        except (KeyError, TypeError, ValueError):
+            return None
+        opened, high, low, close = prices
+        if high < max(opened, close) or low > min(opened, close) or high < low:
+            return None
+        return cls(start, opened, high, low, close)
+
+
+class ATMOptionLegs:
+    """Select and execute one live exchange lot of the current ATM CE or PE."""
+
+    def __init__(self, ctx, *, max_quote_age_ms: float, max_spread_pct: float) -> None:
+        self._ctx = ctx
+        self.max_quote_age_ms = float(max_quote_age_ms)
+        self.max_spread_pct = float(max_spread_pct)
+        self.held = ctx.held_symbol
+        self.expected_lot: int | None = None
+        self._contracts: tuple[OptionContract, ...] = ()
+        self._contracts_day: date | None = None
+        self._desired_preselected: set[str] = set()
+        self._preselected: set[str] = set()
+        self._preselection_task: asyncio.Task[None] | None = None
+
+    def __getattr__(self, name):
+        return getattr(self._ctx, name)
+
+    @property
+    def position(self) -> int:
+        units = int(self._ctx.position)
+        held = self._refresh_held()
+        return -units if units and held and held.endswith("PE") else units
+
+    @property
+    def actual_units(self) -> int:
+        return abs(int(self._ctx.position))
+
+    def _refresh_held(self) -> str | None:
+        if self.held:
+            return self.held
+        self.held = getattr(self._ctx, "held_symbol", None)
+        if self.held:
+            return self.held
+        positions = getattr(self._ctx, "positions", {})
+        primary = getattr(self._ctx, "symbol", None)
+        candidates = [
+            symbol
+            for symbol, quantity in positions.items()
+            if quantity > 0 and symbol != primary and symbol.endswith(("CE", "PE"))
+        ]
+        if len(candidates) == 1:
+            self.held = candidates[0]
+        return self.held
+
+    async def load_contracts(self, today: date | None = None) -> None:
+        rows = tuple(await self._ctx.option_contracts())
+        if not rows:
+            raise OrderError("broker returned no option contracts")
+        self._contracts = rows
+        self._contracts_day = today or datetime.now(IST).date()
+        held = self._refresh_held()
+        if held:
+            contract = next((row for row in rows if row.symbol == held), None)
+            if contract is not None:
+                self.expected_lot = int(contract.lot)
+
+    def pick(self, direction: int, spot: float, today: date) -> OptionContract | None:
+        return pick_atm_contract(
+            self._contracts,
+            "CE" if direction > 0 else "PE",
+            spot,
+            today,
+        )
+
+    def schedule_preselection(self, spot: float, today: date) -> None:
+        """Rotate a small ATM band without awaiting broker I/O in the tick handler."""
+        if not self._contracts or not hasattr(self._ctx, "preselect_option_symbols"):
+            return
+        selected: set[str] = set()
+        for kind in ("CE", "PE"):
+            expiries = sorted({
+                row.expiry
+                for row in self._contracts
+                if row.kind == kind and row.expiry >= today
+            })
+            if not expiries:
+                continue
+            expiry = expiries[0]
+            chain = [
+                row for row in self._contracts
+                if row.kind == kind and row.expiry == expiry
+            ]
+            nearest = sorted(chain, key=lambda row: (
+                abs(float(row.strike) - float(spot)),
+                float(row.strike),
+                row.symbol,
+            ))[:ATM_PRESELECT_PER_KIND]
+            selected.update(row.symbol for row in nearest)
+        self._desired_preselected = selected
+        task = self._preselection_task
+        if task is None or task.done():
+            self._preselection_task = asyncio.create_task(
+                self._sync_preselection(),
+                name="nifty-previous-candle-atm-preselection",
+            )
+
+    async def _sync_preselection(self) -> None:
+        while self._preselected != self._desired_preselected:
+            selected = set(self._desired_preselected)
+            await self._ctx.preselect_option_symbols(selected)
+            self._preselected = selected
+
+    async def open_direction(
+        self,
+        direction: int,
+        spot: float,
+        today: date,
+        reason: str,
+    ):
+        if not getattr(self._ctx, "entry_orders_available", True):
+            self._ctx.log(f"skipped ({reason}): daily entry-order limit reached")
+            return None
+        contract = self.pick(direction, spot, today)
+        if contract is None:
+            self._ctx.log(
+                f"skipped ({reason}): no unexpired listed ATM "
+                f"{'CE' if direction > 0 else 'PE'} contract"
+            )
+            return None
+        if contract.lot <= 0:
+            self._ctx.log(f"skipped ({reason}): invalid live lot size {contract.lot}")
+            return None
+        self.held = contract.symbol
+        self.expected_lot = int(contract.lot)
+        result = await self._ctx.buy(
+            int(contract.lot),
+            (
+                f"{reason}; ATM {'CE' if direction > 0 else 'PE'} "
+                f"{contract.strike:g} {contract.expiry:%d %b}; one live lot {contract.lot}"
+            ),
+            symbol=contract.symbol,
+            product=Product.INTRADAY,
+            option_max_quote_age_ms=self.max_quote_age_ms,
+            option_max_spread_pct=self.max_spread_pct,
+        )
+        if (
+            result is not None
+            and getattr(result, "outcome", None) == "rejected"
+            and not getattr(self._ctx, "order_pending", False)
+            and not self._ctx.position
+        ):
+            self.held = None
+            self.expected_lot = None
+        return result
+
+    async def exit(self, reason: str):
+        held = self._refresh_held()
+        if self._ctx.position and held:
+            return await self._ctx.sell(
+                abs(int(self._ctx.position)),
+                reason,
+                symbol=held,
+                product=Product.INTRADAY,
+            )
+        if self._ctx.position:
+            self._ctx.log(
+                f"cannot flatten recovered option position: held contract is unknown; {reason}"
+            )
+        return None
+
+    def clear_held(self) -> None:
+        if not self._ctx.position and not getattr(self._ctx, "order_pending", False):
+            self.held = None
+            self.expected_lot = None
+
+    async def stop(self) -> None:
+        task, self._preselection_task = self._preselection_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._desired_preselected = set()
+        self._preselected = set()
+        if hasattr(self._ctx, "preselect_option_symbols"):
+            await self._ctx.preselect_option_symbols(set())
+
+
+class NiftyPreviousCandleReversalATMOptions(Strategy):
+    """Exact 0.25-point previous-candle reversal with an ATM option overlay."""
+
+    checkpoint_version = 1
+    name = "nifty_previous_candle_reversal_atm_options"
+    description = (
+        "Always-in NIFTY one-minute previous-candle reversal: start LONG at 09:16, "
+        "reverse 0.25 points beyond the prior candle extreme, and execute one live ATM "
+        "CE/PE lot with close-confirmed-before-open sequencing."
+    )
+    tags = ("NIFTY", "1-minute", "Reversal", "ATM options", "Low latency")
+    timeframes = ("1m",)
+    default_timeframe = "1m"
+    capital_sizing = False
+    reconcile_option_positions = True
+    resume_pending_option_entries = False
+    low_latency_option_pricing = True
+    clock_interval = 0.25
+    backtest_note = (
+        "Strategy Tester reproduces the exact NIFTY spot state machine and reports spot "
+        "points x quantity. It does not claim historical ATM-option fills or net option P&L."
+    )
+
+    class Params(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        max_quote_age_ms: float = Field(
+            250.0, gt=0, description="Oldest option BBO accepted for a new ATM entry",
+        )
+        max_spread_pct: float = Field(
+            2.0, gt=0, description="Largest entry bid-ask spread as percent of midpoint",
+        )
+        max_close_seconds: float = Field(
+            5.0, gt=0, description="Maximum time to close the old leg before recovery mode",
+        )
+
+    @classmethod
+    def rules(cls, p: "NiftyPreviousCandleReversalATMOptions.Params") -> list[dict]:
+        return [
+            {"kind": "filter", "title": "Exact one-minute NIFTY state", "conditions": [
+                "09:15 IST is reference-only; enter the initial LONG state at the 09:16 open",
+                "LONG boundary = immediately previous candle low - 0.25 points",
+                "SHORT boundary = immediately previous candle high + 0.25 points",
+                "Equality is a hit; a gap is detected from the first live tick of the minute",
+                "At most one reversal per candle; there is no cooldown or daily signal cap",
+            ]},
+            {"kind": "entry_long", "title": "LONG buys one ATM call", "conditions": [
+                "Choose the nearest unexpired listed expiry, including same-day expiry",
+                "Choose the strike closest to live NIFTY; an exact tie chooses the lower strike",
+                "Use exactly one current exchange lot from the selected contract metadata",
+            ]},
+            {"kind": "entry_short", "title": "SHORT buys one ATM put", "conditions": [
+                "All signals come from NIFTY spot; option premium never creates a reversal",
+                "Sell the held option and wait for its terminal fill before selecting the new ATM",
+                f"New entries require BBO age <= {p.max_quote_age_ms:g} ms and spread <= "
+                f"{p.max_spread_pct:g}% of midpoint",
+            ]},
+            {"kind": "risk", "title": "Controlled execution recovery", "conditions": [
+                f"If the old leg is not flat within {p.max_close_seconds:g} seconds, stop new "
+                "entries and keep trying to flatten",
+                "A missing, rejected, or partial entry halts the session and emergency-flattens",
+                "The runner supplies protected marketable limits, maximum chase distance, daily "
+                "order limits, connectivity gates, and trigger/submit/ack/fill telemetry",
+            ]},
+            {"kind": "exit", "title": "End-of-day liquidation", "conditions": [
+                "Spot backtests close at the 15:29 candle close",
+                "Live options begin liquidation at 15:29:45 IST and carry nothing overnight",
+                "There is no profit target, fixed stop, or daily P&L target in the signal rules",
+            ]},
+        ]
+
+    async def on_start(self) -> None:
+        if hasattr(self.ctx, "option_contracts"):
+            self.ctx = ATMOptionLegs(
+                self.ctx,
+                max_quote_age_ms=self.params.max_quote_age_ms,
+                max_spread_pct=self.params.max_spread_pct,
+            )
+
+        self.day: date | None = None
+        self.logical_direction = 0
+        self._target_direction = 0
+        self._previous_bar: _LiveBar | None = None
+        self._current_bar: _LiveBar | None = None
+        self._last_tick_at: datetime | None = None
+        self._last_reversal_minute: datetime | None = None
+        self._pending_action: str | None = None
+        self._pending_direction = 0
+        self._transition_started_at: datetime | None = None
+        self._last_action_at: datetime | None = None
+        self._session_started = False
+        self._finished = False
+        self._halted = False
+        self._halt_reason: str | None = None
+        self._last_checkpoint: dict | None = None
+
+        self._backtest_day: date | None = None
+        self._backtest_previous: Candle | None = None
+        self._backtest_direction = 0
+        self._backtest_disabled = False
+
+        restored = self._restore_checkpoint()
+        self._last_checkpoint = self._checkpoint() if restored else None
+
+        if isinstance(self.ctx, ATMOptionLegs):
+            await self.ctx.load_contracts(datetime.now(IST).date())
+            actual = _direction(self.ctx.position)
+            pending = bool(getattr(self.ctx, "order_pending", False))
+            # A restart creates an unknowable live-tick gap. Contain broker exposure instead of
+            # pretending the exact always-in signal remained observable while the process was down.
+            if actual or pending:
+                self._halt(
+                    "recovered option exposure/order after a process gap; flattening and "
+                    "disabling this session"
+                )
+                self._target_direction = 0
+                if pending:
+                    cancel = getattr(self.ctx, "cancel_pending_entry", None)
+                    if cancel is not None:
+                        await cancel(self._halt_reason or "restart containment")
+                await self._drive_execution(datetime.now(IST))
+                await self._save_checkpoint()
+            elif restored and self._session_started and self.day == datetime.now(IST).date():
+                self._halt(
+                    "strategy restarted during an active session; exact missed-tick recovery is "
+                    "not possible"
+                )
+                self._target_direction = 0
+                await self._save_checkpoint()
+
+    async def on_stop(self) -> None:
+        if isinstance(self.ctx, ATMOptionLegs):
+            await self.ctx.stop()
+
+    def _checkpoint(self) -> dict:
+        return {
+            "version": self.checkpoint_version,
+            "strategy": self.name,
+            "bar_seconds": self.bar_seconds,
+            "params": self.params.model_dump(mode="json"),
+            "day": self.day.isoformat() if self.day else None,
+            "logical_direction": self.logical_direction,
+            "target_direction": self._target_direction,
+            "previous_bar": self._previous_bar.checkpoint() if self._previous_bar else None,
+            "current_bar": self._current_bar.checkpoint() if self._current_bar else None,
+            "last_tick_at": self._last_tick_at.isoformat() if self._last_tick_at else None,
+            "last_reversal_minute": (
+                self._last_reversal_minute.isoformat() if self._last_reversal_minute else None
+            ),
+            "pending_action": self._pending_action,
+            "pending_direction": self._pending_direction,
+            "transition_started_at": (
+                self._transition_started_at.isoformat() if self._transition_started_at else None
+            ),
+            "session_started": self._session_started,
+            "finished": self._finished,
+            "halted": self._halted,
+            "halt_reason": self._halt_reason,
+            "held_symbol": getattr(self.ctx, "held", None),
+        }
+
+    def _restore_checkpoint(self) -> bool:
+        state = getattr(self.ctx, "strategy_state", None)
+        if not isinstance(state, dict) or not state:
+            return False
+        expected = {
+            "version": self.checkpoint_version,
+            "strategy": self.name,
+            "bar_seconds": self.bar_seconds,
+            "params": self.params.model_dump(mode="json"),
+        }
+        if any(state.get(key) != value for key, value in expected.items()):
+            return False
+        try:
+            day = date.fromisoformat(state["day"]) if state.get("day") else None
+            logical = int(state.get("logical_direction", 0))
+            target = int(state.get("target_direction", 0))
+            pending_direction = int(state.get("pending_direction", 0))
+            if any(value not in (-1, 0, 1) for value in (logical, target, pending_direction)):
+                return False
+            previous = _LiveBar.restore(state.get("previous_bar"))
+            current = _LiveBar.restore(state.get("current_bar"))
+            if state.get("previous_bar") is not None and previous is None:
+                return False
+            if state.get("current_bar") is not None and current is None:
+                return False
+            pending_action = state.get("pending_action")
+            if pending_action not in (None, "entry", "exit"):
+                return False
+            last_tick_at = (
+                datetime.fromisoformat(state["last_tick_at"])
+                if state.get("last_tick_at") else None
+            )
+            last_reversal = (
+                datetime.fromisoformat(state["last_reversal_minute"])
+                if state.get("last_reversal_minute") else None
+            )
+            transition = (
+                datetime.fromisoformat(state["transition_started_at"])
+                if state.get("transition_started_at") else None
+            )
+            bool_fields = ("session_started", "finished", "halted")
+            if any(type(state.get(name, False)) is not bool for name in bool_fields):
+                return False
+            halt_reason = state.get("halt_reason") or None
+            if halt_reason is not None and not isinstance(halt_reason, str):
+                return False
+            held = state.get("held_symbol")
+            if held is not None and not isinstance(held, str):
+                return False
+        except (KeyError, TypeError, ValueError):
+            return False
+
+        self.day = day
+        self.logical_direction = logical
+        self._target_direction = target
+        self._previous_bar = previous
+        self._current_bar = current
+        self._last_tick_at = last_tick_at
+        self._last_reversal_minute = last_reversal
+        self._pending_action = pending_action
+        self._pending_direction = pending_direction
+        self._transition_started_at = transition
+        self._session_started = state.get("session_started", False)
+        self._finished = state.get("finished", False)
+        self._halted = state.get("halted", False)
+        self._halt_reason = halt_reason
+        if isinstance(self.ctx, ATMOptionLegs):
+            restored_by_runner = self.ctx.held
+            if held and restored_by_runner and held != restored_by_runner:
+                return False
+            self.ctx.held = held or restored_by_runner
+        return True
+
+    async def _save_checkpoint(self) -> None:
+        save = getattr(self.ctx, "save_strategy_state", None)
+        if save is None:
+            return
+        checkpoint = self._checkpoint()
+        if checkpoint == self._last_checkpoint:
+            return
+        await save(checkpoint)
+        self._last_checkpoint = checkpoint
+
+    def _reset_day(self, day: date) -> None:
+        self.day = day
+        self.logical_direction = 0
+        self._target_direction = 0
+        self._previous_bar = None
+        self._current_bar = None
+        self._last_tick_at = None
+        self._last_reversal_minute = None
+        self._pending_action = None
+        self._pending_direction = 0
+        self._transition_started_at = None
+        self._last_action_at = None
+        self._session_started = False
+        self._finished = False
+        self._halted = False
+        self._halt_reason = None
+        if isinstance(self.ctx, ATMOptionLegs):
+            self.ctx.clear_held()
+
+    def _halt(self, reason: str) -> None:
+        if not self._halted:
+            self.ctx.log(f"controlled recovery: {reason}")
+        self._halted = True
+        self._halt_reason = reason
+        self._target_direction = 0
+
+    def _execution_matches_target(self) -> bool:
+        if not isinstance(self.ctx, ATMOptionLegs):
+            return True
+        actual = _direction(self.ctx.position)
+        if (
+            actual != self._target_direction
+            or getattr(self.ctx, "order_pending", False)
+            or self._pending_action is not None
+        ):
+            return False
+        if actual and self.ctx.expected_lot is not None:
+            return self.ctx.actual_units == self.ctx.expected_lot
+        return True
+
+    async def on_tick(self, tick: Tick) -> None:
+        now = tick.at.astimezone(IST)
+        if before_market_open(tick.at):
+            return
+        if self.day != now.date():
+            if isinstance(self.ctx, ATMOptionLegs) and (
+                self.ctx.position or getattr(self.ctx, "order_pending", False)
+            ):
+                self._halt("overnight option exposure found; flattening")
+                self._target_direction = 0
+                await self._drive_execution(now)
+                await self._save_checkpoint()
+                return
+            self._reset_day(now.date())
+
+        if isinstance(self.ctx, ATMOptionLegs):
+            self.ctx.schedule_preselection(float(tick.price), now.date())
+            await self._drive_execution(now)
+
+        if now.time() >= time(15, 30):
+            await self._begin_square_off(now, "end of the 15:29 liquidation window")
+            return
+        if self._halted or self._finished:
+            await self._save_checkpoint()
+            return
+
+        minute = _minute_start(now)
+        if self._current_bar is None:
+            if minute.time() != SESSION_OPEN or now - minute > OPEN_EDGE:
+                self._halt("the complete 09:15 reference candle was not observed")
+                await self._drive_execution(now)
+                await self._save_checkpoint()
+                return
+            self._current_bar = _LiveBar.from_tick(minute, tick.price)
+            self._last_tick_at = now
+            return
+
+        if minute < self._current_bar.start:
+            return  # stale/out-of-order feed update
+
+        if minute > self._current_bar.start:
+            previous_start = self._current_bar.start
+            continuous = (
+                minute - previous_start == timedelta(minutes=1)
+                and self._last_tick_at is not None
+                and timedelta(0) <= minute - self._last_tick_at <= OPEN_EDGE
+                and timedelta(0) <= now - minute <= OPEN_EDGE
+            )
+            if not continuous:
+                self._halt("a complete one-minute NIFTY candle was not observed")
+                await self._drive_execution(now)
+                await self._save_checkpoint()
+                return
+            if self._session_started and not self._execution_matches_target():
+                self._halt("an option transition remained incomplete at the next candle")
+                await self._drive_execution(now)
+                await self._save_checkpoint()
+                return
+            self._previous_bar = self._current_bar
+            self._current_bar = _LiveBar.from_tick(minute, tick.price)
+            self._last_tick_at = now
+            if minute.time() == INITIAL_ENTRY:
+                if self._previous_bar.start.time() != SESSION_OPEN:
+                    self._halt("09:15 cannot be used as the initial reference")
+                    await self._save_checkpoint()
+                    return
+                self.logical_direction = 1
+                self._target_direction = 1
+                self._session_started = True
+                self._transition_started_at = now
+                trace = getattr(self.ctx, "start_execution_trace", None)
+                if trace is not None:
+                    trace()
+                await self._drive_execution(now, trace_started=True)
+                # Keep the trigger path free of checkpoint I/O until the crash-safe runner has
+                # prepared/submitted the order.
+                await self._save_checkpoint()
+            elif not self._session_started and minute.time() > INITIAL_ENTRY:
+                self._halt("the 09:16 initial entry was missed")
+                await self._save_checkpoint()
+                return
+        else:
+            self._current_bar.add(tick.price)
+            self._last_tick_at = now
+
+        if now.time() >= LIVE_SQUARE_OFF:
+            await self._begin_square_off(now, "live end-of-day liquidation at 15:29:45")
+            return
+        if not self._session_started or self._previous_bar is None:
+            return
+        if self._last_reversal_minute == minute:
+            return
+
+        trigger: float | None = None
+        next_direction = 0
+        if self.logical_direction > 0:
+            trigger = self._previous_bar.low - PENETRATION_POINTS
+            if float(tick.price) <= trigger:
+                next_direction = -1
+        elif self.logical_direction < 0:
+            trigger = self._previous_bar.high + PENETRATION_POINTS
+            if float(tick.price) >= trigger:
+                next_direction = 1
+        if not next_direction:
+            return
+
+        self.logical_direction = next_direction
+        self._target_direction = next_direction
+        self._last_reversal_minute = minute
+        self._transition_started_at = now
+        trace = getattr(self.ctx, "start_execution_trace", None)
+        if trace is not None:
+            trace("exit")
+        self.ctx.log(
+            f"NIFTY reversal to {'LONG' if next_direction > 0 else 'SHORT'} at "
+            f"{tick.price:.2f}; previous-candle trigger {trigger:.2f}"
+        )
+        await self._drive_execution(now, trace_started=True)
+        await self._save_checkpoint()
+
+    async def on_clock(self, now: datetime) -> None:
+        now = now.astimezone(IST)
+        if isinstance(self.ctx, ATMOptionLegs):
+            await self._drive_execution(now)
+        if (
+            self.day == now.date()
+            and self._session_started
+            and not self._finished
+            and now.time() >= LIVE_SQUARE_OFF
+        ):
+            await self._begin_square_off(now, "live end-of-day liquidation at 15:29:45")
+        await self._save_checkpoint()
+
+    async def _begin_square_off(self, now: datetime, reason: str) -> None:
+        if self._finished and self._target_direction == 0:
+            await self._drive_execution(now)
+            return
+        self._finished = True
+        self._target_direction = 0
+        self._transition_started_at = now
+        trace = getattr(self.ctx, "start_execution_trace", None)
+        if trace is not None:
+            trace("exit")
+        await self._drive_execution(now, trace_started=True)
+        await self._save_checkpoint()
+
+    async def _drive_execution(self, now: datetime, *, trace_started: bool = False) -> None:
+        """Advance close -> confirmed flat -> reselect ATM -> open, never concurrently."""
+        if not isinstance(self.ctx, ATMOptionLegs):
+            return
+        now = now.astimezone(IST)
+        for _ in range(6):
+            actual = _direction(self.ctx.position)
+            pending = bool(getattr(self.ctx, "order_pending", False))
+
+            if pending:
+                if (
+                    self._pending_action == "entry"
+                    and self._pending_direction != self._target_direction
+                ):
+                    cancel = getattr(self.ctx, "cancel_pending_entry", None)
+                    if cancel is not None:
+                        await cancel("NIFTY state changed before the ATM entry filled")
+                        continue
+                return
+
+            if self._pending_action == "entry":
+                requested = self._pending_direction
+                self._pending_action = None
+                self._pending_direction = 0
+                if (
+                    actual == requested == self._target_direction
+                    and self.ctx.expected_lot is not None
+                    and self.ctx.actual_units == self.ctx.expected_lot
+                ):
+                    self._transition_started_at = None
+                    self._last_action_at = None
+                    return
+                if actual:
+                    self._halt(
+                        "ATM entry became terminal with a partial or wrong-contract position; "
+                        "emergency flattening"
+                    )
+                    continue
+                self._halt("ATM entry was rejected, cancelled, or unfilled")
+                return
+
+            if self._pending_action == "exit":
+                self._pending_action = None
+                self._pending_direction = 0
+                if not actual:
+                    self.ctx.clear_held()
+                    self._last_action_at = None
+                    if self._target_direction and not self._halted and not self._finished:
+                        continue
+                    self._transition_started_at = None
+                    return
+
+            if actual and actual == self._target_direction:
+                if (
+                    self.ctx.expected_lot is not None
+                    and self.ctx.actual_units != self.ctx.expected_lot
+                ):
+                    self._halt("live option quantity is not exactly one exchange lot")
+                    continue
+                self._transition_started_at = None
+                return
+
+            if actual:
+                elapsed = (
+                    (now - self._transition_started_at).total_seconds()
+                    if self._transition_started_at is not None else 0.0
+                )
+                if self._target_direction and elapsed > self.params.max_close_seconds:
+                    self._halt(
+                        f"old option leg was not flat within {self.params.max_close_seconds:g}s"
+                    )
+                if (
+                    self._last_action_at is not None
+                    and now - self._last_action_at < EXIT_RETRY
+                ):
+                    return
+                if not trace_started:
+                    trace = getattr(self.ctx, "start_execution_trace", None)
+                    if trace is not None:
+                        trace("exit")
+                self._pending_action = "exit"
+                self._pending_direction = self._target_direction
+                self._last_action_at = now
+                await self.ctx.exit(
+                    self._halt_reason
+                    or f"close old ATM leg before {'CE' if self._target_direction > 0 else 'PE'}"
+                )
+                trace_started = False
+                continue
+
+            self.ctx.clear_held()
+            if not self._target_direction or self._halted or self._finished:
+                self._transition_started_at = None
+                return
+            if not trace_started:
+                trace = getattr(self.ctx, "start_execution_trace", None)
+                if trace is not None:
+                    trace()
+            spot = self.ctx.last_price
+            if not spot:
+                self._halt("no live NIFTY price was available for ATM selection")
+                return
+            self._pending_action = "entry"
+            self._pending_direction = self._target_direction
+            self._last_action_at = now
+            await self.ctx.open_direction(
+                self._target_direction,
+                float(spot),
+                now.date(),
+                "initial LONG" if self.logical_direction > 0 and self._last_reversal_minute is None
+                else f"reversal to {'LONG' if self._target_direction > 0 else 'SHORT'}",
+            )
+            trace_started = False
+
+        self._halt("execution transition exceeded its bounded local state-machine steps")
+
+    async def on_backtest_candle(self, candle: Candle) -> None:
+        """Replay the exact spot fills; never manufacture historical option premiums."""
+        start = candle.start.astimezone(IST).replace(second=0, microsecond=0)
+        if start.date() != self._backtest_day:
+            self._backtest_day = start.date()
+            self._backtest_previous = None
+            self._backtest_direction = 0
+            self._backtest_disabled = False
+
+        if not (SESSION_OPEN <= start.time() <= FINAL_MINUTE):
+            return
+        self.ctx.mark(float(candle.open), start)
+
+        if start.time() == SESSION_OPEN:
+            self._backtest_previous = candle
+            self.ctx.mark(float(candle.close), start)
+            return
+
+        previous = self._backtest_previous
+        if (
+            previous is None
+            or start - previous.start.astimezone(IST).replace(second=0, microsecond=0)
+            != timedelta(minutes=1)
+        ):
+            self._backtest_disabled = True
+        if self._backtest_disabled:
+            self._backtest_previous = candle
+            self.ctx.mark(float(candle.close), start)
+            return
+
+        if start.time() == INITIAL_ENTRY and not self._backtest_direction:
+            self._backtest_direction = 1
+            await self.ctx.buy_at(
+                float(candle.open), start, "initial LONG at the 09:16 open",
+            )
+        elif not self._backtest_direction:
+            self._backtest_disabled = True
+            self._backtest_previous = candle
+            self.ctx.mark(float(candle.close), start)
+            return
+
+        assert previous is not None
+        direction = self._backtest_direction
+        trigger = (
+            float(previous.low) - PENETRATION_POINTS
+            if direction > 0
+            else float(previous.high) + PENETRATION_POINTS
+        )
+        hit = (
+            float(candle.low) <= trigger
+            if direction > 0
+            else float(candle.high) >= trigger
+        )
+        if hit:
+            fill = (
+                min(float(candle.open), trigger)
+                if direction > 0
+                else max(float(candle.open), trigger)
+            )
+            await self.ctx.exit_at(fill, start, "previous-candle reversal")
+            self._backtest_direction = -direction
+            if self._backtest_direction > 0:
+                await self.ctx.buy_at(fill, start, "reversal LONG")
+            else:
+                await self.ctx.sell_at(fill, start, "reversal SHORT")
+
+        if start.time() == FINAL_MINUTE:
+            if self.ctx.position:
+                await self.ctx.exit_at(float(candle.close), start, "EOD after 15:29 close")
+            self._backtest_direction = 0
+
+        self.ctx.mark(float(candle.close), start)
+        self._backtest_previous = candle
+

@@ -19,6 +19,9 @@ from app.strategies.builtin.nifty_adaptive_premium_reset_13l import (
     NiftyAdaptivePremiumReset13LStrategy,
 )
 from app.strategies.builtin.nifty_intraday_limited_options import NiftyIntradayLimitedOptions
+from app.strategies.builtin.nifty_previous_candle_reversal_atm_options import (
+    NiftyPreviousCandleReversalATMOptions,
+)
 from app.strategies.builtin.nifty_second_candle_breakout_options import (
     NiftySecondCandleBreakoutOptions,
 )
@@ -37,6 +40,26 @@ from app.strategies.builtin.smart_money_concepts_options import (
 from app.strategies.deployment import Deployment
 
 DEPLOYMENTS: list[Deployment] = [
+    Deployment(
+        key="nifty-previous-candle-reversal-atm-options",
+        label="NIFTY Previous-Candle Reversal · ATM Options",
+        strategy=NiftyPreviousCandleReversalATMOptions,
+        symbol="NSE:NIFTY50-INDEX",
+        timeframe="1m",
+        params=NiftyPreviousCandleReversalATMOptions.Params(
+            max_quote_age_ms=250,
+            max_spread_pct=2,
+            max_close_seconds=5,
+        ),
+        quantity=65,
+        # The strategy itself enforces one current exchange lot; retain the shared
+        # platform ceiling so deployment validation remains consistent.
+        max_order_qty=1_800,
+        max_position=1_800,
+        max_orders_per_day=1_000,
+        backtest_fixed_quantity=65,
+        backtest_commission_per_unit=0,
+    ),
     Deployment(
         key="nifty-second-candle-breakout-options",
         label="NIFTY Second-Candle Breakout · SL17/+5/Trail5/TP200 · 0.50 Delta Options",
