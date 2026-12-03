@@ -31,7 +31,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
-from time import monotonic
+from time import monotonic, monotonic_ns
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
@@ -95,6 +95,22 @@ class Clock:
     at: datetime
 
 
+@dataclass
+class ExecutionTrace:
+    """Monotonic entry latency stages, serialized only after broker submission."""
+    origin_ns: int
+    values: dict
+
+    def mark(self, stage: str, *, at_ns: int | None = None, at: datetime | None = None) -> None:
+        observed_ns = at_ns if at_ns is not None else monotonic_ns()
+        observed_at = at or utcnow()
+        self.values[f"{stage}_at"] = observed_at.isoformat()
+        self.values[f"tick_to_{stage}_ms"] = round((observed_ns - self.origin_ns) / 1_000_000, 3)
+
+    def snapshot(self) -> dict:
+        return dict(self.values)
+
+
 class StrategyError(ValueError):
     """A request about strategy instances that can't be done (bad params, not stopped, ...)."""
 
@@ -135,6 +151,7 @@ def signal_dict(s: StrategySignal) -> dict:
         "id": s.id, "instance_id": s.instance_id, "at": s.at.isoformat(), "symbol": s.symbol,
         "side": s.side, "quantity": s.quantity, "price": s.price, "reason": s.reason,
         "outcome": s.outcome, "message": s.message, "order_id": s.order_id,
+        "timings": dict(s.timings or {}),
     }
 
 
@@ -234,6 +251,10 @@ class StrategyContext:
     async def save_strategy_state(self, state: dict) -> None:
         """Persist a decision-state checkpoint. This is for transitions, not market ticks."""
         await self._runner.save_strategy_state(self._inst, state)
+
+    def start_execution_trace(self) -> None:
+        """Mark the live trigger without performing I/O on the order hot path."""
+        self._runner.start_execution_trace(self._inst)
 
     @property
     def held_symbol(self) -> str | None:
@@ -404,6 +425,10 @@ class RunningInstance:
         # Likely CE/PE entries selected by a warm option-chain snapshot. These are watched before
         # entry so the broker's streamed bid/ask is already available on a boundary touch.
         self.preselected_option_symbols: set[str] = set()
+        self.current_tick_received_ns: int | None = None
+        self.current_tick_received_at: datetime | None = None
+        self.execution_trace: ExecutionTrace | None = None
+        self.execution_traces_by_order: dict[str, ExecutionTrace] = {}
         self.strategy_state: dict = dict(config.strategy_state or {})
         self.pending_order_ids: set[str] = set()
         self.filled: dict[str, int] = {}  # order id -> filled qty already counted
@@ -471,11 +496,58 @@ class StrategyRunner:
         self._option_books: dict[tuple[int, str], tuple[float, float, float]] = {}
         self._stream_prices: dict[tuple[int, str], tuple[float, float]] = {}
         self._subscription_tasks: set[asyncio.Task] = set()
+        self._execution_timing_tasks: set[asyncio.Task] = set()
         self._shutting_down = False
 
     def service(self, account_id: int) -> BrokerService | None:
         runtime = self.accounts.get(account_id)
         return runtime.service if runtime is not None else None
+
+    def start_execution_trace(self, inst: RunningInstance) -> None:
+        origin_ns = inst.current_tick_received_ns or monotonic_ns()
+        received_at = inst.current_tick_received_at or utcnow()
+        trace = ExecutionTrace(origin_ns, {
+            "tick_received_at": received_at.isoformat(),
+            "tick_to_tick_received_ms": 0.0,
+        })
+        trace.mark("trigger_detected")
+        inst.execution_trace = trace
+
+    @staticmethod
+    def _mark_execution_stage(
+        inst: RunningInstance, stage: str, *, at_ns: int | None = None,
+        at: datetime | None = None,
+    ) -> None:
+        if inst.execution_trace is not None:
+            inst.execution_trace.mark(stage, at_ns=at_ns, at=at)
+
+    def _persist_fill_timing(self, inst: RunningInstance, order_id: str) -> None:
+        trace = inst.execution_traces_by_order.get(order_id)
+        if trace is None:
+            return
+
+        async def persist() -> None:
+            # The socket fill can beat insertion of the strategy signal. Retry briefly without
+            # blocking the broker callback or strategy worker.
+            for _ in range(5):
+                async with db.session() as s, s.begin():
+                    updated = await s.scalar(
+                        update(StrategySignal)
+                        .where(
+                            StrategySignal.instance_id == inst.id,
+                            StrategySignal.order_id == order_id,
+                        )
+                        .values(timings=trace.snapshot())
+                        .returning(StrategySignal.id)
+                    )
+                if updated is not None:
+                    inst.execution_traces_by_order.pop(order_id, None)
+                    return
+                await asyncio.sleep(0.05)
+
+        task = asyncio.create_task(persist(), name=f"execution-timing-{inst.id}-{order_id}")
+        self._execution_timing_tasks.add(task)
+        task.add_done_callback(self._execution_timing_tasks.discard)
 
     # ---------- lifecycle ----------
 
@@ -685,6 +757,14 @@ class StrategyRunner:
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
         self._subscription_tasks.clear()
+        timing_tasks = list(self._execution_timing_tasks)
+        if timing_tasks:
+            _, pending = await asyncio.wait(timing_tasks, timeout=5)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        self._execution_timing_tasks.clear()
         for inst in self.running.values():
             await self._end_worker(inst)
             if inst.strategy is not None:
@@ -835,6 +915,8 @@ class StrategyRunner:
                     await inst.strategy.on_clock(tick.at)
                 else:
                     inst.last_price = tick.price
+                    inst.current_tick_received_ns = tick.received_ns
+                    inst.current_tick_received_at = tick.at
                     await inst.strategy.on_tick(tick)
             except Exception as e:
                 log.exception("Strategy %s failed on tick", inst.id)
@@ -899,12 +981,13 @@ class StrategyRunner:
     # ---------- broker events ----------
 
     async def on_tick(self, account_id: int, symbol: str, price: float) -> None:
-        self._stream_prices[(account_id, symbol)] = (monotonic(), float(price))
+        received_ns = monotonic_ns()
+        self._stream_prices[(account_id, symbol)] = (received_ns / 1_000_000_000, float(price))
         tick = None
         for inst in list(self.running.values()):
             if inst.account_id != account_id or inst.symbol != symbol:
                 continue
-            tick = tick or Tick(symbol=symbol, price=price, at=utcnow())
+            tick = tick or Tick(symbol=symbol, price=price, at=utcnow(), received_ns=received_ns)
             inst.enqueue(tick)
 
     async def on_order(self, account_id: int, order: Order) -> None:
@@ -936,6 +1019,12 @@ class StrategyRunner:
         filled = order.filled_quantity or (order.quantity if order.status == OrderStatus.FILLED else 0)
         new = filled - inst.filled.get(order.id, 0)
         if new > 0:
+            trace = inst.execution_traces_by_order.get(order.id)
+            if trace is not None and "fill_received_at" not in trace.values:
+                trace.mark(
+                    "fill_received", at_ns=order.broker_update_ns, at=order.updated_at,
+                )
+                self._persist_fill_timing(inst, order.id)
             previous_primary = inst.position
             inst.filled[order.id] = filled
             delta = new if order.side == Side.BUY else -new
@@ -1053,7 +1142,10 @@ class StrategyRunner:
                 inst.held_symbol = symbol
                 if inst.strategy and inst.strategy.low_latency_option_pricing:
                     self._subscribe_option(inst, symbol)
+            if inst.execution_trace is not None:
+                signal.timings = inst.execution_trace.snapshot()
             await self._record(signal, inst.account_id)
+            inst.execution_trace = None
             return signal
 
     async def request_basket(
@@ -1186,6 +1278,15 @@ class StrategyRunner:
             return await service.require().get_depth(symbol) if service else None
         except Exception as e:
             log.info("No market depth for %s: %s", symbol, e)
+            return None
+
+    async def _stream_depth(self, account_id: int, symbol: str) -> Depth | None:
+        """Fresh WebSocket BBO only, with no REST fallback on the trigger hot path."""
+        service = self.service(account_id)
+        try:
+            return await service.require().get_stream_depth(symbol) if service else None
+        except Exception as e:
+            log.info("No streamed market depth for %s: %s", symbol, e)
             return None
 
     def _remember_option_books(self, account_id: int, rows: list[OptionGreeks]) -> None:
@@ -1331,6 +1432,11 @@ class StrategyRunner:
             self.settings.option_limit_buffer_pct if buffer_pct is None else buffer_pct
         )
         if use_cache and not prefer_depth:
+            streamed_depth = await self._stream_depth(account_id, symbol)
+            best = (streamed_depth.ask if side == Side.BUY else streamed_depth.bid) if streamed_depth else 0
+            if best:
+                book_name = "ask" if side == Side.BUY else "bid"
+                return option_limit_price(best, side, buffer_pct), f"stream {book_name} {best:g}"
             if cached := self._cached_option_book_price(
                 account_id, symbol, side, buffer_pct,
             ):
@@ -1386,6 +1492,7 @@ class StrategyRunner:
                 signal.message = "No executable ask/bid depth or LTP; option order not sent"
                 return
 
+        self._mark_execution_stage(inst, "submit_started")
         try:
             order = await service.place_order(
                 PlaceOrder(
@@ -1395,14 +1502,29 @@ class StrategyRunner:
                 priority=closing,
             )
         except OrderError as e:
+            self._mark_execution_stage(inst, "submission_failed")
+            if inst.execution_trace is not None:
+                signal.timings = inst.execution_trace.snapshot()
             signal.outcome, signal.message = "rejected", str(e)
             return
         except Exception as e:
+            self._mark_execution_stage(inst, "submission_failed")
+            if inst.execution_trace is not None:
+                signal.timings = inst.execution_trace.snapshot()
             signal.outcome, signal.message = "rejected", f"Broker error: {e}"
             return
 
+        self._mark_execution_stage(
+            inst,
+            "broker_response_received",
+            at_ns=order.broker_response_ns,
+            at=order.broker_response_at,
+        )
         inst.orders_today += 1
         signal.order_id = order.id
+        if inst.execution_trace is not None:
+            inst.execution_traces_by_order[order.id] = inst.execution_trace
+            signal.timings = inst.execution_trace.snapshot()
         if order.status == OrderStatus.REJECTED:
             signal.outcome, signal.message = "rejected", order.reason
             return

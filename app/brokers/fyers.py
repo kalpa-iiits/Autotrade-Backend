@@ -14,7 +14,7 @@ import math
 import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from time import monotonic
+from time import monotonic, monotonic_ns
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -702,6 +702,8 @@ class FyersBroker(Broker):
         if req.client_order_id:
             payload["orderTag"] = req.client_order_id
         resp = await asyncio.to_thread(self._model.place_order, payload)
+        response_ns = monotonic_ns()
+        response_at = datetime.now(timezone.utc)
 
         order = Order(
             client_order_id=req.client_order_id,
@@ -712,6 +714,8 @@ class FyersBroker(Broker):
             limit_price=req.limit_price,
             trigger_price=req.trigger_price,
             product=req.product,
+            broker_response_at=response_at,
+            broker_response_ns=response_ns,
         )
         if resp.get("s") == "ok" and resp.get("id"):
             order.id = str(resp["id"])
@@ -859,13 +863,8 @@ class FyersBroker(Broker):
 
 
     async def get_depth(self, symbol: str) -> Depth | None:
-        cached = self._live_depth.get(symbol)
-        if cached is not None:
-            observed, depth = cached
-            age = monotonic() - observed
-            if 0 <= age <= LIVE_BBO_MAX_AGE:
-                return depth
-            self._live_depth.pop(symbol, None)
+        if cached := await self.get_stream_depth(symbol):
+            return cached
         resp = await asyncio.to_thread(self._model.depth, {"symbol": symbol, "ohlcv_flag": 1})
         if resp.get("s") != "ok":
             raise OrderError(resp.get("message", f"Could not fetch market depth for {symbol}"))
@@ -874,6 +873,17 @@ class FyersBroker(Broker):
             return None
         best = lambda side: next((float(r["price"]) for r in book.get(side) or [] if r.get("price")), 0.0)
         return Depth(bid=best("bids"), ask=best("ask"))
+
+    async def get_stream_depth(self, symbol: str) -> Depth | None:
+        """Fresh full-mode WebSocket BBO only; never falls back to REST."""
+        cached = self._live_depth.get(symbol)
+        if cached is not None:
+            observed, depth = cached
+            age = monotonic() - observed
+            if 0 <= age <= LIVE_BBO_MAX_AGE:
+                return depth
+            self._live_depth.pop(symbol, None)
+        return None
 
     async def get_quotes(self, symbols: list[str]) -> dict[str, float]:
         resp = await asyncio.to_thread(self._model.quotes, {"symbols": ",".join(symbols)})

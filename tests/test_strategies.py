@@ -585,6 +585,55 @@ def test_fresh_streamed_option_price_does_not_override_entry_best_ask(options, m
     assert signals(quiet, inst["id"])[0]["message"] == "Limit 201.00 (ask 200)"
 
 
+def test_low_latency_entry_prefers_websocket_bbo_over_option_chain(options, monkeypatch):
+    from datetime import date
+
+    from app.brokers.base import Depth, OptionGreeks
+
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    running.strategy.low_latency_option_pricing = True
+    broker = runtime(quiet).service.broker
+    runner._remember_option_books(ACCOUNT, [
+        OptionGreeks(OPT, "CE", 25_000, date(2026, 12, 3), 0.5, bid=199, ask=200),
+    ])
+
+    async def stream_depth(symbol):
+        assert symbol == OPT
+        return Depth(bid=149.0, ask=150.0)
+
+    async def unexpected_depth(symbol):
+        raise AssertionError("fresh WebSocket BBO must avoid REST depth")
+
+    monkeypatch.setattr(broker, "get_stream_depth", stream_depth)
+    monkeypatch.setattr(broker, "get_depth", unexpected_depth)
+    broker.prices[OPT] = 150.0
+    SCRIPT.append(("buy", None, "websocket-first entry", OPT))
+    tick(quiet)
+
+    assert option_orders(quiet) == [("BUY", 150.75, "FILLED")]
+    assert signals(quiet, inst["id"])[0]["message"] == "Limit 150.75 (stream ask 150)"
+
+
+def test_entry_execution_timings_are_persisted_after_submission(options):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    running.current_tick_received_at = datetime.now(timezone.utc)
+    runner.start_execution_trace(running)
+    SCRIPT.append(("buy", None, "timed entry", OPT))
+
+    tick(quiet)
+    wait(quiet, 0.1)
+
+    timing = signals(quiet, inst["id"])[0]["timings"]
+    assert timing["tick_to_trigger_detected_ms"] >= 0
+    assert timing["tick_to_submit_started_ms"] >= timing["tick_to_trigger_detected_ms"]
+    assert timing["tick_to_broker_response_received_ms"] >= timing["tick_to_submit_started_ms"]
+    assert timing["tick_to_fill_received_ms"] >= timing["tick_to_broker_response_received_ms"]
+
+
 def test_fresh_streamed_ltp_is_used_only_when_exit_bid_is_unavailable(options, monkeypatch):
     from app.brokers.base import Depth
     from app.brokers.paper import PaperBroker

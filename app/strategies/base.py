@@ -53,6 +53,8 @@ class Tick:
     symbol: str
     price: float
     at: datetime
+    # Local monotonic receipt time for latency measurement. Tests/backtests may omit it.
+    received_ns: int | None = None
 
 
 @dataclass

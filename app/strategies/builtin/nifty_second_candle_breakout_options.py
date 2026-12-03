@@ -1339,12 +1339,14 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         if breakout is None:
             return
         direction = breakout.direction
+        mark_trace = getattr(self.ctx, "start_execution_trace", None)
+        if mark_trace is not None:
+            mark_trace()
         # One fill cancels both entry sides for the rest of this minute. The immediately
         # completed candle close will set their shared state again for the next minute.
         self.long_armed = self.short_armed = False
         self._install_trade(direction, breakout.entry, _minute_start(now))
         self._entry_pending_direction = direction
-        await self._save_checkpoint()
         reason = (
             f"{'long' if direction > 0 else 'short'} fresh cross; {breakout.fill_mode} entry "
             f"{breakout.entry:.2f}; in-memory stop {self.stop:.2f}; "
@@ -1354,8 +1356,9 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             await self.ctx.buy(reason=reason, product=Product.INTRADAY)
         else:
             await self.ctx.sell(reason=reason, product=Product.INTRADAY)
-        # Persist the adapter-selected symbol so a restarted process can cancel the stale entry
-        # and flatten any fill that raced the cancellation.
+        # The broker request is deliberately sent before this durable checkpoint. Reconciliation
+        # can recover an accepted option order after a crash; keeping database I/O out of the
+        # trigger-to-submit path is more important for this latency-sensitive strategy.
         await self._save_checkpoint()
         # The buffered live ticks establish the armed touch/cross only. Risk is deliberately not
         # evaluated here: once this minute is complete, ``_sync_completed_minutes`` replays its

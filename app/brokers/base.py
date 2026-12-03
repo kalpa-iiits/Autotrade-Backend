@@ -3,6 +3,7 @@ import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import date, datetime
+from time import monotonic_ns
 from typing import Awaitable, Callable, Literal
 
 from app.orders.schemas import Order, PlaceOrder, Position, _now, moves_backwards
@@ -225,8 +226,14 @@ class Broker(ABC):
         """Store the latest state of an order and broadcast it if anything changed. Repeated
         updates, and stale ones that would move the order backwards, are dropped.
         Returns the order's latest state."""
+        order.broker_update_ns = order.broker_update_ns or monotonic_ns()
         prev = self._orders.get(order.id)
         if prev is not None:
+            # A socket update can race ahead of the REST acknowledgement. Preserve the exact
+            # response timing on whichever order state wins that race.
+            if order.broker_response_ns is not None and prev.broker_response_ns is None:
+                prev.broker_response_ns = order.broker_response_ns
+                prev.broker_response_at = order.broker_response_at
             if (prev.status, prev.filled_quantity, prev.filled_price) == (
                 order.status, order.filled_quantity, order.filled_price
             ) or moves_backwards(prev.status, prev.filled_quantity, order.status, order.filled_quantity):
@@ -263,6 +270,10 @@ class Broker(ABC):
 
     async def unsubscribe(self, symbols: list[str]) -> None:
         """Stop streaming ticks for symbols no client wants any more."""
+
+    async def get_stream_depth(self, symbol: str) -> Depth | None:
+        """Return only a fresh streamed BBO, without making a REST request."""
+        return None
 
     @abstractmethod
     async def place_order(self, req: PlaceOrder) -> Order: ...

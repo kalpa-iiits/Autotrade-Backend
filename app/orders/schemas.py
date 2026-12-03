@@ -73,6 +73,10 @@ class Order(BaseModel):
     reason: str | None = None
     created_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)
+    # Internal hot-path telemetry. Excluded from API payloads and database order records.
+    broker_response_at: datetime | None = Field(default=None, exclude=True)
+    broker_response_ns: int | None = Field(default=None, exclude=True)
+    broker_update_ns: int | None = Field(default=None, exclude=True)
 
 
 class Position(BaseModel):

@@ -1212,6 +1212,43 @@ class LiveStrategyCtx:
         self.logs.append(message)
 
 
+def test_live_entry_submits_before_checkpoint_persistence():
+    class OrderedCtx(LiveStrategyCtx):
+        def __init__(self):
+            super().__init__()
+            self.events = []
+
+        def start_execution_trace(self):
+            self.events.append("trigger")
+
+        async def buy(self, quantity=None, reason=None, product=None):
+            self.events.append("submit")
+            await super().buy(quantity, reason, product)
+
+        async def save_strategy_state(self, state):
+            self.events.append("checkpoint")
+            await super().save_strategy_state(state)
+
+    async def scenario():
+        ctx = OrderedCtx()
+        strategy = NiftySecondCandleBreakoutOptions(
+            NiftySecondCandleBreakoutOptions.Params(), ctx, 60,
+        )
+        await strategy.on_start()
+        strategy.day = DAY
+        strategy.reference_high = 110.0
+        strategy.reference_low = 90.0
+        strategy.long_armed = True
+        strategy.short_armed = False
+        strategy._observed_minute = at("09:25")
+        strategy._minute_prices = [109.0, 110.0]
+        await strategy._maybe_enter(at("09:25").replace(second=1))
+        return ctx
+
+    ctx = asyncio.run(scenario())
+    assert ctx.events[:3] == ["trigger", "submit", "checkpoint"]
+
+
 def make_live(ctx=None):
     ctx = ctx or LiveStrategyCtx()
     strategy = NiftySecondCandleBreakoutOptions(
