@@ -77,6 +77,13 @@ class Order(BaseModel):
     broker_response_at: datetime | None = Field(default=None, exclude=True)
     broker_response_ns: int | None = Field(default=None, exclude=True)
     broker_update_ns: int | None = Field(default=None, exclude=True)
+    # Broker/exchange metadata used only for latency telemetry. Durable order records retain
+    # their broker-neutral schema; StrategySignal.timings stores these when available.
+    broker_event_at: datetime | None = Field(default=None, exclude=True)
+    exchange_order_id: str | None = Field(default=None, exclude=True)
+    # FYERS' native async API acknowledges a queued action with this id. The General
+    # WebSocket and orderbook repeat it, which lets the broker reconcile the real outcome.
+    fyers_id: str | None = Field(default=None, exclude=True)
 
 
 class Position(BaseModel):

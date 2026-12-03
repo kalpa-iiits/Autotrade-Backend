@@ -1449,6 +1449,9 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             self._exit_reason = reason
             self._last_exit_minute = event_minute or _minute_start(now)
             latched_now = True
+            mark_trace = getattr(self.ctx, "start_execution_trace", None)
+            if mark_trace is not None:
+                mark_trace("exit")
         if getattr(self.ctx, "order_pending", False):
             if latched_now:
                 await self._save_checkpoint()
@@ -1474,6 +1477,9 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         if not self.ctx.position:
             self._clear_trade()
             await self._save_checkpoint()
+            discard_trace = getattr(self.ctx, "discard_execution_trace", None)
+            if discard_trace is not None:
+                discard_trace("exit")
             return
         if self._exit_sent_at is not None and now - self._exit_sent_at < EXIT_RETRY:
             if latched_now:

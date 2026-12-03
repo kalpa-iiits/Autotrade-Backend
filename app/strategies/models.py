@@ -69,5 +69,6 @@ class StrategySignal(Base):
     message: Mapped[str | None] = mapped_column(String(512), nullable=True)
     broker: Mapped[str | None] = mapped_column(String(32), nullable=True)
     order_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
-    # Collected in memory and persisted only after submission, never on the entry hot path.
+    # The generated client order id is committed here immediately before a physical broker send;
+    # the remaining execution timing is filled in as acknowledgement/open/fill events arrive.
     timings: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}")

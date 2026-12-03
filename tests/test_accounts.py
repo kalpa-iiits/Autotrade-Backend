@@ -249,6 +249,28 @@ def test_paste_access_token(client, monkeypatch):
     assert client.post("/api/accounts/1/access-token", json={"access_token": "x"}, headers=AUTH).status_code == 422
 
 
+def test_reconnect_recovers_durable_unknown_orders_before_retry(client, monkeypatch):
+    events = []
+    registry = client.app.state.accounts
+    runtime = registry.get(1)
+
+    async def restart():
+        events.append("restart")
+
+    async def recover():
+        events.append("recover")
+
+    def retry_now():
+        events.append("retry")
+
+    monkeypatch.setattr(runtime.service, "restart", restart)
+    monkeypatch.setattr(registry.runner, "_recover_stopped_unknown_submissions", recover)
+    monkeypatch.setattr(registry.runner, "retry_now", retry_now)
+
+    assert client.post("/api/accounts/1/reconnect", headers=AUTH).status_code == 200
+    assert events == ["restart", "recover", "retry"]
+
+
 def test_accounts_survive_restart(client):
     acct = add_fyers(client).json()["id"]
     client.__exit__(None, None, None)

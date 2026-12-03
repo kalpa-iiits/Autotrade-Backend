@@ -140,6 +140,10 @@ class AccountRegistry:
         async with self._lock(account_id):
             await runtime.service.restart()
         if self.runner is not None:
+            # Startup may have skipped durable stopped/archived intents while this broker lacked
+            # credentials. Re-run the serialized safety recovery immediately after login, before
+            # ordinary retryable strategies are woken.
+            await self.runner._recover_stopped_unknown_submissions()
             self.runner.retry_now()  # strategies stopped while it was down can resume now
         return runtime
 

@@ -29,6 +29,8 @@ def create_broker(
             access_token=access_token or "",
             product_type=options.get("product_type", "INTRADAY"),
             log_dir=str(Path(settings.fyers_log_dir) / f"account-{account_id}"),
+            async_orders=settings.fyers_async_orders,
+            async_order_timeout=settings.fyers_async_order_timeout,
         )
     if broker == "zerodha":
         from app.brokers.zerodha import ZerodhaBroker

@@ -58,6 +58,11 @@ class Settings(BaseSettings):
     # URL for every account: the login's `state` says which account it is for.
     fyers_redirect_uri: str = "http://127.0.0.1:8000/auth/fyers/callback"
     fyers_log_dir: str = "logs"
+    # FYERS' native async endpoint queues single-order actions quickly; the broker then waits
+    # for the exact id_fyers result on the General WebSocket (with a bounded orderbook fallback).
+    # Directly constructed/injected test brokers remain synchronous unless explicitly enabled.
+    fyers_async_orders: bool = True
+    fyers_async_order_timeout: float = Field(2.0, gt=0)
     # IST time (HH:MM) to log in, each day, every Fyers account that has its user id, PIN and
     # TOTP secret stored, and every Zerodha account that has its user id, password and TOTP
     # secret stored (app/accounts/autologin.py). Despite the name, it is for both brokers.
@@ -100,14 +105,21 @@ class Settings(BaseSettings):
     # them on later expiries). Priced from market depth: buys at the best ask + this %, sells
     # at the best bid - this %, on the 0.05 tick, so they fill straight away.
     option_limit_buffer_pct: float = 0.5
-    # Protective exits have their own marketable buffer and faster repricing policy.
-    option_exit_limit_buffer_pct: float = Field(0.5, ge=0)
+    # Protective exits prioritize getting flat. The base buffer is widened dynamically to
+    # three times the current spread (up to the cap) so a fast-moving quote is less likely to
+    # turn into a resting order while the broker acknowledges it.
+    option_exit_limit_buffer_pct: float = Field(1.0, ge=0)
+    option_exit_spread_multiplier: float = Field(3.0, ge=0)
+    option_exit_max_buffer_pct: float = Field(2.0, ge=0)
+    # A held option is already subscribed. Only use its streamed BBO this recently; older
+    # books fall back to a fresh REST depth request without changing entry-price freshness.
+    option_exit_stream_bbo_max_age: float = Field(0.25, gt=0)
     # Used only when the relevant ask/bid depth is unavailable. The order remains a limit.
     option_ltp_buffer_pct: float = Field(3.0, ge=0)
-    # Seconds between checks of an unfilled option entry: if the market has moved past it, it
-    # is repriced to the new best ask + buffer. Entries and exits both refresh every 0.5s.
+    # Seconds between checks of an unfilled option order: entries stay patient while protective
+    # exits refresh more quickly. A modification is sent only when the executable price moved.
     option_reprice_interval: float = Field(0.5, gt=0)
-    option_exit_reprice_interval: float = Field(0.5, gt=0)
+    option_exit_reprice_interval: float = Field(0.25, gt=0)
     # Entries give up instead: the order is cancelled and the trade skipped after this many
     # checks, or rather than reprice more than option_entry_max_chase_pct past its first price.
     # 60 checks at 0.5s preserves the previous roughly 30-second entry chase window.

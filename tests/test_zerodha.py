@@ -35,7 +35,10 @@ class FakeKite:
         if params["tradingsymbol"] == "BAD":
             raise InputException("Invalid `tradingsymbol`.")
         self.placed.append(params)
-        return "250101000000001"
+        # Every real broker placement receives a distinct order id.  Returning the same id for
+        # the market-order fixture made the newly supported price-only modify updates look like
+        # a second OPEN update for the first order.
+        return f"25010100000000{len(self.placed)}"
 
     def quote(self, symbols):
         return {s: {"depth": {

@@ -408,14 +408,22 @@ class ZerodhaBroker(Broker):
                 for r in rows]
 
 
-    async def get_depth(self, symbol: str) -> Depth | None:
+    async def get_depth(
+        self, symbol: str, *, stream_max_age: float | None = None,
+    ) -> Depth | None:
         split_symbol(symbol)
         depth = ((await self._call(self._kite.quote, [symbol])).get(symbol) or {}).get("depth")
         if not depth:
             return None
         # Kite: "buy" is the bid side, "sell" the ask side; empty levels have price 0.
-        best = lambda side: next((float(r["price"]) for r in depth.get(side) or [] if r.get("price")), 0.0)
-        return Depth(bid=best("buy"), ask=best("sell"))
+        best = lambda side: next((r for r in depth.get(side) or [] if r.get("price")), {})
+        bid, ask = best("buy"), best("sell")
+        return Depth(
+            bid=float(bid.get("price") or 0), ask=float(ask.get("price") or 0),
+            source="rest", age_ms=0.0,
+            bid_quantity=int(bid.get("quantity") or 0) or None,
+            ask_quantity=int(ask.get("quantity") or 0) or None,
+        )
 
     async def get_quotes(self, symbols: list[str]) -> dict[str, float]:
         for s in symbols:

@@ -1218,8 +1218,8 @@ def test_live_entry_submits_before_checkpoint_persistence():
             super().__init__()
             self.events = []
 
-        def start_execution_trace(self):
-            self.events.append("trigger")
+        def start_execution_trace(self, phase="entry"):
+            self.events.append(f"trigger:{phase}")
 
         async def buy(self, quantity=None, reason=None, product=None):
             self.events.append("submit")
@@ -1246,7 +1246,7 @@ def test_live_entry_submits_before_checkpoint_persistence():
         return ctx
 
     ctx = asyncio.run(scenario())
-    assert ctx.events[:3] == ["trigger", "submit", "checkpoint"]
+    assert ctx.events[:3] == ["trigger:entry", "submit", "checkpoint"]
 
 
 def make_live(ctx=None):
@@ -1700,6 +1700,18 @@ def test_completed_stop_cancels_zero_fill_pending_entry():
         def __init__(self):
             super().__init__()
             self.cancel_reasons = []
+            self.trace_phase = None
+            self.discarded_trace_phases = []
+
+        def start_execution_trace(self, phase="entry"):
+            self.trace_phase = phase
+
+        def discard_execution_trace(self, phase=None):
+            if self.trace_phase is None or (phase is not None and phase != self.trace_phase):
+                return False
+            self.discarded_trace_phases.append(self.trace_phase)
+            self.trace_phase = None
+            return True
 
         async def cancel_pending_entry(self, reason):
             self.cancel_reasons.append(reason)
@@ -1721,6 +1733,8 @@ def test_completed_stop_cancels_zero_fill_pending_entry():
     assert "SL 93.00" in ctx.cancel_reasons[0]
     assert not ctx.order_pending
     assert strategy._last_exit_minute == at("10:01")
+    assert ctx.discarded_trace_phases == ["exit"]
+    assert ctx.trace_phase is None
 
 
 def test_stop_intent_latches_during_partial_entry_and_exits_when_pending_clears():
@@ -1762,6 +1776,42 @@ def test_normal_exit_persists_complete_intent_in_one_pre_submit_checkpoint():
     assert checkpoint["last_exit_minute"] == at("10:00").isoformat()
     assert checkpoint["exit_sent_at"] == now.isoformat()
     assert len(ctx.exit_calls) == 1
+
+
+def test_new_live_exit_starts_trace_before_checkpoint_and_submission():
+    class OrderedExitCtx(LiveStrategyCtx):
+        def __init__(self):
+            super().__init__()
+            self.events = []
+
+        def start_execution_trace(self, phase="entry"):
+            self.events.append(f"trigger:{phase}")
+
+        async def save_strategy_state(self, state):
+            self.events.append("checkpoint")
+            await super().save_strategy_state(state)
+
+        async def exit(self, reason=None, product=None):
+            self.events.append("submit")
+            await super().exit(reason, product)
+
+    async def scenario():
+        ctx = OrderedExitCtx()
+        strategy = NiftySecondCandleBreakoutOptions(
+            NiftySecondCandleBreakoutOptions.Params(), ctx, 60,
+        )
+        await strategy.on_start()
+        prime_live_trade(strategy, ctx, minute="09:59")
+        strategy._entry_filled_minute = at("09:59")
+        strategy._last_completed_minute = at("09:59")
+        ctx.history_candles = [candle("10:00", 111, 114, 90, 100)]
+        ctx.events.clear()
+        await strategy._sync_completed_minutes(at("10:01").replace(second=5))
+        return ctx
+
+    ctx = asyncio.run(scenario())
+
+    assert ctx.events[:3] == ["trigger:exit", "checkpoint", "submit"]
 
 
 def test_combined_exit_checkpoint_retries_exit_immediately_after_restart():

@@ -10,9 +10,9 @@ paper account to try a strategy). Safety rules, applied to every buy/sell before
   - max order quantity, max absolute position, max orders per day (IST) — except for orders
     that only shrink the position (exits are never blocked by limits)
   - live orders also pause while the trade ledger has updates it couldn't save
-  - options use protected limit orders: ask-based entries and bid-based exits, with LTP only
-    when depth is unavailable. Both refresh immediately and then every 0.5 seconds; exits chase
-    until filled, while entries retain their time and maximum-price safeguards
+  - options use protected limit orders: ask-based entries and spread-aware bid-based exits,
+    with LTP only when depth is unavailable. Both refresh immediately; protective exits chase
+    every 0.25 seconds until filled, while entries retain their time and price safeguards
 A strategy that raises an exception is stopped with status "error".
 
 Each running instance has its own tick queue and worker task, so a strategy that is slow
@@ -35,7 +35,7 @@ from time import monotonic, monotonic_ns
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, or_, select, update
 
 from app.brokers import OrderError
 from app.brokers.base import Depth, OptionContract, OptionGreeks
@@ -50,7 +50,7 @@ from app.strategies.backtest import Backtester
 from app.strategies.base import TIMEFRAMES, Strategy, Tick
 from app.strategies.deployment import Deployment
 from app.strategies.models import StrategyInstance, StrategySignal
-from app.trades.models import Fill
+from app.trades.models import Fill, Position as TradePosition
 
 if TYPE_CHECKING:
     from app.accounts.registry import AccountRegistry
@@ -67,6 +67,7 @@ OPTION_TICK = Decimal("0.05")
 # wider LTP protection buffer.
 OPTION_CHAIN_BOOK_MAX_AGE = 2.0
 OPTION_STREAM_PRICE_MAX_AGE = 1.0
+MAX_REPRICE_TELEMETRY = 64
 
 
 def option_limit_price(price: float, side: Side, buffer_pct: float) -> float:
@@ -89,6 +90,29 @@ def option_guard_price(price: float, side: Side) -> float:
     return float(max(raw.to_integral_value(rounding), 1) * OPTION_TICK)
 
 
+def option_exit_buffer_pct(
+    depth: Depth,
+    base_pct: float,
+    spread_multiplier: float,
+    max_pct: float,
+) -> float:
+    """Protected exit buffer widened for the current spread, with a configured cap.
+
+    A missing or crossed opposite side cannot describe a trustworthy spread, so it retains the
+    base protection. ``max_pct`` never narrows a larger explicitly configured base.
+    """
+    base = max(float(base_pct), 0.0)
+    cap = max(float(max_pct), base)
+    bid, ask = float(depth.bid or 0), float(depth.ask or 0)
+    if bid <= 0 or ask <= 0 or ask < bid:
+        return base
+    midpoint = (bid + ask) / 2
+    if midpoint <= 0:
+        return base
+    spread_pct = (ask - bid) / midpoint * 100
+    return min(max(base, spread_pct * max(float(spread_multiplier), 0.0)), cap)
+
+
 @dataclass
 class Clock:
     """A clock event in an instance's tick queue (see StrategyRunner._clock)."""
@@ -97,18 +121,77 @@ class Clock:
 
 @dataclass
 class ExecutionTrace:
-    """Monotonic entry latency stages, serialized only after broker submission."""
+    """Monotonic execution stages, serialized only after broker submission."""
     origin_ns: int
     values: dict
+    origin_label: str = "tick"
 
     def mark(self, stage: str, *, at_ns: int | None = None, at: datetime | None = None) -> None:
         observed_ns = at_ns if at_ns is not None else monotonic_ns()
         observed_at = at or utcnow()
         self.values[f"{stage}_at"] = observed_at.isoformat()
-        self.values[f"tick_to_{stage}_ms"] = round((observed_ns - self.origin_ns) / 1_000_000, 3)
+        self.values[f"{self.origin_label}_to_{stage}_ms"] = round(
+            (observed_ns - self.origin_ns) / 1_000_000, 3,
+        )
+
+    def annotate_pricing(self, priced: "OptionPrice", *, initial: bool = False) -> None:
+        prefix = "initial_" if initial else ""
+        self.values[f"{prefix}limit_price"] = priced.limit_price
+        self.values[f"{prefix}price_source"] = priced.source
+        self.values[f"{prefix}buffer_pct"] = round(priced.buffer_pct, 4)
+        if priced.bid is not None:
+            self.values[f"{prefix}bid"] = priced.bid
+        if priced.ask is not None:
+            self.values[f"{prefix}ask"] = priced.ask
+        if priced.age_ms is not None:
+            self.values[f"{prefix}bbo_age_ms"] = round(priced.age_ms, 3)
+        if priced.bid_quantity is not None:
+            self.values[f"{prefix}bid_quantity"] = priced.bid_quantity
+        if priced.ask_quantity is not None:
+            self.values[f"{prefix}ask_quantity"] = priced.ask_quantity
+
+    def add_reprice(self, event: dict) -> None:
+        self.values["reprice_count"] = int(self.values.get("reprice_count", 0)) + 1
+        rows = self.values.setdefault("reprices", [])
+        if len(rows) < MAX_REPRICE_TELEMETRY:
+            rows.append(event)
 
     def snapshot(self) -> dict:
         return dict(self.values)
+
+
+@dataclass(frozen=True)
+class OptionPrice:
+    limit_price: float
+    basis: str
+    source: str
+    buffer_pct: float
+    bid: float | None = None
+    ask: float | None = None
+    age_ms: float | None = None
+    bid_quantity: int | None = None
+    ask_quantity: int | None = None
+
+
+@dataclass
+class PendingSubmission:
+    instance_id: int
+    instance: "RunningInstance"
+    symbol: str
+    side: Side
+    quantity: int
+    order_type: OrderType
+    limit_price: float | None
+    closing: bool
+    option_price_guard: float | None
+    trace: ExecutionTrace | None
+    request: PlaceOrder
+    signal: StrategySignal
+    order_id: str | None = None
+    latest_order: Order | None = None
+    submission_unknown: bool = False
+    rest_error: str | None = None
+    stopped: bool = False
 
 
 class StrategyError(ValueError):
@@ -252,9 +335,13 @@ class StrategyContext:
         """Persist a decision-state checkpoint. This is for transitions, not market ticks."""
         await self._runner.save_strategy_state(self._inst, state)
 
-    def start_execution_trace(self) -> None:
-        """Mark the live trigger without performing I/O on the order hot path."""
-        self._runner.start_execution_trace(self._inst)
+    def start_execution_trace(self, phase: str = "entry") -> None:
+        """Mark a live entry/exit decision without performing I/O on the hot path."""
+        self._runner.start_execution_trace(self._inst, phase=phase)
+
+    def discard_execution_trace(self, phase: str | None = None) -> bool:
+        """Drop an unsubmitted trace, optionally only when it belongs to ``phase``."""
+        return self._runner.discard_execution_trace(self._inst, phase=phase)
 
     @property
     def held_symbol(self) -> str | None:
@@ -431,6 +518,9 @@ class RunningInstance:
         self.execution_traces_by_order: dict[str, ExecutionTrace] = {}
         self.strategy_state: dict = dict(config.strategy_state or {})
         self.pending_order_ids: set[str] = set()
+        # A transport failure after sending is not a rejection. Block another strategy request
+        # until the same client id is found/retried, so an exit can never be duplicated.
+        self.unknown_submission_ids: set[str] = set()
         self.filled: dict[str, int] = {}  # order id -> filled qty already counted
         self._orders_day = _today_ist()
         self._orders_count = 0
@@ -481,12 +571,43 @@ class StrategyRunner:
         self.backtester = Backtester()  # the strategy pages' performance reports
         # (account id, order id) -> instance that placed it. Order ids are only unique per account.
         self._order_owner: dict[tuple[int, str], int] = {}
+        # Retain the exact instance while an order is live. A manual stop removes it from
+        # ``running``, but its already-submitted protective exit must still be chased/applied.
+        self._order_instances: dict[tuple[int, str], RunningInstance] = {}
+        self._order_closing: dict[tuple[int, str], bool] = {}
+        self._stop_fill_baseline: dict[tuple[int, str], int] = {}
+        self._containment_tasks: dict[tuple[int, str], asyncio.Task] = {}
+        self._containment_task_symbols: dict[tuple[int, str], tuple[int, str]] = {}
+        # Exactly one path may flatten a stopped entry fill: either its retained live callback or
+        # restart recovery. Claims are process-lifetime tombstones because a very late duplicate
+        # terminal callback must not create a second close after the first one completed.
+        self._containment_claims: dict[tuple[int, str], str] = {}
         # Order updates can arrive before place_order returns (and we learn the id).
         self._recent_orders: OrderedDict[tuple[int, str], Order] = OrderedDict()
+        # A generated client id is known just before the REST request. It lets an earlier order
+        # WebSocket OPEN/FILL bind the broker id to its strategy without waiting for REST.
+        self._pending_submissions: OrderedDict[
+            tuple[int, str], PendingSubmission
+        ] = OrderedDict()
         self._chases: set[asyncio.Task] = set()  # repricing of unfilled option orders
         self._chase_by_order: dict[tuple[int, str], asyncio.Task] = {}
+        self._recovery_chase_by_order: dict[tuple[int, str], asyncio.Task] = {}
+        self._stopped_entry_cancel_orders: dict[tuple[int, str], Order] = {}
         self._reconcile_task: asyncio.Task | None = None
         self._start_locks: dict[int, asyncio.Lock] = {}  # a retry and a manual start never overlap
+        # Two strategies on one account/symbol must not snapshot the same durable position
+        # baseline and dispatch conflicting unknown intents concurrently.
+        self._symbol_submission_locks: dict[tuple[int, str], asyncio.Lock] = {}
+        self._order_symbols: dict[tuple[int, str], str] = {}
+        self._recovery_submission_symbols: set[tuple[int, str]] = set()
+        self._active_recovery_symbols: set[tuple[int, str]] = set()
+        self._active_recovery_locks: list[asyncio.Lock] = []
+        self._durable_unknown_symbols: set[tuple[int, str]] = set()
+        self._manual_reconciliation_symbols: set[tuple[int, str]] = set()
+        # A recovery pass and a finishing live request may refresh this derived gate at the same
+        # time. Serializing the DB snapshot plus replacement prevents an older blocked snapshot
+        # from being assigned after the live request has committed its final outcome.
+        self._durable_unknown_refresh_lock = asyncio.Lock()
         self._retries: dict[int, tuple[float, float]] = {}  # instance id -> (next try, delay)
         self._retry_wake = asyncio.Event()
         self._retry_task: asyncio.Task | None = None
@@ -497,21 +618,51 @@ class StrategyRunner:
         self._stream_prices: dict[tuple[int, str], tuple[float, float]] = {}
         self._subscription_tasks: set[asyncio.Task] = set()
         self._execution_timing_tasks: set[asyncio.Task] = set()
+        self._execution_timing_by_order: dict[tuple[int, str], asyncio.Task] = {}
+        self._submission_reconcile_tasks: set[asyncio.Task] = set()
+        self._stopped_recovery_lock = asyncio.Lock()
+        self._stopped_recovery_retry_needed = False
+        self._stopped_recovery_retry_task: asyncio.Task | None = None
         self._shutting_down = False
+        self._quiesced = False
 
     def service(self, account_id: int) -> BrokerService | None:
         runtime = self.accounts.get(account_id)
         return runtime.service if runtime is not None else None
 
-    def start_execution_trace(self, inst: RunningInstance) -> None:
-        origin_ns = inst.current_tick_received_ns or monotonic_ns()
-        received_at = inst.current_tick_received_at or utcnow()
-        trace = ExecutionTrace(origin_ns, {
-            "tick_received_at": received_at.isoformat(),
-            "tick_to_tick_received_ms": 0.0,
-        })
-        trace.mark("trigger_detected")
+    def start_execution_trace(self, inst: RunningInstance, phase: str = "entry") -> None:
+        if phase == "exit":
+            origin_ns, decided_at, origin_label = monotonic_ns(), utcnow(), "decision"
+            values = {
+                "phase": "exit",
+                "decision_at": decided_at.isoformat(),
+                "decision_to_decision_ms": 0.0,
+            }
+        else:
+            origin_ns = inst.current_tick_received_ns or monotonic_ns()
+            received_at = inst.current_tick_received_at or utcnow()
+            origin_label = "tick"
+            values = {
+                "phase": "entry",
+                "tick_received_at": received_at.isoformat(),
+                "tick_to_tick_received_ms": 0.0,
+            }
+        trace = ExecutionTrace(origin_ns, values, origin_label=origin_label)
+        trace.mark("trigger_detected" if phase != "exit" else "exit_detected")
         inst.execution_trace = trace
+
+    @staticmethod
+    def discard_execution_trace(
+        inst: RunningInstance, phase: str | None = None,
+    ) -> bool:
+        """Discard only a trace that has not already been attached to a submitted order."""
+        trace = inst.execution_trace
+        if trace is None or (phase is not None and trace.values.get("phase") != phase):
+            return False
+        if any(bound is trace for bound in inst.execution_traces_by_order.values()):
+            return False
+        inst.execution_trace = None
+        return True
 
     @staticmethod
     def _mark_execution_stage(
@@ -525,21 +676,39 @@ class StrategyRunner:
         trace = inst.execution_traces_by_order.get(order_id)
         if trace is None:
             return
+        key = (inst.account_id, order_id)
+        existing = self._execution_timing_by_order.get(key)
+        if existing is not None and not existing.done():
+            return
 
         async def persist() -> None:
             # The socket fill can beat insertion of the strategy signal. Retry briefly without
             # blocking the broker callback or strategy worker.
-            for _ in range(5):
-                async with db.session() as s, s.begin():
-                    updated = await s.scalar(
-                        update(StrategySignal)
-                        .where(
-                            StrategySignal.instance_id == inst.id,
-                            StrategySignal.order_id == order_id,
+            # FYERS can send a fill well before its synchronous REST acknowledgement. The
+            # strategy signal is inserted only after that call returns, so keep retrying long
+            # enough for the signal row to exist without blocking the order callback.
+            for attempt in range(120):
+                try:
+                    async with db.session() as s, s.begin():
+                        updated = await s.scalar(
+                            update(StrategySignal)
+                            .where(
+                                StrategySignal.instance_id == inst.id,
+                                StrategySignal.order_id == order_id,
+                            )
+                            .values(timings=trace.snapshot())
+                            .returning(StrategySignal.id)
                         )
-                        .values(timings=trace.snapshot())
-                        .returning(StrategySignal.id)
-                    )
+                except Exception:
+                    if attempt in {0, 19, 59, 119}:
+                        log.warning(
+                            "Strategy %s: retrying timing persistence for order %s",
+                            inst.id,
+                            order_id,
+                            exc_info=True,
+                        )
+                    await asyncio.sleep(0.05)
+                    continue
                 if updated is not None:
                     inst.execution_traces_by_order.pop(order_id, None)
                     return
@@ -547,27 +716,148 @@ class StrategyRunner:
 
         task = asyncio.create_task(persist(), name=f"execution-timing-{inst.id}-{order_id}")
         self._execution_timing_tasks.add(task)
-        task.add_done_callback(self._execution_timing_tasks.discard)
+        self._execution_timing_by_order[key] = task
+
+        def finished(done: asyncio.Task) -> None:
+            self._execution_timing_tasks.discard(done)
+            if self._execution_timing_by_order.get(key) is done:
+                self._execution_timing_by_order.pop(key, None)
+            if not done.cancelled():
+                try:
+                    done.result()
+                except Exception:
+                    log.exception(
+                        "Strategy %s: timing persistence failed for order %s",
+                        inst.id,
+                        order_id,
+                    )
+
+        task.add_done_callback(finished)
+
+    def _finalize_unknown_submission(
+        self, inst: RunningInstance, pending: PendingSubmission, order: Order,
+    ) -> None:
+        """Resolve a placement whose REST acknowledgement was lost from a later socket event.
+
+        The original signal may already have been inserted as ``blocked`` by the time this runs,
+        so mutate it for the in-flight insert and also retry a direct update.  No second placement
+        is sent: the broker's client id/socket event is the authority.
+        """
+        pending.submission_unknown = False
+        pending.order_id, pending.latest_order = order.id, order
+        inst.unknown_submission_ids.discard(pending.request.client_order_id)
+        service = self.service(inst.account_id)
+        if service is not None and pending.request.client_order_id:
+            service.confirm_client_order_id(pending.request.client_order_id)
+
+        signal = pending.signal
+        signal.order_id = order.id
+        inst.orders_today += 1
+        if order.status == OrderStatus.REJECTED:
+            signal.outcome, signal.message = "rejected", order.reason
+        else:
+            signal.outcome = "placed"
+            note = "REST acknowledgement lost; confirmed by broker socket"
+            signal.message = f"{signal.message}; {note}"[:512] if signal.message else note
+            if (
+                self.running.get(inst.id) is inst
+                and signal.symbol != inst.symbol
+                and order.side == Side.BUY
+            ):
+                inst.held_symbol = signal.symbol
+                if inst.strategy and inst.strategy.low_latency_option_pricing:
+                    self._subscribe_option(inst, signal.symbol)
+        if pending.trace is not None:
+            pending.trace.mark(
+                "submission_reconciled", at_ns=order.broker_update_ns, at=order.updated_at,
+            )
+            signal.timings = pending.trace.snapshot()
+
+        async def persist() -> None:
+            # The socket can resolve the submission just before _record inserts the signal.
+            for attempt in range(120):
+                try:
+                    updated = None
+                    if signal.id is not None:
+                        async with db.session() as s, s.begin():
+                            updated = await s.scalar(
+                                update(StrategySignal)
+                                .where(StrategySignal.id == signal.id)
+                                .values(
+                                    outcome=signal.outcome,
+                                    message=signal.message,
+                                    order_id=signal.order_id,
+                                    timings=signal.timings,
+                                )
+                                .returning(StrategySignal.id)
+                            )
+                except Exception:
+                    if attempt in {0, 19, 59, 119}:
+                        log.warning(
+                            "Strategy %s: retrying late submission reconciliation for order %s",
+                            inst.id,
+                            order.id,
+                            exc_info=True,
+                        )
+                    await asyncio.sleep(0.05)
+                    continue
+                if updated is not None:
+                    await self.accounts.publish(
+                        inst.account_id,
+                        {"type": "strategy_signal", "signal": signal_dict(signal)},
+                    )
+                    await self._refresh_durable_unknown_symbols()
+                    return
+                await asyncio.sleep(0.05)
+
+        task = asyncio.create_task(
+            persist(), name=f"submission-reconcile-{inst.id}-{order.id}",
+        )
+        self._submission_reconcile_tasks.add(task)
+
+        def reconciled(done: asyncio.Task) -> None:
+            self._submission_reconcile_tasks.discard(done)
+            if not done.cancelled():
+                try:
+                    done.result()
+                except Exception:
+                    log.exception(
+                        "Strategy %s: late submission reconciliation failed for order %s",
+                        inst.id,
+                        order.id,
+                    )
+
+        task.add_done_callback(reconciled)
 
     # ---------- lifecycle ----------
 
     def symbols(self, account_id: int) -> set[str]:
-        """Symbols this account's running strategies need; kept subscribed on its broker."""
+        """Symbols this account's running or already-submitted orders still need streamed."""
+        instances = {
+            inst.id: inst for inst in self.running.values() if inst.account_id == account_id
+        }
+        instances.update({
+            inst.id: inst for (account, _), inst in self._order_instances.items()
+            if account == account_id and inst.pending_order_ids
+        })
+        instances.update({
+            pending.instance.id: pending.instance
+            for (account, _), pending in self._pending_submissions.items()
+            if account == account_id
+        })
         symbols = {
-            inst.symbol for inst in self.running.values() if inst.account_id == account_id
+            inst.symbol for inst in instances.values()
         }
         symbols.update(
             inst.held_symbol
-            for inst in self.running.values()
-            if inst.account_id == account_id
-            and inst.held_symbol
+            for inst in instances.values()
+            if inst.held_symbol
             and (inst.position or inst.pending_order_ids)
             and inst.strategy is not None
             and inst.strategy.low_latency_option_pricing
         )
-        for inst in self.running.values():
-            if inst.account_id == account_id:
-                symbols.update(inst.preselected_option_symbols)
+        for inst in instances.values():
+            symbols.update(inst.preselected_option_symbols)
         return symbols
 
     async def sync(self, deployments: list[Deployment]) -> None:
@@ -603,6 +893,15 @@ class StrategyRunner:
 
     async def resume(self) -> None:
         """At startup: restart instances that were running when the server stopped."""
+        # Populate the cross-instance open-order gate before the first worker/subscription is
+        # launched. Otherwise instance A could trade on a tick while instance B's persisted open
+        # order has not yet reached its sequential start/load step.
+        await self._preload_resuming_open_orders()
+        # A user may have stopped a strategy while a broker acknowledgement was unknown, or the
+        # process may have died while submitting the resulting containment. Those instances are
+        # intentionally not restarted as strategies, but their durable client ids still need to
+        # be reconciled and any accepted risk-increasing fill must be flattened automatically.
+        await self._recover_stopped_unknown_submissions()
         async with db.session() as s:
             rows = await s.execute(
                 select(StrategyInstance.id, StrategyInstance.status, StrategyInstance.last_error)
@@ -616,14 +915,1278 @@ class StrategyRunner:
             except Exception as e:
                 await self._start_failed(instance_id, e)
 
+    async def _preload_resuming_open_orders(self) -> None:
+        terminal_values = {status.value for status in TERMINAL}
+        async with db.session() as s:
+            rows = (await s.execute(
+                select(
+                    StrategyInstance.account_id,
+                    StrategyInstance.id,
+                    StrategyInstance.status,
+                    StrategyInstance.last_error,
+                    StrategySignal.order_id,
+                    StrategySignal.symbol,
+                )
+                .join(StrategySignal, StrategySignal.instance_id == StrategyInstance.id)
+                .join(
+                    OrderRecord,
+                    (OrderRecord.account_id == StrategyInstance.account_id)
+                    & (OrderRecord.id == StrategySignal.order_id),
+                )
+                .where(~OrderRecord.status.in_(terminal_values))
+            )).all()
+        for account_id, instance_id, status, error, order_id, symbol in rows:
+            if status == "running" or (
+                status == "error" and (error or "").endswith(RETRY_NOTE)
+            ):
+                key = (account_id, order_id)
+                self._order_owner[key] = instance_id
+                self._order_symbols[key] = symbol
+
+    async def _recover_stopped_unknown_submissions(self) -> None:
+        try:
+            async with self._stopped_recovery_lock:
+                self._active_recovery_symbols = set()
+                self._active_recovery_locks = []
+                self._stopped_recovery_retry_needed = False
+                try:
+                    await self._recover_stopped_unknown_submissions_locked()
+                except Exception:
+                    self._stopped_recovery_retry_needed = True
+                    raise
+                finally:
+                    try:
+                        await self._refresh_durable_unknown_symbols()
+                    except Exception:
+                        self._stopped_recovery_retry_needed = True
+                        raise
+                    finally:
+                        for lock in reversed(self._active_recovery_locks):
+                            lock.release()
+                        self._active_recovery_locks.clear()
+                        # Keep fail-closed reservations across any transient recovery/refresh
+                        # failure. A successful later pass removes them; until then no normal or
+                        # forced same-symbol request may cross the unresolved durable ownership.
+                        if not self._stopped_recovery_retry_needed:
+                            self._recovery_submission_symbols.clear()
+                        self._active_recovery_symbols.clear()
+        finally:
+            if self._stopped_recovery_retry_needed:
+                self._schedule_stopped_recovery_retry()
+
+    def _schedule_stopped_recovery_retry(self) -> None:
+        """Poll durable stopped-order ownership after transient broker uncertainty."""
+        current = self._stopped_recovery_retry_task
+        if self._shutting_down or (current is not None and not current.done()):
+            return
+
+        async def retry() -> None:
+            delay = 0.25
+            while not self._shutting_down:
+                await asyncio.sleep(delay)
+                try:
+                    await self._recover_stopped_unknown_submissions()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    # A transient DB/orderbook failure must not kill the only owner of this
+                    # durable safety retry. Keep polling with bounded backoff until shutdown.
+                    self._stopped_recovery_retry_needed = True
+                    log.exception("Stopped-order recovery retry failed; continuing")
+                if not self._stopped_recovery_retry_needed:
+                    return
+                delay = min(delay * 2, 2.0)
+
+        task = asyncio.create_task(retry(), name="stopped-order-recovery-retry")
+        self._stopped_recovery_retry_task = task
+
+        def finished(done: asyncio.Task) -> None:
+            if self._stopped_recovery_retry_task is done:
+                self._stopped_recovery_retry_task = None
+            if not done.cancelled():
+                try:
+                    done.result()
+                except Exception:
+                    log.exception("Stopped-order recovery retry failed")
+
+        task.add_done_callback(finished)
+
+    async def _refresh_durable_unknown_symbols(self) -> None:
+        """Refresh account/symbol gates for every unresolved durable broker tag."""
+        async with self._durable_unknown_refresh_lock:
+            self._durable_unknown_symbols = await self._load_durable_unknown_symbols()
+
+    async def _load_durable_unknown_symbols(self) -> set[tuple[int, str]]:
+        async with db.session() as s:
+            rows = (await s.execute(
+                select(
+                    StrategyInstance.account_id,
+                    StrategySignal.symbol,
+                    StrategySignal.timings,
+                )
+                .join(StrategyInstance, StrategyInstance.id == StrategySignal.instance_id)
+                .where(StrategySignal.outcome == "blocked")
+            )).all()
+        self._manual_reconciliation_symbols = {
+            (account_id, symbol)
+            for account_id, symbol, timings in rows
+            if (timings or {}).get("recovery_manual_required")
+        }
+        return {
+            (account_id, symbol)
+            for account_id, symbol, timings in rows
+            if (
+                (timings or {}).get("unknown_client_order_id")
+                or (timings or {}).get("stopped_open_recovery_at")
+                or (timings or {}).get("recovery_manual_required")
+            )
+        }
+
+    async def _adjusted_recovery_baseline(
+        self,
+        account_id: int,
+        signal: StrategySignal,
+        current: Order,
+        account_baseline: int,
+    ) -> int | None:
+        """Apply later, now-terminal strategy fills to one atomic pre-send baseline snapshot."""
+        timings = signal.timings or {}
+        marker = timings.get("submission_strategy_signed_fills_before")
+        if isinstance(marker, bool) or not isinstance(marker, (int, float)):
+            return account_baseline  # pre-upgrade rows stay on the conservative legacy path
+        parent_client_id = str(timings.get("unknown_client_order_id") or "")
+        try:
+            async with db.session() as s:
+                rows = (await s.execute(
+                    select(
+                        Fill.id,
+                        Fill.side,
+                        Fill.quantity,
+                        Fill.order_id,
+                        StrategySignal.timings,
+                    )
+                    .select_from(Fill)
+                    .join(StrategySignal, StrategySignal.order_id == Fill.order_id)
+                    .join(
+                        StrategyInstance,
+                        StrategyInstance.id == StrategySignal.instance_id,
+                    )
+                    .where(
+                        Fill.account_id == account_id,
+                        StrategyInstance.account_id == account_id,
+                        Fill.symbol == current.symbol,
+                    )
+                )).all()
+        except Exception:
+            log.exception(
+                "Could not compose terminal strategy fills for stopped signal %s", signal.id,
+            )
+            return None
+        included: dict[str, tuple[str, int]] = {}
+        excluded: set[str] = set()
+        for fill_id, side, quantity, order_id, owner_timings in rows:
+            related_containment = str(
+                (owner_timings or {}).get("containment_for_client_order_id") or ""
+            ) == parent_client_id
+            if order_id == current.id or related_containment:
+                excluded.add(fill_id)
+                included.pop(fill_id, None)
+            elif fill_id not in excluded:
+                included[fill_id] = (side, quantity)
+        signed_now = sum(
+            quantity if side == Side.BUY.value else -quantity
+            for side, quantity in included.values()
+        )
+        return account_baseline + signed_now - int(marker)
+
+    async def _recover_stopped_unknown_submissions_locked(self) -> None:
+        """Reconcile durable broker tags owned by stopped strategies without resuming trading."""
+        terminal_values = {status.value for status in TERMINAL}
+        async with db.session() as s:
+            rows = (await s.execute(
+                select(StrategySignal, StrategyInstance, OrderRecord.status)
+                .join(StrategyInstance, StrategyInstance.id == StrategySignal.instance_id)
+                .outerjoin(
+                    OrderRecord,
+                    (OrderRecord.account_id == StrategyInstance.account_id)
+                    & (OrderRecord.id == StrategySignal.order_id),
+                )
+                .where(
+                    or_(
+                        StrategyInstance.status.in_(("stopped", "archived", "removed")),
+                        (
+                            (StrategyInstance.status == "error")
+                            & ~func.coalesce(StrategyInstance.last_error, "").endswith(RETRY_NOTE)
+                        ),
+                    ),
+                )
+                .order_by(StrategySignal.id)
+            )).all()
+        containment_rows = [
+            (signal.outcome, signal.timings) for signal, _, _ in rows
+            if (signal.timings or {}).get("containment_for_client_order_id")
+        ]
+        containment_parents = {
+            str((timings or {}).get("containment_for_client_order_id") or "")
+            for _, timings in containment_rows
+            if (timings or {}).get("containment_for_client_order_id")
+        }
+        containment_state: dict[str, str] = {}
+        for outcome, timings in containment_rows:
+            parent = str((timings or {}).get("containment_for_client_order_id") or "")
+            if not parent:
+                continue
+            if outcome in {"blocked", "placed"}:
+                # A persisted "placed" only proves broker acceptance in older rows. Treat it as
+                # unresolved until this pass inspects the child's authoritative fill/status.
+                containment_state[parent] = "unknown"
+            elif outcome == "rejected":
+                containment_state[parent] = "rejected"
+        pending = []
+        for signal, config, recorded_status in rows:
+            timings = signal.timings or {}
+            client_id = str(timings.get("unknown_client_order_id") or "")
+            known_open = bool(
+                signal.outcome in {"placed", "blocked"}
+                and signal.order_id
+                and recorded_status not in terminal_values
+            )
+            if not client_id and not known_open:
+                continue
+            if (
+                signal.outcome == "blocked"
+                or timings.get("containment_for_client_order_id")
+                or client_id in containment_parents
+                or known_open
+            ):
+                pending.append((signal, config, client_id, known_open))
+        # Resolve existing containment actions before their parent entry. A rejected child may be
+        # replaced; an unknown child must keep the parent blocked so it can never be duplicated.
+        pending.sort(key=lambda item: not bool(
+            (item[0].timings or {}).get("containment_for_client_order_id")
+        ))
+        live_containment_symbols = set(self._containment_task_symbols.values())
+        if any(
+            (config.account_id, signal.symbol) in live_containment_symbols
+            for signal, config, _, _ in pending
+        ):
+            self._stopped_recovery_retry_needed = True
+            pending = [
+                item for item in pending
+                if (item[1].account_id, item[0].symbol) not in live_containment_symbols
+            ]
+        by_account: dict[
+            int, list[tuple[StrategySignal, StrategyInstance, str, bool]]
+        ] = {}
+        for item in pending:
+            by_account.setdefault(item[1].account_id, []).append(item)
+        self._active_recovery_symbols = {
+            (config.account_id, signal.symbol)
+            for signal, config, _, _ in pending
+        }
+        self._recovery_submission_symbols.update(self._active_recovery_symbols)
+        for key in sorted(self._active_recovery_symbols):
+            lock = self._symbol_submission_locks.setdefault(key, asyncio.Lock())
+            await lock.acquire()
+            self._active_recovery_locks.append(lock)
+
+        # Now no same-symbol strategy request can cross this recovery snapshot. A request that
+        # was already inside its lock has completed before acquisition, so its open order is
+        # visible in this fresh DB snapshot and can make recovery defer safely.
+        async with db.session() as s:
+            open_rows = (await s.execute(
+                select(
+                    StrategyInstance.account_id,
+                    StrategySignal.symbol,
+                    StrategySignal.order_id,
+                    StrategySignal.timings,
+                )
+                .join(StrategyInstance, StrategyInstance.id == StrategySignal.instance_id)
+                .join(
+                    OrderRecord,
+                    (OrderRecord.account_id == StrategyInstance.account_id)
+                    & (OrderRecord.id == StrategySignal.order_id),
+                )
+                .where(~OrderRecord.status.in_(terminal_values))
+            )).all()
+            blocked_rows = (await s.execute(
+                select(
+                    StrategySignal.id,
+                    StrategyInstance.account_id,
+                    StrategySignal.symbol,
+                    StrategySignal.timings,
+                )
+                .join(StrategyInstance, StrategyInstance.id == StrategySignal.instance_id)
+                .where(StrategySignal.outcome == "blocked")
+            )).all()
+        open_strategy_orders: dict[
+            tuple[int, str], list[tuple[str, dict]]
+        ] = {}
+        for account_id, symbol, order_id, timings in open_rows:
+            if order_id:
+                open_strategy_orders.setdefault((account_id, symbol), []).append(
+                    (order_id, timings or {}),
+                )
+        blocked_strategy_intents: dict[
+            tuple[int, str], list[tuple[int, str, str]]
+        ] = {}
+        for signal_id, account_id, symbol, timings in blocked_rows:
+            client_id = str((timings or {}).get("unknown_client_order_id") or "")
+            if not client_id and (timings or {}).get("recovery_manual_required"):
+                client_id = f"manual-reconciliation:{signal_id}"
+            if not client_id:
+                continue
+            parent_id = str(
+                (timings or {}).get("containment_for_client_order_id") or ""
+            )
+            blocked_strategy_intents.setdefault((account_id, symbol), []).append(
+                (signal_id, client_id, parent_id),
+            )
+        # A fresh DB-open signal may still say ``placed`` rather than ``blocked``. It is just as
+        # much an independent recovery root as a lost acknowledgement, and omitting it here would
+        # let the first recovery pass auto-contain one root while another order remains live.
+        for signal, config, client_id, known_open in pending:
+            key = (config.account_id, signal.symbol)
+            existing_ids = {
+                signal_id for signal_id, _, _ in blocked_strategy_intents.get(key, [])
+            }
+            if signal.id in existing_ids:
+                continue
+            parent_id = str(
+                (signal.timings or {}).get("containment_for_client_order_id") or ""
+            )
+            intent_id = client_id or (
+                f"order:{signal.order_id}" if known_open and signal.order_id else ""
+            )
+            if intent_id:
+                blocked_strategy_intents.setdefault(key, []).append(
+                    (signal.id, intent_id, parent_id),
+                )
+        multi_root_symbols = {
+            key
+            for key, intents in blocked_strategy_intents.items()
+            if len({parent_id or client_id for _, client_id, parent_id in intents}) > 1
+        }
+        if multi_root_symbols:
+            # Several independent lost acknowledgements on one account/symbol predate (or escaped)
+            # the single-intent gate. There is no safe automatic attribution order: any one can
+            # appear/fill later. Freeze every lineage for explicit reconciliation instead of
+            # guessing and risking a duplicate/reversal.
+            async with db.session() as s, s.begin():
+                for key in multi_root_symbols:
+                    for signal_id, _, _ in blocked_strategy_intents[key]:
+                        row = await s.get(StrategySignal, signal_id)
+                        if row is not None:
+                            row.message = (
+                                "Multiple ambiguous same-symbol submissions require manual "
+                                "reconciliation"
+                            )
+                            row.timings = dict(row.timings or {}) | {
+                                "recovery_manual_required": True,
+                            }
+
+        resolved_recovery_signal_ids: set[int] = set()
+        new_recovery_open_symbols: set[tuple[int, str]] = set()
+        for account_id, items in by_account.items():
+            service = self.service(account_id)
+            if service is None or not service.connected:
+                self._stopped_recovery_retry_needed = True
+                log.error(
+                    "Stopped strategies have unresolved order submissions on disconnected "
+                    "account %s: %s",
+                    account_id,
+                    [client_id for _, _, client_id, _ in items],
+                )
+                continue
+            broker = service.require()
+            try:
+                orders = await broker.get_orders()
+            except Exception:
+                self._stopped_recovery_retry_needed = True
+                log.exception(
+                    "Could not reconcile stopped-strategy submissions on account %s", account_id,
+                )
+                continue
+            by_client_id = {
+                order.client_order_id: order for order in orders if order.client_order_id
+            }
+            by_order_id = {order.id: order for order in orders if order.id}
+            for signal, config, client_id, known_open in items:
+                recovery_key = (config.account_id, signal.symbol)
+                manual_multi_root = recovery_key in multi_root_symbols
+                if recovery_key in new_recovery_open_symbols and not manual_multi_root:
+                    self._stopped_recovery_retry_needed = True
+                    continue
+                containment_parent_id = str(
+                    (signal.timings or {}).get("containment_for_client_order_id") or ""
+                )
+                related_ids = {value for value in (client_id, containment_parent_id) if value}
+                other_blocked = [
+                    other_client_id
+                    for other_signal_id, other_client_id, other_parent_id
+                    in blocked_strategy_intents.get(recovery_key, [])
+                    if other_signal_id < signal.id
+                    and other_signal_id not in resolved_recovery_signal_ids
+                    and other_client_id not in related_ids
+                    and other_parent_id not in related_ids
+                ]
+                other_pending = [
+                    pending.request.client_order_id
+                    for (pending_account, _), pending in self._pending_submissions.items()
+                    if pending_account == config.account_id
+                    and pending.symbol == signal.symbol
+                    and pending.submission_unknown
+                    and pending.signal.id != signal.id
+                ]
+                if not manual_multi_root and (other_blocked or other_pending):
+                    self._stopped_recovery_retry_needed = True
+                    log.warning(
+                        "Deferring stopped recovery %s behind unresolved same-symbol intents %s",
+                        client_id or signal.order_id,
+                        sorted(set(other_blocked + other_pending)),
+                    )
+                    continue
+                if known_open and not manual_multi_root:
+                    # Turn an accepted-but-live order owned by a stopped strategy into the same
+                    # durable recovery state used for lost acknowledgements. Do this before the
+                    # broker lookup: absence from one snapshot is not proof of terminal state.
+                    async with db.session() as s, s.begin():
+                        row = await s.get(StrategySignal, signal.id)
+                        if row is not None and row.order_id == signal.order_id:
+                            row.outcome = "blocked"
+                            row.message = (
+                                "Stopped strategy has an accepted open order; recovery pending"
+                            )
+                            row.timings = dict(row.timings or {}) | {
+                                "stopped_open_recovery_at": utcnow().isoformat(),
+                            }
+                    signal.outcome = "blocked"
+                    signal.message = (
+                        "Stopped strategy has an accepted open order; recovery pending"
+                    )
+                order = by_client_id.get(client_id)
+                if order is None and signal.order_id:
+                    order = by_order_id.get(signal.order_id)
+                if order is None:
+                    self._stopped_recovery_retry_needed = True
+                    # Absence from one snapshot is not proof that FYERS never accepted the
+                    # queued action. Keep the durable blocker and never manufacture a retry id.
+                    log.error(
+                        "Stopped strategy %s still has unknown broker submission %s",
+                        config.id,
+                        client_id,
+                    )
+                    continue
+                timings = dict(signal.timings or {})
+                closing_marker = timings.get("submission_closing")
+                containment_parent = str(
+                    timings.get("containment_for_client_order_id") or ""
+                )
+                containment_claim_key: tuple[int, str] | None = None
+                containment_claim_owner: str | None = None
+                if not containment_parent and closing_marker is not True:
+                    # Claim the original risk-increasing order before cancellation, baseline I/O,
+                    # or the zero-residual decision. A delayed terminal socket can otherwise start
+                    # an in-memory close after recovery has proved that no close is required.
+                    containment_claim_key = (config.account_id, order.id)
+                    containment_claim_owner = self._containment_claims.setdefault(
+                        containment_claim_key, "recovery",
+                    )
+                if manual_multi_root:
+                    # Multiple independent roots cannot be attributed safely, but known live
+                    # entries must still be stopped at the broker. Existing protective exits stay
+                    # alive and are repriced; no compensating/replacement order is ever created in
+                    # this branch. The durable manual gate remains until an operator reconciles it.
+                    current = order
+                    if (
+                        containment_claim_key is not None
+                        and containment_claim_owner == "live"
+                    ):
+                        # Manual mode never manufactures a compensating trade. Recovery owns the
+                        # tombstone so a delayed retained callback cannot do so either.
+                        self._containment_claims[containment_claim_key] = "recovery"
+                        containment_claim_owner = "recovery"
+                    if current.status not in TERMINAL:
+                        if closing_marker is True:
+                            self._start_stopped_recovery_chase(
+                                config.account_id, signal.id, current,
+                            )
+                            self._stopped_recovery_retry_needed = True
+                            new_recovery_open_symbols.add(recovery_key)
+                        else:
+                            cancel_key = (config.account_id, current.id)
+                            if cancel_key not in self._stopped_entry_cancel_orders:
+                                try:
+                                    current = await service.cancel_order(
+                                        current.id, priority=True,
+                                    )
+                                except Exception:
+                                    try:
+                                        await service.resync()
+                                        current = next(
+                                            (candidate for candidate in await broker.get_orders()
+                                             if candidate.id == current.id),
+                                            current,
+                                        )
+                                    except Exception:
+                                        log.exception(
+                                            "Could not refresh ambiguous stopped order %s",
+                                            current.id,
+                                        )
+                            if current.status not in TERMINAL:
+                                self._start_stopped_entry_cancel(
+                                    config.account_id, signal.id, current,
+                                )
+                                self._stopped_recovery_retry_needed = True
+                                new_recovery_open_symbols.add(recovery_key)
+                    if current.status in TERMINAL:
+                        self._stopped_entry_cancel_orders.pop(
+                            (config.account_id, current.id), None,
+                        )
+                    async with db.session() as s, s.begin():
+                        row = await s.get(StrategySignal, signal.id)
+                        if row is not None:
+                            row.order_id = current.id
+                            row.outcome = "blocked"
+                            row.message = (
+                                "Multiple ambiguous same-symbol submissions require manual "
+                                "reconciliation"
+                            )
+                            row.timings = dict(row.timings or {}) | {
+                                "recovery_manual_required": True,
+                                "restart_reconciled_at": utcnow().isoformat(),
+                                "recovery_broker_status": current.status.value,
+                                "recovery_filled_quantity": current.filled_quantity,
+                            }
+                    signal.order_id = current.id
+                    signal.outcome = "blocked"
+                    continue
+                other_open_ids = [
+                    other_id
+                    for other_id, other_timings in open_strategy_orders.get(
+                        (config.account_id, signal.symbol),
+                        [],
+                    )
+                    if other_id != order.id
+                    and str(
+                        (other_timings or {}).get("containment_for_client_order_id") or ""
+                    ) != client_id
+                ]
+                if other_open_ids:
+                    self._stopped_recovery_retry_needed = True
+                    log.warning(
+                        "Deferring stopped recovery %s while same-symbol orders remain open: %s",
+                        client_id or signal.order_id,
+                        sorted(other_open_ids),
+                    )
+                    try:
+                        await service.resync()
+                    except Exception:
+                        log.exception(
+                            "Could not durably resync same-symbol blockers for recovery %s",
+                            client_id or signal.order_id,
+                        )
+                    continue
+                baseline_marker = timings.get("submission_account_position_before")
+                legacy_unclassified = bool(
+                    known_open
+                    and (
+                        not client_id
+                        or not isinstance(closing_marker, bool)
+                        or isinstance(baseline_marker, bool)
+                        or not isinstance(baseline_marker, (int, float))
+                    )
+                )
+                if legacy_unclassified:
+                    # Orders accepted by a pre-outbox release have no trustworthy baseline or
+                    # entry/exit classification. Stop any remaining exchange quantity, but never
+                    # manufacture a compensating trade from a guess. Keep the row blocked for
+                    # explicit/manual reconciliation of any fill that already occurred.
+                    if containment_claim_key is not None:
+                        self._containment_claims[containment_claim_key] = "recovery"
+                        containment_claim_owner = "recovery"
+                    current = order
+                    if current.status not in TERMINAL:
+                        try:
+                            current = await service.cancel_order(current.id, priority=True)
+                        except Exception:
+                            try:
+                                await service.resync()
+                                current = next(
+                                    (candidate for candidate in await broker.get_orders()
+                                     if candidate.id == current.id),
+                                    current,
+                                )
+                            except Exception:
+                                self._stopped_recovery_retry_needed = True
+                    if current.status not in TERMINAL:
+                        self._start_stopped_entry_cancel(
+                            config.account_id, signal.id, current,
+                        )
+                        self._stopped_recovery_retry_needed = True
+                        new_recovery_open_symbols.add(recovery_key)
+                    async with db.session() as s, s.begin():
+                        row = await s.get(StrategySignal, signal.id)
+                        if row is not None:
+                            row.order_id = current.id
+                            row.outcome = "blocked"
+                            row.message = (
+                                "Legacy stopped open order cancelled/monitored; manual "
+                                "position reconciliation required"
+                            )
+                            row.timings = dict(row.timings or {}) | {
+                                "recovery_manual_required": True,
+                                "restart_reconciled_at": utcnow().isoformat(),
+                            }
+                    continue
+                if not isinstance(closing_marker, bool):
+                    # Older rows did not record whether the unknown side increased or reduced
+                    # risk. Guessing could turn a protective exit into a new position, so retain
+                    # the blocker for explicit/manual reconciliation instead of auto-trading.
+                    log.error(
+                        "Stopped strategy %s unknown submission %s lacks side classification",
+                        config.id,
+                        client_id,
+                    )
+                    if containment_claim_key is not None:
+                        self._containment_claims[containment_claim_key] = "recovery"
+                    continue
+                closing = closing_marker
+                current = order
+                if current.status in TERMINAL:
+                    self._stopped_entry_cancel_orders.pop(
+                        (config.account_id, current.id), None,
+                    )
+                if closing and containment_parent:
+                    child_filled = current.filled_quantity or (
+                        current.quantity if current.status == OrderStatus.FILLED else 0
+                    )
+                    full_close = bool(
+                        current.status != OrderStatus.REJECTED
+                        and current.status in TERMINAL
+                        and child_filled >= signal.quantity
+                    )
+                    child_state = (
+                        "unknown" if current.status not in TERMINAL
+                        else "placed" if full_close else "rejected"
+                    )
+                    async with db.session() as s, s.begin():
+                        row = await s.get(StrategySignal, signal.id)
+                        if row is not None:
+                            row.order_id = current.id
+                            row.outcome = "blocked" if child_state == "unknown" else child_state
+                            row.message = (
+                                "Recovery containment accepted; monitoring until fully filled"
+                                if child_state == "unknown"
+                                else "Recovery containment fully filled"
+                                if child_state == "placed"
+                                else "Recovery containment terminal before fully filled"
+                            )
+                            row.timings = dict(row.timings or {}) | {
+                                "restart_reconciled_at": utcnow().isoformat(),
+                            }
+                    signal.order_id = current.id
+                    signal.outcome = "blocked" if child_state == "unknown" else child_state
+                    containment_state[containment_parent] = child_state
+                    if child_state == "unknown":
+                        self._stopped_recovery_retry_needed = True
+                        new_recovery_open_symbols.add(recovery_key)
+                        self._start_stopped_recovery_chase(
+                            config.account_id,
+                            signal.id,
+                            current,
+                        )
+                    else:
+                        resolved_recovery_signal_ids.add(signal.id)
+                    continue
+                if isinstance(baseline_marker, bool) or not isinstance(
+                    baseline_marker, (int, float),
+                ):
+                    log.error(
+                        "Stopped strategy %s unknown submission %s lacks account-position "
+                        "baseline; refusing automatic recovery",
+                        config.id,
+                        client_id,
+                    )
+                    continue
+                account_baseline = await self._adjusted_recovery_baseline(
+                    config.account_id, signal, current, int(baseline_marker),
+                )
+                if account_baseline is None:
+                    self._stopped_recovery_retry_needed = True
+                    continue
+                recovered_closing_replacement = False
+                if closing:
+                    closing_filled = current.filled_quantity or (
+                        current.quantity if current.status == OrderStatus.FILLED else 0
+                    )
+                    if current.status not in TERMINAL:
+                        async with db.session() as s, s.begin():
+                            row = await s.get(StrategySignal, signal.id)
+                            if row is not None:
+                                row.order_id = current.id
+                                row.outcome = "blocked"
+                                row.message = (
+                                    "Recovered protective order accepted; monitoring until "
+                                    "fully filled"
+                                )
+                        signal.order_id = current.id
+                        signal.outcome = "blocked"
+                        self._stopped_recovery_retry_needed = True
+                        new_recovery_open_symbols.add(recovery_key)
+                        self._start_stopped_recovery_chase(
+                            config.account_id, signal.id, current,
+                        )
+                        continue
+                    if (
+                        current.status == OrderStatus.REJECTED
+                        or closing_filled < signal.quantity
+                    ):
+                        try:
+                            positions = await broker.get_positions()
+                        except Exception:
+                            self._stopped_recovery_retry_needed = True
+                            log.exception(
+                                "Could not verify residual protective exposure for strategy %s",
+                                config.id,
+                            )
+                            continue
+                        actual = next(
+                            (position.quantity for position in positions
+                             if position.symbol == current.symbol),
+                            0,
+                        )
+                        target = account_baseline + (
+                            signal.quantity if current.side == Side.BUY else -signal.quantity
+                        )
+                        exposed = (
+                            target - actual if current.side == Side.BUY else actual - target
+                        )
+                        residual = min(
+                            max(signal.quantity - closing_filled, 0), max(exposed, 0),
+                        )
+                        if residual > 0:
+                            state = containment_state.get(client_id)
+                            if state == "unknown":
+                                continue
+                            if state != "placed":
+                                state = await self._place_stopped_recovery_containment(
+                                    config,
+                                    signal,
+                                    current,
+                                    residual,
+                                    service,
+                                    side_override=current.side,
+                                    reason=(
+                                        "Retry stopped protective exit recovered after restart"
+                                    ),
+                                )
+                                containment_state[client_id] = state
+                            if state != "placed":
+                                if state == "unknown":
+                                    new_recovery_open_symbols.add(recovery_key)
+                                self._stopped_recovery_retry_needed = True
+                                continue
+                        # Either a replacement now owns the residual, or broker/manual activity
+                        # already removed it. The original protective intent is safely resolved.
+                        recovered_closing_replacement = True
+                if not closing and current.status not in TERMINAL:
+                    try:
+                        current = await service.cancel_order(current.id, priority=True)
+                    except Exception:
+                        # Cancellation may have lost a race with a fill. Pull broker truth once;
+                        # if it is still open, leave the durable blocker for the next recovery.
+                        await service.resync()
+                        try:
+                            refreshed = await broker.get_orders()
+                        except Exception:
+                            self._stopped_recovery_retry_needed = True
+                            log.exception(
+                                "Could not refresh stopped unknown order %s", current.id,
+                            )
+                            continue
+                        current = next(
+                            (candidate for candidate in refreshed if candidate.id == current.id),
+                            current,
+                        )
+                    if current.status not in TERMINAL:
+                        log.error(
+                            "Stopped strategy %s order %s remains open after recovery cancel",
+                            config.id,
+                            current.id,
+                        )
+                        self._start_stopped_entry_cancel(
+                            config.account_id, signal.id, current,
+                        )
+                        self._stopped_recovery_retry_needed = True
+                        new_recovery_open_symbols.add(recovery_key)
+                        continue
+
+                filled = current.filled_quantity or (
+                    current.quantity if current.status == OrderStatus.FILLED else 0
+                )
+                containment_quantity = 0
+                if not closing and filled > 0:
+                    try:
+                        positions = await broker.get_positions()
+                    except Exception:
+                        self._stopped_recovery_retry_needed = True
+                        log.exception(
+                            "Could not verify exposure for stopped strategy %s order %s",
+                            config.id,
+                            current.id,
+                        )
+                        continue
+                    actual = next(
+                        (position.quantity for position in positions
+                         if position.symbol == current.symbol),
+                        0,
+                    )
+                    attributed_delta = actual - account_baseline
+                    exposed = (
+                        attributed_delta
+                        if current.side == Side.BUY
+                        else -attributed_delta
+                    )
+                    # Restore the exact account position captured in the durable pre-send intent.
+                    # A manual/broker square-off while we were down therefore produces zero
+                    # residual instead of an accidental reverse order.
+                    containment_quantity = min(filled, max(exposed, 0))
+                if (
+                    not closing
+                    and containment_quantity > 0
+                ):
+                    if containment_claim_key is not None and containment_claim_owner == "live":
+                        live_task = self._containment_tasks.get(containment_claim_key)
+                        if live_task is not None and not live_task.done():
+                            # It is waiting behind this recovery pass's symbol lock and is the sole
+                            # allowed close owner. Retain the reservation until it submits/records.
+                            self._stopped_recovery_retry_needed = True
+                            new_recovery_open_symbols.add(recovery_key)
+                            continue
+                        # A rejected/finished live helper left exposure and no fresh open/unknown
+                        # blocker survived the checks above. Recovery may now replace that close.
+                        self._containment_claims[containment_claim_key] = "recovery"
+                        containment_claim_owner = "recovery"
+                    state = containment_state.get(client_id)
+                    if state == "unknown":
+                        continue  # an unresolved child owns this close; never duplicate it
+                    if state != "placed":
+                        state = await self._place_stopped_recovery_containment(
+                            config, signal, current, containment_quantity, service,
+                        )
+                        containment_state[client_id] = state
+                    if state != "placed":
+                        if state == "unknown":
+                            new_recovery_open_symbols.add(recovery_key)
+                        self._stopped_recovery_retry_needed = True
+                        # Unknown remains durable and rejected/failed can be retried on a later
+                        # recovery pass. Keep the parent entry blocked until protection exists.
+                        continue
+                elif containment_claim_key is not None and containment_claim_owner == "live":
+                    # Broker truth is already back at the durable baseline. Take the tombstone so
+                    # the delayed live helper exits without reversing a manual/broker square-off.
+                    self._containment_claims[containment_claim_key] = "recovery"
+                    containment_claim_owner = "recovery"
+
+                async with db.session() as s, s.begin():
+                    row = await s.get(StrategySignal, signal.id)
+                    if row is None or (
+                        row.order_id is not None and row.order_id != current.id
+                    ):
+                        continue
+                    row.order_id = current.id
+                    if current.status == OrderStatus.REJECTED and not recovered_closing_replacement:
+                        row.outcome = "rejected"
+                        row.message = current.reason or "Recovered broker rejection after restart"
+                    else:
+                        row.outcome = "placed"
+                        note = "Recovered stopped-strategy broker order by client id"
+                        row.message = f"{row.message}; {note}"[:512] if row.message else note
+                    row.timings = dict(row.timings or {}) | {
+                        "restart_reconciled_at": utcnow().isoformat(),
+                    }
+                signal.order_id = current.id
+                signal.outcome = (
+                    "rejected"
+                    if current.status == OrderStatus.REJECTED and not recovered_closing_replacement
+                    else "placed"
+                )
+                if containment_parent:
+                    containment_state[containment_parent] = (
+                        "rejected" if current.status == OrderStatus.REJECTED else "placed"
+                    )
+                resolved_recovery_signal_ids.add(signal.id)
+
+    async def _place_stopped_recovery_containment(
+        self,
+        config: StrategyInstance,
+        original_signal: StrategySignal,
+        original_order: Order,
+        quantity: int,
+        service: BrokerService,
+        *,
+        side_override: Side | None = None,
+        reason: str = "Contain stopped entry fill recovered after restart",
+    ) -> str:
+        """Flatten a stopped strategy's fill without starting the strategy itself."""
+        # Claim this exact late entry before any pricing/send await. If its terminal socket event
+        # reaches the retained RunningInstance concurrently, the in-memory containment path sees
+        # this claim and does not submit a second opposite order for the same fill.
+        claim_key = (config.account_id, original_order.id)
+        owner = self._containment_claims.setdefault(claim_key, "recovery")
+        if owner == "live":
+            # The retained callback already owns the exact fill. Recovery must not create a
+            # second child while that close is in flight or its durable result is being recorded.
+            return "live"
+        side = side_override or (
+            Side.SELL if original_order.side == Side.BUY else Side.BUY
+        )
+        order_type, limit_price = OrderType.MARKET, None
+        message = "Recovered stopped entry fill"
+        if OPTION_SYMBOL.search(original_order.symbol):
+            priced = await self._option_price(
+                config.account_id,
+                original_order.symbol,
+                side,
+                self.settings.option_exit_limit_buffer_pct,
+                use_cache=True,
+                prefer_depth=True,
+                closing=True,
+            )
+            if priced is None:
+                log.error(
+                    "Could not price containment for stopped strategy %s fill %s",
+                    config.id,
+                    original_order.id,
+                )
+                return "failed"
+            order_type, limit_price = OrderType.LIMIT, priced.limit_price
+            message = f"Limit {limit_price:.2f} ({priced.basis})"
+
+        original_client_id = str(
+            (original_signal.timings or {}).get("unknown_client_order_id") or ""
+        )
+        recovery_timings = {"containment_for_client_order_id": original_client_id}
+        for marker in (
+            "submission_account_position_before",
+            "submission_strategy_signed_fills_before",
+        ):
+            if marker in (original_signal.timings or {}):
+                recovery_timings[marker] = original_signal.timings[marker]
+        signal = StrategySignal(
+            instance_id=config.id,
+            symbol=original_order.symbol,
+            side=side.value,
+            quantity=quantity,
+            price=None,
+            reason=reason,
+            broker=service.name,
+            timings=recovery_timings,
+            message=message,
+        )
+
+        async def remember(prepared: PlaceOrder) -> None:
+            if prepared.client_order_id:
+                await self._persist_submission_intent(
+                    signal,
+                    prepared.client_order_id,
+                    None,
+                    closing=True,
+                    account_id=config.account_id,
+                )
+                if self._containment_claims.get(claim_key) != "recovery":
+                    raise OrderError(
+                        "In-memory late-fill containment already owns this order",
+                    )
+
+        try:
+            # The serialized stopped-recovery pass owns this account/symbol lock for its full
+            # snapshot/reconciliation window, including this physical containment send.
+            order = await service.place_order(
+                PlaceOrder(
+                    action="place_order",
+                    symbol=original_order.symbol,
+                    side=side,
+                    quantity=quantity,
+                    order_type=order_type,
+                    limit_price=limit_price,
+                    product=original_order.product,
+                ),
+                priority=True,
+                on_prepared=remember,
+            )
+        except OrderError as exc:
+            signal.outcome, signal.message = "rejected", str(exc)
+            if signal.id is not None:
+                await self._record(signal, config.account_id)
+            log.error(
+                "Stopped strategy %s containment was rejected: %s", config.id, exc,
+            )
+            return "rejected"
+        except Exception:
+            # If on_prepared committed the client id, this unknown containment now owns the
+            # retry/reconciliation path and the original entry may be linked safely.
+            if signal.id is not None:
+                log.exception(
+                    "Stopped strategy %s containment outcome is unknown; durable id retained",
+                    config.id,
+                )
+                return "unknown"
+            log.exception("Stopped strategy %s containment was not sent", config.id)
+            return "failed"
+
+        signal.order_id = order.id
+        if order.status == OrderStatus.REJECTED:
+            signal.outcome, signal.message = "rejected", order.reason
+            await self._record(signal, config.account_id)
+            return "rejected"
+        filled = order.filled_quantity or (
+            order.quantity if order.status == OrderStatus.FILLED else 0
+        )
+        if order.status in TERMINAL and filled < quantity:
+            signal.outcome = "rejected"
+            signal.message = "Recovery containment became terminal before fully filled"
+            await self._record(signal, config.account_id)
+            return "rejected"
+        if order.status not in TERMINAL:
+            signal.outcome = "blocked"
+            signal.message = "Recovery containment accepted; monitoring until fully filled"
+        else:
+            signal.outcome = "placed"
+        await self._record(signal, config.account_id)
+        if order.status not in TERMINAL:
+            self._start_stopped_recovery_chase(config.account_id, signal.id, order)
+            return "unknown"
+        return "placed"
+
+    def _start_stopped_recovery_chase(
+        self, account_id: int, signal_id: int, order: Order,
+    ) -> None:
+        """Keep a restart-recovery close marketable until it becomes terminal.
+
+        Its StrategySignal deliberately remains blocked meanwhile, so a restart reconciles the
+        same client/order id rather than submitting another close.
+        """
+        key = (account_id, order.id)
+        previous = self._recovery_chase_by_order.get(key)
+        if previous is not None and not previous.done():
+            return
+
+        async def chase() -> None:
+            limit = float(order.limit_price or 0)
+            delay = self.settings.option_exit_reprice_interval
+            while not self._shutting_down:
+                await asyncio.sleep(delay)
+                service = self.service(account_id)
+                if service is None or not service.connected:
+                    delay = min(max(delay * 2, 0.25), 2.0)
+                    continue
+                broker = service.require()
+                try:
+                    rows = await broker.get_orders()
+                except Exception:
+                    delay = min(max(delay * 2, 0.25), 2.0)
+                    continue
+                current = next((item for item in rows if item.id == order.id), None)
+                if current is None:
+                    delay = min(max(delay * 2, 0.25), 2.0)
+                    continue
+                if current.status in TERMINAL:
+                    await self._recover_stopped_unknown_submissions()
+                    return
+                if current.order_type != OrderType.LIMIT or not OPTION_SYMBOL.search(current.symbol):
+                    delay = min(max(delay, 0.25), 2.0)
+                    continue
+                priced = await self._option_price(
+                    account_id,
+                    current.symbol,
+                    current.side,
+                    self.settings.option_exit_limit_buffer_pct,
+                    use_cache=True,
+                    prefer_depth=True,
+                    closing=True,
+                )
+                if priced is None:
+                    delay = min(max(delay * 2, 0.25), 2.0)
+                    continue
+                target = priced.limit_price
+                sign = 1 if current.side == Side.BUY else -1
+                if limit and sign * (target - limit) <= 0:
+                    delay = self.settings.option_exit_reprice_interval
+                    continue
+                try:
+                    changed = await service.modify_order(
+                        current.id, target, priority=True,
+                    )
+                except Exception:
+                    await service.resync()
+                    delay = min(max(delay * 2, 0.25), 2.0)
+                    continue
+                limit = target
+                delay = self.settings.option_exit_reprice_interval
+                if changed.status in TERMINAL:
+                    await self._recover_stopped_unknown_submissions()
+                    return
+
+        task = asyncio.create_task(
+            chase(), name=f"stopped-recovery-chase-{signal_id}-{order.id}",
+        )
+        self._chases.add(task)
+        self._recovery_chase_by_order[key] = task
+
+        def finished(done: asyncio.Task) -> None:
+            self._chases.discard(done)
+            if self._recovery_chase_by_order.get(key) is done:
+                self._recovery_chase_by_order.pop(key, None)
+            if not done.cancelled():
+                try:
+                    done.result()
+                except Exception:
+                    log.exception(
+                        "Stopped recovery chase failed for order %s", order.id,
+                    )
+
+        task.add_done_callback(finished)
+
+    def _start_stopped_entry_cancel(
+        self, account_id: int, signal_id: int, order: Order,
+    ) -> None:
+        """Retry cancellation of a stopped strategy's accepted entry until broker-terminal."""
+        key = (account_id, order.id)
+        previous = self._recovery_chase_by_order.get(key)
+        if previous is not None and not previous.done():
+            return
+        self._stopped_entry_cancel_orders[key] = order
+
+        async def cancel_until_terminal() -> None:
+            delay = 0.25
+            while not self._shutting_down:
+                await asyncio.sleep(delay)
+                service = self.service(account_id)
+                if service is None or not service.connected:
+                    delay = min(delay * 2, 2.0)
+                    continue
+                current = None
+                try:
+                    current = await service.cancel_order(order.id, priority=True)
+                except Exception:
+                    try:
+                        await service.resync()
+                        current = next(
+                            (item for item in await service.require().get_orders()
+                             if item.id == order.id),
+                            None,
+                        )
+                    except Exception:
+                        current = None
+                if current is not None and current.status in TERMINAL:
+                    await self._recover_stopped_unknown_submissions()
+                    return
+                delay = min(delay * 2, 2.0)
+
+        task = asyncio.create_task(
+            cancel_until_terminal(),
+            name=f"stopped-entry-cancel-{signal_id}-{order.id}",
+        )
+        self._chases.add(task)
+        self._recovery_chase_by_order[key] = task
+
+        def finished(done: asyncio.Task) -> None:
+            self._chases.discard(done)
+            if self._recovery_chase_by_order.get(key) is done:
+                self._recovery_chase_by_order.pop(key, None)
+            if not done.cancelled():
+                try:
+                    done.result()
+                except Exception:
+                    log.exception(
+                        "Stopped entry cancellation failed for order %s", order.id,
+                    )
+
+        task.add_done_callback(finished)
+
     async def start(self, instance_id: int) -> None:
         async with self._start_locks.setdefault(instance_id, asyncio.Lock()):
             await self._start(instance_id)
         self._retries.pop(instance_id, None)
 
+    async def _recover_durable_unknown_submissions(
+        self, config: StrategyInstance, service: BrokerService,
+    ) -> None:
+        """Recover client-id ownership left by a crash, or refuse an unsafe restart.
+
+        A transport failure is saved as a blocked signal with its generated client id in timing
+        metadata. Absence from one orderbook snapshot is not proof FYERS never accepted it, so an
+        unresolved id remains an explicit manual/retry-start blocker rather than being resent.
+        """
+        async with db.session() as s:
+            rows = list(await s.scalars(
+                select(StrategySignal)
+                .where(
+                    StrategySignal.instance_id == config.id,
+                    StrategySignal.outcome == "blocked",
+                    StrategySignal.order_id.is_(None),
+                )
+                .order_by(StrategySignal.id.desc())
+            ))
+        unresolved = [
+            (row, str((row.timings or {}).get("unknown_client_order_id") or ""))
+            for row in rows
+        ]
+        unresolved = [(row, client_id) for row, client_id in unresolved if client_id]
+        if not unresolved:
+            return
+        if not service.connected:
+            raise BrokerUnavailable(
+                "A previous order submission is unresolved and the broker is disconnected"
+            )
+        try:
+            orders = await service.require().get_orders()
+        except Exception as exc:
+            raise BrokerUnavailable(
+                f"Could not reconcile previous unknown order submissions: {exc}"
+            ) from exc
+        by_client_id = {order.client_order_id: order for order in orders if order.client_order_id}
+        missing = [client_id for _, client_id in unresolved if client_id not in by_client_id]
+        if missing:
+            raise StrategyError(
+                "Previous order submission outcome is still unknown; refusing to resend "
+                f"client ids {sorted(missing)}"
+            )
+        async with db.session() as s, s.begin():
+            for previous, client_id in unresolved:
+                row = await s.get(StrategySignal, previous.id)
+                if row is None or row.outcome != "blocked" or row.order_id is not None:
+                    continue
+                order = by_client_id[client_id]
+                row.order_id = order.id
+                if order.status == OrderStatus.REJECTED:
+                    row.outcome = "rejected"
+                    row.message = order.reason or "Recovered broker rejection after restart"
+                else:
+                    row.outcome = "placed"
+                    note = "Recovered broker order by client id after restart"
+                    row.message = f"{row.message}; {note}"[:512] if row.message else note
+                row.timings = dict(row.timings or {}) | {
+                    "restart_reconciled_at": utcnow().isoformat(),
+                }
+        await self._refresh_durable_unknown_symbols()
+
     async def _start(self, instance_id: int) -> None:
         if instance_id in self.running:
             return
+        if instance_id in self._stopping:
+            raise StrategyError("Strategy is still stopping; wait for it to finish")
+        unresolved = [
+            client_id for (_, client_id), pending in self._pending_submissions.items()
+            if pending.instance_id == instance_id
+        ]
+        if unresolved:
+            raise StrategyError(
+                "Cannot restart while a previous order submission is still being reconciled "
+                f"(client ids {sorted(unresolved)})"
+            )
         async with db.session() as s:
             config = await s.get(StrategyInstance, instance_id)
         if config is None:
@@ -640,6 +2203,7 @@ class StrategyRunner:
         service = self.service(config.account_id)
         if service is None:
             raise StrategyError("Its broker account is not available (deleted?)")
+        await self._recover_durable_unknown_submissions(config, service)
 
         # Paper positions intentionally live only in this process. Real accounts must prove
         # that the database execution state still matches the broker before strategy-local
@@ -674,6 +2238,8 @@ class StrategyRunner:
         except Exception as exc:
             raise StrategyError(f"Strategy could not initialize safely: {exc}") from exc
         self.running[instance_id] = inst
+        for order_id in inst.pending_order_ids:
+            self._order_instances[(config.account_id, order_id)] = inst
         inst.worker = asyncio.create_task(self._work(inst))
         inst.clock = asyncio.create_task(self._clock(inst))
         # A broker callback can arrive while on_start() is cancelling a recovered entry, before
@@ -703,6 +2269,13 @@ class StrategyRunner:
         inst = self.running.pop(instance_id, None)
         if inst is not None:
             self._stopping[instance_id] = inst
+            for order_id in inst.pending_order_ids:
+                self._stop_fill_baseline.setdefault(
+                    (inst.account_id, order_id), inst.filled.get(order_id, 0),
+                )
+            for pending in self._pending_submissions.values():
+                if pending.instance is inst:
+                    pending.stopped = True
         try:
             if inst is not None:
                 await self._end_worker(inst)
@@ -737,8 +2310,11 @@ class StrategyRunner:
             await self.stop(instance_id)
         return ids
 
-    async def shutdown(self) -> None:
-        """Server stopping: leave statuses as "running" so they resume on the next start."""
+    async def quiesce(self) -> None:
+        """Stop strategy producers while retaining attribution for final broker callbacks."""
+        if self._quiesced:
+            return
+        self._quiesced = True
         self._shutting_down = True
         if self._reconcile_task is not None:
             self._reconcile_task.cancel()
@@ -747,24 +2323,31 @@ class StrategyRunner:
             # Waiting instances keep their retry note, so the next start resumes them too.
             self._retry_task.cancel()
             self._retry_task = None
-        for task in list(self._chases):
-            task.cancel()
-        subscription_tasks = list(self._subscription_tasks)
-        if subscription_tasks:
-            _, pending = await asyncio.wait(subscription_tasks, timeout=5)
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-        self._subscription_tasks.clear()
-        timing_tasks = list(self._execution_timing_tasks)
-        if timing_tasks:
-            _, pending = await asyncio.wait(timing_tasks, timeout=5)
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-        self._execution_timing_tasks.clear()
+        if self._stopped_recovery_retry_task is not None:
+            self._stopped_recovery_retry_task.cancel()
+            await asyncio.gather(
+                self._stopped_recovery_retry_task, return_exceptions=True,
+            )
+            self._stopped_recovery_retry_task = None
+        # The background poller may have been waiting for an id_fyers order to appear. Give every
+        # durable stopped intent a final bounded reconciliation window while broker REST/socket
+        # access is still live, so a newly visible entry joins the cancellation drain below.
+        durable_recovery_deadline = asyncio.get_running_loop().time() + 5
+        while True:
+            try:
+                await self._recover_stopped_unknown_submissions()
+            except Exception:
+                self._stopped_recovery_retry_needed = True
+                log.exception("Final stopped-order recovery pass failed during shutdown")
+            if not self._stopped_recovery_retry_needed:
+                break
+            remaining = durable_recovery_deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                log.error("Timed out reconciling durable stopped orders before shutdown")
+                break
+            await asyncio.sleep(min(0.1, remaining))
+        # Finish/cancel workers before snapshotting chasers. A placement or its early socket OPEN
+        # can start one while _end_worker waits for the request lock.
         for inst in self.running.values():
             await self._end_worker(inst)
             if inst.strategy is not None:
@@ -772,7 +2355,176 @@ class StrategyRunner:
                     await inst.strategy.on_stop()
                 except Exception:
                     log.exception("Strategy %s on_stop failed", inst.id)
+        chase_tasks = list(self._chases)
+        for task in chase_tasks:
+            task.cancel()
+        if chase_tasks:
+            await asyncio.gather(*chase_tasks, return_exceptions=True)
+        # Unknown HTTP outcomes have no broker order id yet, so the cancellation loop below
+        # cannot see them. Reconcile their durable client ids while sockets/REST are still live;
+        # a discovered entry becomes an owned order that can then be cancelled or contained.
+        unknown_deadline = asyncio.get_running_loop().time() + 10
+        while True:
+            unknowns = [
+                pending for pending in self._pending_submissions.values()
+                if pending.submission_unknown
+            ]
+            if not unknowns:
+                break
+            remaining = unknown_deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                log.error(
+                    "Timed out reconciling unknown order submissions before broker shutdown: %s",
+                    sorted(
+                        pending.request.client_order_id for pending in unknowns
+                        if pending.request.client_order_id
+                    ),
+                )
+                break
+            accounts = {pending.instance.account_id for pending in unknowns}
+            connected_services = [
+                service
+                for account_id in accounts
+                if (service := self.service(account_id)) is not None and service.connected
+            ]
+            if not connected_services:
+                log.error(
+                    "Cannot reconcile unknown submissions during shutdown: brokers disconnected",
+                )
+                break
+            await asyncio.gather(*(service.resync() for service in connected_services))
+            await asyncio.sleep(min(0.1, max(remaining, 0)))
+        # Close the race in which a manually stopped strategy still has a risk-increasing entry
+        # at the exchange when broker sockets are torn down. Cancel every such order while the
+        # service is connected and attribution is intact. If a fill wins the cancel race, the
+        # normal stopped-entry path starts containment below before account shutdown proceeds.
+        entry_cancel_deadline = asyncio.get_running_loop().time() + 10
+        while True:
+            entries = [
+                (key, inst)
+                for key, inst in list(self._order_instances.items())
+                if self._order_closing.get(key) is False
+                and key[1] in inst.pending_order_ids
+            ]
+            if not entries:
+                break
+            remaining = entry_cancel_deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                log.error(
+                    "Timed out cancelling risk-increasing orders before broker shutdown: %s",
+                    sorted(key for key, _ in entries),
+                )
+                break
+            for key, inst in entries:
+                # Preserve any quantity already filled before shutdown. Only the extra fill
+                # that beats this cancellation is flattened by stopped-entry containment.
+                self._stop_fill_baseline.setdefault(key, inst.filled.get(key[1], 0))
+            await asyncio.gather(*(
+                self._cancel_unfilled(
+                    inst, key[1], "server shutdown before entry became terminal",
+                )
+                for key, inst in entries
+            ))
+            accounts = {key[0] for key, _ in entries}
+            await asyncio.gather(*(
+                service.resync()
+                for account_id in accounts
+                if (service := self.service(account_id)) is not None and service.connected
+            ))
+            await asyncio.sleep(min(0.1, max(remaining, 0)))
+        # Startup recovery can own stopped entry orders without a RunningInstance, so they are
+        # not visible in the ordinary loop above. Retry their cancellation explicitly before the
+        # account sockets are closed; if a fill wins, run the durable containment state machine.
+        recovered_cancel_deadline = asyncio.get_running_loop().time() + 10
+        while self._stopped_entry_cancel_orders:
+            remaining = recovered_cancel_deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                log.error(
+                    "Timed out cancelling recovered stopped entries before broker shutdown: %s",
+                    sorted(self._stopped_entry_cancel_orders),
+                )
+                break
+            for key, known in list(self._stopped_entry_cancel_orders.items()):
+                service = self.service(key[0])
+                if service is None or not service.connected:
+                    continue
+                current = known
+                if current.status not in TERMINAL:
+                    try:
+                        current = await service.cancel_order(key[1], priority=True)
+                    except Exception:
+                        try:
+                            await service.resync()
+                            current = next(
+                                (item for item in await service.require().get_orders()
+                                 if item.id == key[1]),
+                                current,
+                            )
+                        except Exception:
+                            continue
+                if current.status in TERMINAL:
+                    await self._recover_stopped_unknown_submissions()
+                    self._stopped_entry_cancel_orders.pop(key, None)
+            if self._stopped_entry_cancel_orders:
+                await asyncio.sleep(min(0.1, max(remaining, 0)))
+        # A containment task may be inside BrokerService's shielded placement. Cancelling its
+        # caller would not cancel the physical send and would discard the code that attaches the
+        # result. Give active emergency closes a bounded window to finish while broker sockets
+        # are still alive; unresolved intent is already durable and is recovered on restart.
+        deadline = asyncio.get_running_loop().time() + 5
+        while True:
+            containment_tasks = {
+                task for task in self._containment_tasks.values() if not task.done()
+            }
+            if not containment_tasks:
+                break
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            await asyncio.wait(containment_tasks, timeout=remaining)
+
+    async def shutdown(self) -> None:
+        """Finalize shutdown; statuses stay "running" so they resume on the next start."""
+        await self.quiesce()
+
+        task_sets = (
+            self._subscription_tasks,
+            self._execution_timing_tasks,
+            self._submission_reconcile_tasks,
+        )
+        deadline = asyncio.get_running_loop().time() + 5
+        while True:
+            for tasks in task_sets:
+                tasks.difference_update(task for task in tasks if task.done())
+            pending = set().union(*task_sets, set(self._containment_tasks.values()))
+            if not pending:
+                break
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            await asyncio.wait(pending, timeout=remaining)
+        pending = set().union(*task_sets, set(self._containment_tasks.values()))
+        if pending:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        for tasks in task_sets:
+            tasks.clear()
         self.running.clear()
+        self._order_instances.clear()
+        self._order_symbols.clear()
+        self._order_closing.clear()
+        self._stop_fill_baseline.clear()
+        self._containment_tasks.clear()
+        self._containment_task_symbols.clear()
+        self._containment_claims.clear()
+        self._recovery_chase_by_order.clear()
+        self._stopped_entry_cancel_orders.clear()
+        self._recovery_submission_symbols.clear()
+        self._active_recovery_symbols.clear()
+        self._active_recovery_locks.clear()
+        self._manual_reconciliation_symbols.clear()
+        self._pending_submissions.clear()
 
     async def _reconciliation_loop(self) -> None:
         """Periodically prove that every real-broker strategy still matches broker truth."""
@@ -997,8 +2749,77 @@ class StrategyRunner:
         while len(self._recent_orders) > 500:
             self._recent_orders.popitem(last=False)
         owner = self._order_owner.get(key)
-        if owner is not None and owner in self.running:
-            self._apply_order(self.running[owner], order)
+        late_unknown: tuple[RunningInstance, PendingSubmission, tuple[int, str]] | None = None
+        if order.client_order_id:
+            submission_key = (account_id, order.client_order_id)
+            pending = self._pending_submissions.get(submission_key)
+            if pending is not None:
+                matches = (
+                    order.symbol == pending.symbol
+                    and order.side == pending.side
+                    and (not order.quantity or order.quantity == pending.quantity)
+                    and order.order_type == pending.order_type
+                )
+                inst = (
+                    self.running.get(pending.instance_id)
+                    or self._stopping.get(pending.instance_id)
+                    or pending.instance
+                )
+                if not matches:
+                    log.error(
+                        "Ignoring mismatched early order update %s for client id %s",
+                        order.id,
+                        order.client_order_id,
+                    )
+                elif inst is not None:
+                    pending.order_id, pending.latest_order = order.id, order
+                    inst.unknown_submission_ids.discard(order.client_order_id)
+                    service = self.service(account_id)
+                    if service is not None:
+                        service.confirm_client_order_id(order.client_order_id)
+                    if owner is None:
+                        self._order_owner[key] = owner = inst.id
+                        self._order_instances[key] = inst
+                        self._order_symbols[key] = order.symbol
+                        self._order_closing[key] = pending.closing
+                        if pending.stopped:
+                            self._stop_fill_baseline.setdefault(key, 0)
+                        inst.pending_order_ids.add(order.id)
+                        if pending.trace is not None:
+                            inst.execution_traces_by_order[order.id] = pending.trace
+                        if (
+                            order.status not in TERMINAL
+                            and pending.order_type == OrderType.LIMIT
+                        ):
+                            self._start_chase(
+                                inst,
+                                order.id,
+                                pending.symbol,
+                                pending.side,
+                                pending.limit_price,
+                                pending.closing,
+                                pending.option_price_guard,
+                            )
+                    if pending.submission_unknown:
+                        late_unknown = (inst, pending, submission_key)
+        if owner is not None:
+            owned_inst = (
+                self.running.get(owner)
+                or self._stopping.get(owner)
+                or self._order_instances.get(key)
+            )
+            if owned_inst is not None:
+                self._apply_order(owned_inst, order)
+            elif order.status in TERMINAL:
+                # A preloaded startup order can become terminal before its sequential owner has
+                # built a RunningInstance. Clear the global gate from the authoritative update;
+                # _load_position will then observe the same terminal ledger state.
+                self._order_symbols.pop(key, None)
+                self._order_closing.pop(key, None)
+        if late_unknown is not None:
+            inst, pending, submission_key = late_unknown
+            self._finalize_unknown_submission(inst, pending, order)
+            self._pending_submissions.pop(submission_key, None)
 
     def _apply_recent_pending_updates(self, inst: RunningInstance) -> None:
         """Replay callbacks cached before a starting instance entered ``running``."""
@@ -1008,23 +2829,40 @@ class StrategyRunner:
                 self._apply_order(inst, update)
 
     def _apply_order(self, inst: RunningInstance, order: Order) -> None:
+        trace = inst.execution_traces_by_order.get(order.id)
+        if trace is not None:
+            if order.fyers_id:
+                trace.values["fyers_id"] = order.fyers_id
+            if order.exchange_order_id:
+                trace.values.setdefault("exchange_order_id", order.exchange_order_id)
+            if order.broker_event_at is not None:
+                event_at = order.broker_event_at.isoformat()
+                trace.values.setdefault("broker_order_event_at", event_at)
+                if order.status == OrderStatus.OPEN:
+                    trace.values.setdefault("broker_open_at", event_at)
+        if (
+            trace is not None
+            and order.status == OrderStatus.OPEN
+            and "open_received_at" not in trace.values
+        ):
+            trace.mark("open_received", at_ns=order.broker_update_ns, at=order.updated_at)
+        terminal_inside_chase = False
         if order.status in TERMINAL:
             chase = self._chase_by_order.pop((inst.account_id, order.id), None)
+            terminal_inside_chase = chase is not None and chase is asyncio.current_task()
             # When _chase itself learns that modify_order filled the order, it applies that
             # terminal result synchronously.  Do not cancel the currently executing task.
-            if chase is not None and chase is not asyncio.current_task() and not chase.done():
+            if chase is not None and not terminal_inside_chase and not chase.done():
                 chase.cancel()
         pending_finished = order.status in TERMINAL and order.id in inst.pending_order_ids
         symbol_position = inst.positions.get(order.symbol, 0)
         filled = order.filled_quantity or (order.quantity if order.status == OrderStatus.FILLED else 0)
         new = filled - inst.filled.get(order.id, 0)
         if new > 0:
-            trace = inst.execution_traces_by_order.get(order.id)
             if trace is not None and "fill_received_at" not in trace.values:
                 trace.mark(
                     "fill_received", at_ns=order.broker_update_ns, at=order.updated_at,
                 )
-                self._persist_fill_timing(inst, order.id)
             previous_primary = inst.position
             inst.filled[order.id] = filled
             delta = new if order.side == Side.BUY else -new
@@ -1048,6 +2886,26 @@ class StrategyRunner:
             # the strategy concurrently from the broker's order-update callback.
             if not inst.pending_order_ids and inst.worker is not None and not inst.worker.done():
                 inst.enqueue(Clock(utcnow()))
+        if order.status in TERMINAL:
+            if (
+                (self._quiesced or self.running.get(inst.id) is not inst)
+                and self._order_closing.get((inst.account_id, order.id)) is False
+                and inst.filled.get(order.id, 0)
+                > self._stop_fill_baseline.get((inst.account_id, order.id), 0)
+            ):
+                self._start_stopped_entry_containment(inst, order)
+            self._order_instances.pop((inst.account_id, order.id), None)
+            self._order_symbols.pop((inst.account_id, order.id), None)
+            self._order_closing.pop((inst.account_id, order.id), None)
+        if trace is not None and order.status in TERMINAL:
+            if "terminal_received_at" not in trace.values:
+                trace.mark(
+                    "terminal_received", at_ns=order.broker_update_ns, at=order.updated_at,
+                )
+            # A modify may synchronously emit its terminal update before returning to _chase.
+            # Let _chase attach response/reprice telemetry and re-apply the result first.
+            if not terminal_inside_chase:
+                self._persist_fill_timing(inst, order.id)
         if (
             inst.strategy is not None
             and inst.strategy.low_latency_option_pricing
@@ -1059,10 +2917,13 @@ class StrategyRunner:
 
     def _start_chase(self, inst: RunningInstance, *args) -> None:
         """Start exactly one repricer for an order and bind it to terminal broker updates."""
+        if self._shutting_down:
+            return  # startup reconciliation will resume a still-open option order
         key = (inst.account_id, args[0])
-        previous = self._chase_by_order.pop(key, None)
+        previous = self._chase_by_order.get(key)
         if previous is not None and not previous.done():
-            previous.cancel()
+            return
+        self._chase_by_order.pop(key, None)
         task = asyncio.create_task(self._chase(inst, *args))
         self._chases.add(task)
         self._chase_by_order[key] = task
@@ -1074,9 +2935,246 @@ class StrategyRunner:
 
         task.add_done_callback(finished)
 
+    async def _stopped_live_containment_quantity(
+        self,
+        inst: RunningInstance,
+        order: Order,
+        signal: StrategySignal | None,
+        maximum: int,
+    ) -> int | None:
+        """Return residual stopped-entry exposure proven by fresh broker account truth.
+
+        A manual square-off can race a delayed original fill socket. Instance-local fills alone
+        would then send another opposite order and reverse the account, so this emergency path
+        uses the same durable pre-send baseline composition as restart recovery.
+        """
+        if signal is None:
+            async with db.session() as s:
+                signal = await s.scalar(
+                    select(StrategySignal)
+                    .where(
+                        StrategySignal.instance_id == inst.id,
+                        StrategySignal.order_id == order.id,
+                    )
+                    .order_by(StrategySignal.id.desc())
+                )
+        marker = (signal.timings or {}).get(
+            "submission_account_position_before"
+        ) if signal is not None else None
+        if (
+            signal is None
+            or isinstance(marker, bool)
+            or not isinstance(marker, (int, float))
+        ):
+            log.error(
+                "Strategy %s: stopped fill %s lacks a durable account baseline; refusing "
+                "automatic live containment",
+                inst.id,
+                order.id,
+            )
+            return None
+        account_baseline = await self._adjusted_recovery_baseline(
+            inst.account_id, signal, order, int(marker),
+        )
+        if account_baseline is None:
+            return None
+        service = self.service(inst.account_id)
+        if service is None or not service.connected:
+            return None
+        try:
+            positions = await service.require().get_positions()
+        except Exception:
+            log.exception(
+                "Strategy %s: could not verify stopped fill %s account exposure",
+                inst.id,
+                order.id,
+            )
+            return None
+        actual = next(
+            (position.quantity for position in positions if position.symbol == order.symbol),
+            0,
+        )
+        attributed_delta = actual - account_baseline
+        exposed = attributed_delta if order.side == Side.BUY else -attributed_delta
+        return min(maximum, max(exposed, 0))
+
+    def _start_stopped_entry_containment(self, inst: RunningInstance, order: Order) -> None:
+        """Undo fills that arrived only after a risk-increasing entry's strategy was stopped."""
+        key = (inst.account_id, order.id)
+        # Claim synchronously, with no await between the check and assignment. Recovery uses the
+        # same key, so whichever path observes the original order first is the sole close owner.
+        if key in self._containment_claims:
+            return
+        self._containment_claims[key] = "live"
+        previous = self._containment_tasks.get(key)
+        if previous is not None and not previous.done():
+            return
+        baseline = self._stop_fill_baseline.get(key, 0)
+        pending = (
+            self._pending_submissions.get((inst.account_id, order.client_order_id))
+            if order.client_order_id else None
+        )
+        original_signal = pending.signal if pending is not None else None
+
+        async def contain() -> None:
+            delay = 0.25
+            contained_quantity = 0
+            verified_residual: int | None = None
+            verified_residual_since: float | None = None
+            while True:
+                if self._containment_claims.get(key) != "live":
+                    return
+                late_fill = max(
+                    inst.filled.get(order.id, 0) - baseline - contained_quantity,
+                    0,
+                )
+                if late_fill <= 0:
+                    return
+                # Wait for the entry remainder/cancel to become terminal. Sending the opposite
+                # leg before that could over-close if another partial fill races the cancel.
+                if order.id in inst.pending_order_ids:
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 2.0)
+                    continue
+                verified = await self._stopped_live_containment_quantity(
+                    inst, order, original_signal, late_fill,
+                )
+                if self._containment_claims.get(key) != "live":
+                    return
+                if verified is None:
+                    verified_residual = None
+                    verified_residual_since = None
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 2.0)
+                    continue
+                now = monotonic()
+                if verified != verified_residual:
+                    verified_residual = verified
+                    verified_residual_since = now
+                # Orders and Positions are separate FYERS streams. Either can lead: a transient
+                # zero can hide the new entry, while a transient positive can hide a manual
+                # square-off. Require the same residual for a full second in both directions.
+                if (
+                    verified_residual_since is None
+                    or now - verified_residual_since < 1.0
+                ):
+                    await asyncio.sleep(0.25)
+                    continue
+                if verified <= 0:
+                    return
+                late_fill = verified
+                side = Side.SELL if order.side == Side.BUY else Side.BUY
+                try:
+                    result = await self.request(
+                        inst,
+                        side,
+                        late_fill,
+                        "Contain entry fill received after strategy stop",
+                        symbol=order.symbol,
+                        product=order.product,
+                        force_closing=True,
+                        containment_parent_order_id=order.id,
+                        containment_parent_client_order_id=order.client_order_id,
+                    )
+                except Exception:
+                    log.exception(
+                        "Strategy %s: failed to contain late entry fill on %s",
+                        inst.id,
+                        order.symbol,
+                    )
+                    result = None
+                unknown_child_id = str(
+                    ((result.timings or {}).get("unknown_client_order_id") or "")
+                    if result is not None else ""
+                )
+                if (
+                    result is not None
+                    and result.outcome == "blocked"
+                    and unknown_child_id
+                ):
+                    # A lost REST acknowledgement is not failure. Keep this exact lineage helper
+                    # alive until its matching socket update mutates the same signal to
+                    # placed/rejected; a terminal partial can then be replaced below.
+                    while (
+                        unknown_child_id in inst.unknown_submission_ids
+                        and self._containment_claims.get(key) == "live"
+                    ):
+                        await asyncio.sleep(delay)
+                    if self._containment_claims.get(key) != "live":
+                        return
+                if result is not None and result.outcome == "placed":
+                    if not result.order_id:
+                        return  # accepted without a bindable id: durable recovery must own it
+                    # request() returns once the broker accepts an OPEN limit. Keep this lineage
+                    # owner alive through the terminal update so a partial cancel/rejection can be
+                    # replaced with exactly the remaining close quantity.
+                    while (
+                        result.order_id in inst.pending_order_ids
+                        and self._containment_claims.get(key) == "live"
+                    ):
+                        await asyncio.sleep(delay)
+                    if self._containment_claims.get(key) != "live":
+                        return
+                    child_filled = inst.filled.get(result.order_id, 0)
+                    contained_quantity += min(child_filled, late_fill)
+                    if child_filled >= late_fill:
+                        return
+                    verified_residual = None
+                    verified_residual_since = None
+                    log.error(
+                        "Strategy %s: late-fill containment %s closed %s/%s; retrying residual",
+                        inst.id,
+                        result.order_id,
+                        child_filled,
+                        late_fill,
+                    )
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 2.0)
+                    continue
+                if result is not None and result.outcome == "blocked":
+                    return  # unbindable durable ownership: recovery must reconcile, never duplicate
+                if self._containment_claims.get(key) != "live":
+                    return
+                log.error(
+                    "Strategy %s: late entry fill containment was not placed; retrying",
+                    inst.id,
+                )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 2.0)
+
+        task = asyncio.create_task(
+            contain(), name=f"entry-containment-{inst.id}-{order.id}",
+        )
+        self._containment_tasks[key] = task
+        self._containment_task_symbols[key] = (inst.account_id, order.symbol)
+
+        def finished(done: asyncio.Task) -> None:
+            if self._containment_tasks.get(key) is done:
+                self._containment_tasks.pop(key, None)
+                self._containment_task_symbols.pop(key, None)
+                self._stop_fill_baseline.pop(key, None)
+            if not done.cancelled():
+                try:
+                    done.result()
+                except Exception:
+                    log.exception(
+                        "Strategy %s: late entry containment task failed", inst.id,
+                    )
+
+        task.add_done_callback(finished)
+
     # ---------- trade requests ----------
 
-    def _check(self, inst: RunningInstance, side: Side, quantity: int, symbol: str) -> str | None:
+    def _check(
+        self,
+        inst: RunningInstance,
+        side: Side,
+        quantity: int,
+        symbol: str,
+        *,
+        force_closing: bool = False,
+        containment_parent_order_id: str | None = None,
+    ) -> str | None:
         """The reason a trade is blocked, or None if it may go ahead."""
         cfg = inst.config
         service = self.service(inst.account_id)
@@ -1086,6 +3184,59 @@ class StrategyRunner:
             return f"Broker not connected: {service.not_connected_reason}"
         if inst.pending_order_ids:
             return f"Orders {sorted(inst.pending_order_ids)} are still open"
+        if inst.unknown_submission_ids:
+            return (
+                "Order submission outcome is still being reconciled for client ids "
+                f"{sorted(inst.unknown_submission_ids)}"
+            )
+        claim_key = (
+            (inst.account_id, containment_parent_order_id)
+            if containment_parent_order_id else None
+        )
+        try:
+            current_task = asyncio.current_task()
+        except RuntimeError:  # direct synchronous safety checks in tests/admin code
+            current_task = None
+        live_containment = bool(
+            claim_key is not None
+            and self._containment_claims.get(claim_key) == "live"
+            and self._containment_tasks.get(claim_key) is current_task
+            and self._containment_task_symbols.get(claim_key) == (inst.account_id, symbol)
+        )
+        if containment_parent_order_id and not live_containment:
+            # A queued helper may resume after recovery took its lineage claim and cleared the
+            # symbol reservation. The private token is never a generic force-close capability:
+            # without exact current-task ownership it must remain blocked independently.
+            return f"Stopped-order recovery owns original order {containment_parent_order_id}"
+        if (
+            (inst.account_id, symbol) in self._recovery_submission_symbols
+            and not (force_closing and live_containment)
+        ):
+            return f"Stopped-order recovery owns {symbol} on this account"
+        if (inst.account_id, symbol) in self._manual_reconciliation_symbols:
+            return f"Manual reconciliation is required for {symbol} on this account"
+        if any(
+            account_id == inst.account_id and open_symbol == symbol
+            for (account_id, _), open_symbol in self._order_symbols.items()
+        ):
+            return f"Another {symbol} strategy order on this account is still open"
+        if force_closing:
+            # Recovery reservations and known-open orders are checked above. This exact internal
+            # compensation may bypass the original durable client-id row while its socket-driven
+            # final update is still being committed.
+            return None
+        if (inst.account_id, symbol) in self._durable_unknown_symbols or any(
+            account_id == inst.account_id
+            and pending.symbol == symbol
+            and pending.submission_unknown
+            for (account_id, _), pending in self._pending_submissions.items()
+        ):
+            return (
+                f"Another {symbol} submission on this account is still being reconciled"
+            )
+        closing = self._is_closing_order(inst, symbol, side, quantity)
+        if closing:
+            return None
         auxiliary = bool(
             inst.strategy and inst.strategy.primary_symbol_only and symbol != inst.symbol
         )
@@ -1112,7 +3263,11 @@ class StrategyRunner:
     async def request(self, inst: RunningInstance, side: Side, quantity: int, reason: str | None,
                       symbol: str | None = None,
                       product: Product | None = None,
-                      option_price_guard: float | None = None) -> StrategySignal | None:
+                      option_price_guard: float | None = None,
+                      force_closing: bool = False,
+                      containment_parent_order_id: str | None = None,
+                      containment_parent_client_order_id: str | None = None,
+                      ) -> StrategySignal | None:
         """Place an order on `symbol` (default the configured instrument) and record it.
 
         Ordinary strategies keep one aggregate position. Multi-leg strategies can mark their
@@ -1121,32 +3276,56 @@ class StrategyRunner:
         if quantity <= 0:
             return None
         symbol = symbol or inst.symbol
-        async with inst.lock:
-            cfg = inst.config
-            # Do not fetch an option LTP up front: pricing checks executable depth first and
-            # requests LTP only as its fallback.
-            price = (inst.last_price if symbol == inst.symbol else
-                     None if OPTION_SYMBOL.search(symbol) else await self._quote(inst.account_id, symbol))
-            signal = StrategySignal(
-                instance_id=inst.id, symbol=symbol, side=side.value, quantity=quantity,
-                price=price, reason=(reason or "")[:512] or None,
-            )
-            if blocked := self._check(inst, side, quantity, symbol):
-                signal.outcome, signal.message = "blocked", blocked
-            else:
-                inst.last_fill_price = None
-                await self._place(
-                    inst, side, quantity, signal, product, option_price_guard,
+        submission_lock = self._symbol_submission_locks.setdefault(
+            (inst.account_id, symbol), asyncio.Lock(),
+        )
+        async with submission_lock:
+            async with inst.lock:
+                # Do not fetch an option LTP up front: pricing checks executable depth first and
+                # requests LTP only as its fallback.
+                price = (inst.last_price if symbol == inst.symbol else
+                         None if OPTION_SYMBOL.search(symbol) else await self._quote(inst.account_id, symbol))
+                lineage_timings = {}
+                if containment_parent_order_id:
+                    lineage_timings["containment_for_order_id"] = (
+                        containment_parent_order_id
+                    )
+                if containment_parent_client_order_id:
+                    lineage_timings["containment_for_client_order_id"] = (
+                        containment_parent_client_order_id
+                    )
+                signal = StrategySignal(
+                    instance_id=inst.id, symbol=symbol, side=side.value, quantity=quantity,
+                    price=price, reason=(reason or "")[:512] or None,
+                    timings=lineage_timings,
                 )
-            if symbol != inst.symbol and side == Side.BUY and signal.outcome == "placed":
-                inst.held_symbol = symbol
-                if inst.strategy and inst.strategy.low_latency_option_pricing:
-                    self._subscribe_option(inst, symbol)
-            if inst.execution_trace is not None:
-                signal.timings = inst.execution_trace.snapshot()
-            await self._record(signal, inst.account_id)
-            inst.execution_trace = None
-            return signal
+                if blocked := self._check(
+                    inst,
+                    side,
+                    quantity,
+                    symbol,
+                    force_closing=force_closing,
+                    containment_parent_order_id=containment_parent_order_id,
+                ):
+                    signal.outcome, signal.message = "blocked", blocked
+                else:
+                    inst.last_fill_price = None
+                    closing = force_closing or self._is_closing_order(
+                        inst, symbol, side, quantity,
+                    )
+                    await self._place(
+                        inst, side, quantity, signal, product, option_price_guard,
+                        force_closing=force_closing, closing=closing,
+                    )
+                if symbol != inst.symbol and side == Side.BUY and signal.outcome == "placed":
+                    inst.held_symbol = symbol
+                    if inst.strategy and inst.strategy.low_latency_option_pricing:
+                        self._subscribe_option(inst, symbol)
+                if inst.execution_trace is not None:
+                    signal.timings = inst.execution_trace.snapshot()
+                await self._record(signal, inst.account_id)
+                inst.execution_trace = None
+                return signal
 
     async def request_basket(
         self, inst: RunningInstance, legs: list[dict], reason: str | None = None,
@@ -1154,6 +3333,30 @@ class StrategyRunner:
         """Validate, price and place related legs through the broker's basket capability."""
         if not legs:
             return []
+        service = self.service(inst.account_id)
+        if service is not None and service.name != "paper":
+            # The legacy broker basket call has no per-leg pre-send outbox and can partially
+            # reach the broker before a transport error. Fail closed on live accounts until the
+            # broker's native async multi-order acknowledgements can be reconciled per leg.
+            signals = [
+                StrategySignal(
+                    instance_id=inst.id,
+                    symbol=str(leg["symbol"]),
+                    side=(leg["side"].value if isinstance(leg["side"], Side)
+                          else Side(leg["side"]).value),
+                    quantity=int(leg["quantity"]),
+                    reason=(reason or "")[:512] or None,
+                    outcome="blocked",
+                    message=(
+                        "Live basket disabled: per-leg asynchronous broker ownership is not "
+                        "yet crash-safe"
+                    ),
+                )
+                for leg in legs
+            ]
+            for signal in signals:
+                await self._record(signal, inst.account_id)
+            return signals
         async with inst.lock:
             prepared: list[tuple[StrategySignal, PlaceOrder, bool, float | None]] = []
             signals: list[StrategySignal] = []
@@ -1172,7 +3375,7 @@ class StrategyRunner:
                 if blocked := self._check(inst, side, quantity, symbol):
                     signal.outcome, signal.message = "blocked", blocked
                     continue
-                closing = self._is_closing_order(inst, symbol, side)
+                closing = self._is_closing_order(inst, symbol, side, quantity)
                 guard = leg.get("option_price_guard")
                 order_type, limit_price = OrderType.MARKET, None
                 if OPTION_SYMBOL.search(symbol):
@@ -1186,13 +3389,14 @@ class StrategyRunner:
                             inst.strategy and inst.strategy.low_latency_option_pricing
                         ),
                         prefer_depth=closing,
+                        closing=closing,
                     )
                     if priced is None:
                         signal.outcome = "rejected"
                         signal.message = "No executable ask/bid depth or LTP; basket not sent"
                         continue
                     order_type = OrderType.LIMIT
-                    limit_price, basis = priced
+                    limit_price, basis = priced.limit_price, priced.basis
                     if guard is not None and not closing:
                         protected = option_guard_price(guard, side)
                         limit_price = (
@@ -1232,7 +3436,6 @@ class StrategyRunner:
                     await self._record(signal, inst.account_id)
                 return signals
 
-            service = self.service(inst.account_id)
             try:
                 orders = await service.place_orders([request for _, request, _, _ in prepared])
             except Exception as exc:
@@ -1250,6 +3453,9 @@ class StrategyRunner:
                 else:
                     signal.outcome = "placed"
                     self._order_owner[(inst.account_id, order.id)] = inst.id
+                    self._order_instances[(inst.account_id, order.id)] = inst
+                    self._order_symbols[(inst.account_id, order.id)] = order.symbol
+                    self._order_closing[(inst.account_id, order.id)] = closing
                     if order.status not in TERMINAL:
                         inst.pending_order_ids.add(order.id)
                         if request.order_type == OrderType.LIMIT:
@@ -1272,19 +3478,37 @@ class StrategyRunner:
             log.info("No quote for %s: %s", symbol, e)
             return None
 
-    async def _depth(self, account_id: int, symbol: str) -> Depth | None:
+    async def _depth(
+        self,
+        account_id: int,
+        symbol: str,
+        *,
+        stream_max_age: float | None = None,
+    ) -> Depth | None:
         service = self.service(account_id)
         try:
-            return await service.require().get_depth(symbol) if service else None
+            if service is None:
+                return None
+            broker = service.require()
+            if stream_max_age is None:
+                return await broker.get_depth(symbol)
+            return await broker.get_depth(symbol, stream_max_age=stream_max_age)
         except Exception as e:
             log.info("No market depth for %s: %s", symbol, e)
             return None
 
-    async def _stream_depth(self, account_id: int, symbol: str) -> Depth | None:
+    async def _stream_depth(
+        self, account_id: int, symbol: str, *, max_age: float | None = None,
+    ) -> Depth | None:
         """Fresh WebSocket BBO only, with no REST fallback on the trigger hot path."""
         service = self.service(account_id)
         try:
-            return await service.require().get_stream_depth(symbol) if service else None
+            if service is None:
+                return None
+            broker = service.require()
+            if max_age is None:
+                return await broker.get_stream_depth(symbol)
+            return await broker.get_stream_depth(symbol, max_age=max_age)
         except Exception as e:
             log.info("No streamed market depth for %s: %s", symbol, e)
             return None
@@ -1300,7 +3524,7 @@ class StrategyRunner:
 
     def _cached_option_book_price(
         self, account_id: int, symbol: str, side: Side, buffer_pct: float,
-    ) -> tuple[float, str] | None:
+    ) -> OptionPrice | None:
         """Return a very recent broker-observed bid/ask without another REST request."""
         now = monotonic()
         cached = self._option_books.get((account_id, symbol))
@@ -1310,15 +3534,17 @@ class StrategyRunner:
             best = ask if side == Side.BUY else bid
             if 0 <= age <= OPTION_CHAIN_BOOK_MAX_AGE and best > 0:
                 book_name = "ask" if side == Side.BUY else "bid"
-                return (
-                    option_limit_price(best, side, buffer_pct),
-                    f"option-chain {book_name} {best:g}; {age * 1000:.0f}ms old",
+                return OptionPrice(
+                    limit_price=option_limit_price(best, side, buffer_pct),
+                    basis=f"option-chain {book_name} {best:g}; {age * 1000:.0f}ms old",
+                    source="option_chain", buffer_pct=buffer_pct,
+                    bid=bid or None, ask=ask or None, age_ms=age * 1000,
                 )
         return None
 
     def _cached_option_stream_price(
         self, account_id: int, symbol: str, side: Side,
-    ) -> tuple[float, str] | None:
+    ) -> OptionPrice | None:
         """Return a very recent streamed LTP only as a missing-book fallback."""
         now = monotonic()
         streamed = self._stream_prices.get((account_id, symbol))
@@ -1326,9 +3552,13 @@ class StrategyRunner:
             observed, last = streamed
             age = now - observed
             if 0 <= age <= OPTION_STREAM_PRICE_MAX_AGE and last > 0:
-                return (
-                    option_limit_price(last, side, self.settings.option_ltp_buffer_pct),
-                    f"stream last {last:g}; {age * 1000:.0f}ms old",
+                return OptionPrice(
+                    limit_price=option_limit_price(
+                        last, side, self.settings.option_ltp_buffer_pct,
+                    ),
+                    basis=f"stream last {last:g}; {age * 1000:.0f}ms old",
+                    source="stream_ltp", buffer_pct=self.settings.option_ltp_buffer_pct,
+                    age_ms=age * 1000,
                 )
         return None
 
@@ -1419,10 +3649,16 @@ class StrategyRunner:
                 inst.id, removed, exc_info=True,
             )
 
-    async def _option_price(self, account_id: int, symbol: str, side: Side,
-                            buffer_pct: float | None = None,
-                            use_cache: bool = True,
-                            prefer_depth: bool = False) -> tuple[float, str] | None:
+    async def _option_price(
+        self,
+        account_id: int,
+        symbol: str,
+        side: Side,
+        buffer_pct: float | None = None,
+        use_cache: bool = True,
+        prefer_depth: bool = False,
+        closing: bool = False,
+    ) -> OptionPrice | None:
         """Option limit from best ask for a buy or best bid for a sell.
 
         LTP is queried only when the relevant market depth is unavailable, and is still used
@@ -1436,40 +3672,88 @@ class StrategyRunner:
             best = (streamed_depth.ask if side == Side.BUY else streamed_depth.bid) if streamed_depth else 0
             if best:
                 book_name = "ask" if side == Side.BUY else "bid"
-                return option_limit_price(best, side, buffer_pct), f"stream {book_name} {best:g}"
+                return OptionPrice(
+                    limit_price=option_limit_price(best, side, buffer_pct),
+                    basis=f"stream {book_name} {best:g}",
+                    source=streamed_depth.source or "stream", buffer_pct=buffer_pct,
+                    bid=streamed_depth.bid or None, ask=streamed_depth.ask or None,
+                    age_ms=streamed_depth.age_ms,
+                    bid_quantity=streamed_depth.bid_quantity,
+                    ask_quantity=streamed_depth.ask_quantity,
+                )
             if cached := self._cached_option_book_price(
                 account_id, symbol, side, buffer_pct,
             ):
                 return cached
-        depth = await self._depth(account_id, symbol)
+        depth = await self._depth(
+            account_id,
+            symbol,
+            stream_max_age=(
+                self.settings.option_exit_stream_bbo_max_age if closing else None
+            ),
+        )
         best = (depth.ask if side == Side.BUY else depth.bid) if depth else 0
         if best:
             book_name = "ask" if side == Side.BUY else "bid"
             basis = f"{book_name} {best:g}"
-            return option_limit_price(best, side, buffer_pct), basis
+            effective_buffer = (
+                option_exit_buffer_pct(
+                    depth,
+                    buffer_pct,
+                    self.settings.option_exit_spread_multiplier,
+                    self.settings.option_exit_max_buffer_pct,
+                )
+                if closing else buffer_pct
+            )
+            return OptionPrice(
+                limit_price=option_limit_price(best, side, effective_buffer),
+                basis=basis,
+                source=depth.source or "depth", buffer_pct=effective_buffer,
+                bid=depth.bid or None, ask=depth.ask or None, age_ms=depth.age_ms,
+                bid_quantity=depth.bid_quantity, ask_quantity=depth.ask_quantity,
+            )
         if use_cache:
             if streamed := self._cached_option_stream_price(account_id, symbol, side):
                 return streamed
         last = await self._quote(account_id, symbol)
         if last:
-            return option_limit_price(last, side, self.settings.option_ltp_buffer_pct), f"last {last:g}; no depth"
+            return OptionPrice(
+                limit_price=option_limit_price(
+                    last, side, self.settings.option_ltp_buffer_pct,
+                ),
+                basis=f"last {last:g}; no depth",
+                source="rest_ltp", buffer_pct=self.settings.option_ltp_buffer_pct,
+            )
         return None
 
     @staticmethod
-    def _is_closing_order(inst: RunningInstance, symbol: str, side: Side) -> bool:
-        """Whether this side reduces the instance's current position in the symbol."""
+    def _is_closing_order(
+        inst: RunningInstance, symbol: str, side: Side, quantity: int,
+    ) -> bool:
+        """Whether the whole order only reduces (never reverses) the current position."""
         position = inst.positions.get(symbol, 0)
-        return position > 0 if side == Side.SELL else position < 0
+        updated = position + (quantity if side == Side.BUY else -quantity)
+        return abs(updated) < abs(position) and updated * position >= 0
 
     async def _place(self, inst: RunningInstance, side: Side, quantity: int,
                      signal: StrategySignal, product: Product | None = None,
-                     option_price_guard: float | None = None) -> None:
+                     option_price_guard: float | None = None,
+                     force_closing: bool = False,
+                     closing: bool | None = None) -> None:
         service = self.service(inst.account_id)
         signal.broker = service.name
         order_type, limit_price = OrderType.MARKET, None
-        closing = self._is_closing_order(inst, signal.symbol, side)
+        if closing is None:
+            closing = force_closing or self._is_closing_order(
+                inst, signal.symbol, side, quantity,
+            )
+        if closing and inst.execution_trace is None:
+            # Strategies with an earlier durable decision start this themselves. This fallback
+            # covers clock/retry exits and every other strategy without bespoke instrumentation.
+            self.start_execution_trace(inst, phase="exit")
         option = bool(OPTION_SYMBOL.search(signal.symbol))
         if option:
+            self._mark_execution_stage(inst, "pricing_started")
             buffer_pct = (self.settings.option_exit_limit_buffer_pct if closing
                           else self.settings.option_limit_buffer_pct)
             if priced := await self._option_price(
@@ -1478,21 +3762,67 @@ class StrategyRunner:
                         inst.strategy and inst.strategy.low_latency_option_pricing
                     ),
                     prefer_depth=closing,
+                    closing=closing,
             ):
                 order_type = OrderType.LIMIT
-                limit_price, basis = priced
+                limit_price, basis = priced.limit_price, priced.basis
                 if option_price_guard is not None and not closing:
                     guard = option_guard_price(option_price_guard, side)
                     limit_price = (min(limit_price, guard) if side == Side.BUY
                                    else max(limit_price, guard))
                     basis += f"; protected at {guard:g}"
+                self._mark_execution_stage(inst, "pricing_resolved")
+                if inst.execution_trace is not None:
+                    inst.execution_trace.annotate_pricing(priced, initial=True)
+                    inst.execution_trace.values["initial_limit_price"] = limit_price
                 signal.message = f"Limit {limit_price:.2f} ({basis})"
             else:
+                self._mark_execution_stage(inst, "pricing_failed")
                 signal.outcome = "rejected"
                 signal.message = "No executable ask/bid depth or LTP; option order not sent"
                 return
 
+        prepared_key: tuple[int, str] | None = None
+
+        async def remember_prepared(prepared: PlaceOrder) -> None:
+            nonlocal prepared_key
+            if not prepared.client_order_id:
+                return
+            prepared_key = (inst.account_id, prepared.client_order_id)
+            pending = PendingSubmission(
+                instance_id=inst.id,
+                instance=inst,
+                symbol=prepared.symbol,
+                side=prepared.side,
+                quantity=prepared.quantity,
+                order_type=prepared.order_type,
+                limit_price=prepared.limit_price,
+                closing=closing,
+                option_price_guard=option_price_guard,
+                trace=inst.execution_trace,
+                request=prepared,
+                signal=signal,
+            )
+            self._pending_submissions[prepared_key] = pending
+            self._pending_submissions.move_to_end(prepared_key)
+            # Never evict unresolved ownership. Losing this client-id link can turn a late broker
+            # acceptance into an unowned order and allow a reversing duplicate after restart.
+            try:
+                await self._persist_submission_intent(
+                    signal, prepared.client_order_id, inst.execution_trace,
+                    closing=closing, account_id=inst.account_id,
+                )
+            except Exception as exc:
+                # The callback runs before BrokerService creates the physical placement task.
+                # If durability fails, remove the in-memory reservation and fail closed: no
+                # request has reached the broker, so this is a definite rejection, not unknown.
+                self._pending_submissions.pop(prepared_key, None)
+                raise OrderError(
+                    f"Could not durably record order intent; order was not sent ({exc})",
+                ) from exc
+
         self._mark_execution_stage(inst, "submit_started")
+        reconciled_from_socket = False
         try:
             order = await service.place_order(
                 PlaceOrder(
@@ -1500,36 +3830,105 @@ class StrategyRunner:
                     order_type=order_type, limit_price=limit_price, product=product,
                 ),
                 priority=closing,
+                on_prepared=remember_prepared,
             )
+        except asyncio.CancelledError:
+            # BrokerService shields the physical placement so cancellation of a worker/request
+            # cannot abandon a half-sent order. Preserve ownership for the result that can still
+            # arrive after this caller is gone; the pre-send signal row already holds the id.
+            pending = (
+                self._pending_submissions.get(prepared_key)
+                if prepared_key is not None else None
+            )
+            if pending is not None and pending.request.client_order_id:
+                pending.submission_unknown = True
+                pending.rest_error = "CancelledError: placement caller was cancelled in flight"
+                inst.unknown_submission_ids.add(pending.request.client_order_id)
+                if pending.trace is not None:
+                    pending.trace.values["rest_ack_error"] = pending.rest_error
+                    pending.trace.values[
+                        "unknown_client_order_id"
+                    ] = pending.request.client_order_id
+                if pending.latest_order is not None:
+                    self._finalize_unknown_submission(inst, pending, pending.latest_order)
+                    self._pending_submissions.pop(prepared_key, None)
+            raise
         except OrderError as e:
+            if prepared_key is not None:
+                self._pending_submissions.pop(prepared_key, None)
             self._mark_execution_stage(inst, "submission_failed")
             if inst.execution_trace is not None:
                 signal.timings = inst.execution_trace.snapshot()
             signal.outcome, signal.message = "rejected", str(e)
             return
         except Exception as e:
-            self._mark_execution_stage(inst, "submission_failed")
-            if inst.execution_trace is not None:
-                signal.timings = inst.execution_trace.snapshot()
-            signal.outcome, signal.message = "rejected", f"Broker error: {e}"
-            return
+            pending = (
+                self._pending_submissions.get(prepared_key)
+                if prepared_key is not None else None
+            )
+            if pending is not None and pending.latest_order is not None:
+                # The broker socket is stronger evidence than a lost HTTP response.  Continue
+                # with the accepted order and never submit it a second time.
+                order = pending.latest_order
+                reconciled_from_socket = True
+                pending.rest_error = f"{type(e).__name__}: {e}"
+                if prepared_key is not None:
+                    service.confirm_client_order_id(prepared_key[1])
+                if inst.execution_trace is not None:
+                    inst.execution_trace.values["rest_ack_error"] = pending.rest_error
+                    inst.execution_trace.mark(
+                        "submission_reconciled",
+                        at_ns=order.broker_update_ns,
+                        at=order.updated_at,
+                    )
+            else:
+                # The request may have reached FYERS.  Classifying this as a rejection would let
+                # the strategy send a reversing duplicate, so retain the client id and let only
+                # a matching socket/orderbook update resolve it.
+                self._mark_execution_stage(inst, "submission_outcome_unknown")
+                if pending is not None and pending.request.client_order_id:
+                    pending.submission_unknown = True
+                    pending.rest_error = f"{type(e).__name__}: {e}"
+                    inst.unknown_submission_ids.add(pending.request.client_order_id)
+                    if pending.trace is not None:
+                        pending.trace.values["rest_ack_error"] = pending.rest_error
+                        pending.trace.values[
+                            "unknown_client_order_id"
+                        ] = pending.request.client_order_id
+                if inst.execution_trace is not None:
+                    signal.timings = inst.execution_trace.snapshot()
+                client_note = (
+                    f" (client id {pending.request.client_order_id})" if pending is not None else ""
+                )
+                signal.outcome = "blocked"
+                signal.message = (
+                    "Broker acknowledgement was lost; submission is being reconciled without "
+                    f"resending{client_note}"
+                )
+                return
 
-        self._mark_execution_stage(
-            inst,
-            "broker_response_received",
-            at_ns=order.broker_response_ns,
-            at=order.broker_response_at,
-        )
+        if prepared_key is not None:
+            self._pending_submissions.pop(prepared_key, None)
+        if not reconciled_from_socket:
+            self._mark_execution_stage(
+                inst,
+                "broker_response_received",
+                at_ns=order.broker_response_ns,
+                at=order.broker_response_at,
+            )
         inst.orders_today += 1
         signal.order_id = order.id
         if inst.execution_trace is not None:
-            inst.execution_traces_by_order[order.id] = inst.execution_trace
+            inst.execution_traces_by_order.setdefault(order.id, inst.execution_trace)
             signal.timings = inst.execution_trace.snapshot()
         if order.status == OrderStatus.REJECTED:
             signal.outcome, signal.message = "rejected", order.reason
             return
         signal.outcome = "placed"
         self._order_owner[(inst.account_id, order.id)] = inst.id
+        self._order_instances[(inst.account_id, order.id)] = inst
+        self._order_symbols[(inst.account_id, order.id)] = order.symbol
+        self._order_closing[(inst.account_id, order.id)] = closing
         if order.status not in TERMINAL:
             inst.pending_order_ids.add(order.id)
             if order_type == OrderType.LIMIT:
@@ -1558,14 +3957,27 @@ class StrategyRunner:
         if option_price_guard is not None and not closing:
             guard = option_guard_price(option_price_guard, side)
             cap = min(cap, guard) if side == Side.BUY else max(cap, guard)
-        limit, checks, first_check = first_limit, 0, True
+        interval = (
+            cfg.option_exit_reprice_interval if closing else cfg.option_reprice_interval
+        )
+        limit, checks = first_limit, 0
+        next_check_delay = 0.0
+        modify_failure_delay = interval
+        last_failure_resync = float("-inf")
         while True:
-            if not first_check:
-                await asyncio.sleep(
-                    cfg.option_exit_reprice_interval if closing else cfg.option_reprice_interval)
-            first_check = False
-            if order_id not in inst.pending_order_ids or self.running.get(inst.id) is not inst:
-                return  # filled, cancelled or rejected; or the strategy stopped
+            if next_check_delay:
+                await asyncio.sleep(next_check_delay)
+            next_check_delay = interval
+            if order_id not in inst.pending_order_ids:
+                return  # filled, cancelled or rejected
+            if self.running.get(inst.id) is not inst and not closing:
+                # A late entry acknowledgement after manual stop must not leave a fresh exposure
+                # resting unmanaged. Protective exits, however, continue until they get flat.
+                if await self._cancel_unfilled(
+                    inst, order_id, "strategy stopped before entry order became terminal",
+                ):
+                    return
+                continue
             service = self.service(inst.account_id)
             if service is None or not service.connected:
                 continue
@@ -1575,43 +3987,114 @@ class StrategyRunner:
                               else cfg.option_limit_buffer_pct)
                 priced = await self._option_price(
                     inst.account_id, symbol, side, buffer_pct=buffer_pct,
-                    use_cache=True, prefer_depth=True,
+                    use_cache=True, prefer_depth=True, closing=closing,
                 )
-                target = priced[0] if priced else None
+                target = priced.limit_price if priced else None
                 if not closing:
                     if target is not None and option_price_guard is not None:
                         target = (min(target, guard) if side == Side.BUY
                                   else max(target, guard))
                     if checks > cfg.option_entry_max_reprices:
-                        await self._cancel_unfilled(inst, order_id, f"entry unfilled after {checks - 1} checks")
-                        return
+                        if await self._cancel_unfilled(
+                            inst, order_id, f"entry unfilled after {checks - 1} checks",
+                        ):
+                            return
+                        continue
                     if target is not None and sign * (target - cap) > 0:
-                        await self._cancel_unfilled(
+                        if await self._cancel_unfilled(
                             inst, order_id, f"entry would chase to {target:.2f}, past {cap:.2f} "
-                                            f"({cfg.option_entry_max_chase_pct:g}% from {first_limit:.2f})")
-                        return
+                                            f"({cfg.option_entry_max_chase_pct:g}% from {first_limit:.2f})",
+                        ):
+                            return
+                        continue
                 if target is None or sign * (target - limit) <= 0:
                     continue  # still priced to fill (or nothing to price from): give it time
+                trace = inst.execution_traces_by_order.get(order_id)
+                reprice_started_ns = monotonic_ns()
+                reprice_event = {
+                    "requested_at": utcnow().isoformat(),
+                    "old_limit": limit,
+                    "new_limit": target,
+                    "source": priced.source,
+                    "buffer_pct": round(priced.buffer_pct, 4),
+                }
+                if priced.bid is not None:
+                    reprice_event["bid"] = priced.bid
+                if priced.ask is not None:
+                    reprice_event["ask"] = priced.ask
+                if priced.age_ms is not None:
+                    reprice_event["bbo_age_ms"] = round(priced.age_ms, 3)
                 try:
                     order = await service.modify_order(order_id, target, priority=closing)
                 except Exception as e:  # e.g. the broker's limit on modifications per order
+                    if trace is not None:
+                        reprice_event["response_ms"] = round(
+                            (monotonic_ns() - reprice_started_ns) / 1_000_000, 3,
+                        )
+                        reprice_event["error"] = f"{type(e).__name__}: {e}"
+                        trace.add_reprice(reprice_event)
                     # A fill can win the race while the modify request is in flight. Pull the
-                    # terminal broker state before attempting a redundant cancel.
-                    await service.resync()
-                    if order_id in inst.pending_order_ids:
-                        await self._cancel_unfilled(inst, order_id, f"could not reprice ({e})")
-                    return  # an exit is sent again, fresh, by the strategy's own retry
+                    # terminal broker state before taking any further action.
+                    # A rejected modify action does not prove the original order is still open:
+                    # it may already have filled/cancelled while its socket event was missed.
+                    # Reconcile immediately on the first failure, then at most every two seconds
+                    # so deterministic rejections cannot double the API hammer.
+                    now = monotonic()
+                    if now - last_failure_resync >= 2.0:
+                        await service.resync()
+                        last_failure_resync = now
+                    authoritative = self._recent_orders.get((inst.account_id, order_id))
+                    if authoritative is not None and authoritative.limit_price is not None:
+                        # The broker may have applied the modification even though its HTTP reply
+                        # was lost. Continue from broker truth so a SELL exit is never moved back
+                        # up to the older, less-marketable price on the next check.
+                        limit = float(authoritative.limit_price)
+                        reprice_event["reconciled_limit"] = limit
+                    if order_id not in inst.pending_order_ids:
+                        # _apply_order deliberately defers persistence for terminal updates that
+                        # arrive inside this chase. Attach the failed reprice first, then persist.
+                        self._persist_fill_timing(inst, order_id)
+                        return
+                    if closing:
+                        # Never cancel the only protective exit because one modify timed out or
+                        # was rate-limited. It remains live at its previous price. Back off
+                        # repeated failures so one permanently rejected modify cannot consume
+                        # FYERS' order quota and starve other emergency exits.
+                        next_check_delay = modify_failure_delay
+                        modify_failure_delay = min(
+                            max(modify_failure_delay * 2, interval), 2.0,
+                        )
+                        log.warning(
+                            "Strategy %s: protective exit %s reprice failed; keeping it open "
+                            "and retrying in %.2fs",
+                            inst.id,
+                            order_id,
+                            next_check_delay,
+                        )
+                        continue
+                    if await self._cancel_unfilled(
+                        inst, order_id, f"could not reprice ({e})",
+                    ):
+                        return
+                    continue
+                if trace is not None:
+                    reprice_event["response_ms"] = round(
+                        (monotonic_ns() - reprice_started_ns) / 1_000_000, 3,
+                    )
+                    reprice_event["status"] = order.status.value
+                    trace.add_reprice(reprice_event)
                 log.info("Strategy %s: repriced %s order %s from %.2f to %.2f (%s)", inst.id,
-                         "exit" if closing else "entry", order_id, limit, target, priced[1])
+                         "exit" if closing else "entry", order_id, limit, target, priced.basis)
                 limit = target
+                modify_failure_delay = interval
                 self._apply_order(inst, order)  # it may have filled straight away
             except Exception:
                 log.exception("Strategy %s: repricing order %s failed; trying again", inst.id, order_id)
 
-    async def _cancel_unfilled(self, inst: RunningInstance, order_id: str, why: str) -> None:
-        """Cancel an order the instance gave up on. What filled before stays counted."""
+    async def _cancel_unfilled(self, inst: RunningInstance, order_id: str, why: str) -> bool:
+        """Cancel an order the instance gave up on; return whether it is now terminal."""
         if order_id not in inst.pending_order_ids:
-            return
+            return True
         try:
             order = await self.service(inst.account_id).cancel_order(order_id)
         except Exception as e:  # e.g. it filled just now: its update clears pending_order_id
@@ -1624,11 +4107,12 @@ class StrategyRunner:
                     inst.id,
                     order_id,
                 )
-                return
+                return True
             log.info("Strategy %s: could not cancel order %s (%s): %s", inst.id, order_id, why, e)
-            return
+            return False
         log.warning("Strategy %s: cancelled order %s: %s", inst.id, order_id, why)
         self._apply_order(inst, order)
+        return order_id not in inst.pending_order_ids
 
     async def _resume_pending_option_chase(self, inst: RunningInstance) -> None:
         """A deployment restart must not leave an open option limit order unmanaged."""
@@ -1644,7 +4128,8 @@ class StrategyRunner:
                     or not OPTION_SYMBOL.search(row.symbol) or row.limit_price is None):
                 continue
             side = Side(row.side)
-            closing = self._is_closing_order(inst, row.symbol, side)
+            closing = self._is_closing_order(inst, row.symbol, side, row.quantity)
+            self._order_closing[(inst.account_id, row.id)] = closing
             if not closing and not inst.strategy.resume_pending_option_entries:
                 log.warning(
                     "Strategy %s: pending option entry %s left to startup containment",
@@ -1658,6 +4143,94 @@ class StrategyRunner:
             log.info("Strategy %s: resumed repricing pending option order %s", inst.id, row.id)
 
     # ---------- persistence ----------
+
+    async def _persist_submission_intent(
+        self,
+        signal: StrategySignal,
+        client_order_id: str,
+        trace: ExecutionTrace | None,
+        *,
+        closing: bool | None = None,
+        account_id: int,
+    ) -> None:
+        """Commit the generated broker tag before the physical order request starts.
+
+        The signal row is a small outbox/ownership record. If the process dies after FYERS sees
+        the request but before Python receives its acknowledgement, startup can still reconcile
+        this exact client id and must never submit a duplicate. The temporary blocked state is
+        replaced on the same row once the broker outcome is known.
+        """
+        previous_outcome, previous_message = signal.outcome, signal.message
+        intent_timings = dict(signal.timings or {})
+        if trace is not None:
+            intent_timings.update(trace.snapshot())
+        intent_timings["unknown_client_order_id"] = client_order_id
+        intent_timings["submission_intent_at"] = utcnow().isoformat()
+        if closing is not None:
+            intent_timings["submission_closing"] = closing
+        signal.outcome = "blocked"
+        signal.message = "Order submission prepared; broker outcome pending"
+        signal.timings = intent_timings
+        try:
+            async with db.session() as s, s.begin():
+                if "submission_account_position_before" not in intent_timings:
+                    signed_position = (
+                        select(case(
+                            (TradePosition.direction == "LONG", TradePosition.quantity),
+                            else_=-TradePosition.quantity,
+                        ))
+                        .where(
+                            TradePosition.account_id == account_id,
+                            TradePosition.symbol == signal.symbol,
+                            TradePosition.status == "OPEN",
+                        )
+                        .scalar_subquery()
+                    )
+                    signed_strategy_fills = (
+                        select(func.coalesce(func.sum(case(
+                            (Fill.side == Side.BUY.value, Fill.quantity),
+                            else_=-Fill.quantity,
+                        )), 0))
+                        .select_from(Fill)
+                        .join(StrategySignal, StrategySignal.order_id == Fill.order_id)
+                        .join(
+                            StrategyInstance,
+                            StrategyInstance.id == StrategySignal.instance_id,
+                        )
+                        .where(
+                            Fill.account_id == account_id,
+                            StrategyInstance.account_id == account_id,
+                            Fill.symbol == signal.symbol,
+                        )
+                        .scalar_subquery()
+                    )
+                    baseline, fill_marker = (await s.execute(select(
+                        func.coalesce(signed_position, 0),
+                        signed_strategy_fills,
+                    ))).one()
+                    intent_timings["submission_account_position_before"] = int(baseline)
+                    intent_timings[
+                        "submission_strategy_signed_fills_before"
+                    ] = int(fill_marker)
+                    signal.timings = intent_timings
+                if trace is not None:
+                    # Later hot-path snapshots replace ``signal.timings``. Keep the durable
+                    # ownership/recovery fields inside the trace itself so those snapshots merge
+                    # rather than erase the exact client id, side classification and baselines.
+                    trace.values.update({
+                        key: value for key, value in intent_timings.items()
+                        if (
+                            key.startswith("submission_")
+                            or key.startswith("containment_")
+                            or key == "unknown_client_order_id"
+                        )
+                    })
+                s.add(signal)
+        finally:
+            # Keep the in-flight object ready for its definitive outcome. The committed row
+            # intentionally retains the blocked state until _record updates this same identity.
+            signal.outcome = previous_outcome
+            signal.message = previous_message
 
     async def _reconcile_broker_state(
         self, config: StrategyInstance, service: BrokerService,
@@ -1771,8 +4344,11 @@ class StrategyRunner:
         inst.config.strategy_state = checkpoint
 
     async def _record(self, signal: StrategySignal, account_id: int) -> None:
+        pre_persisted = signal.id is not None
         async with db.session() as s, s.begin():
             s.add(signal)
+        if pre_persisted or (signal.timings or {}).get("unknown_client_order_id"):
+            await self._refresh_durable_unknown_symbols()
         await self.accounts.publish(account_id, {"type": "strategy_signal", "signal": signal_dict(signal)})
 
     async def _set_status(self, instance_id: int, status: str, error: str | None) -> None:
@@ -1835,6 +4411,7 @@ class StrategyRunner:
                 last_fill = float(fill_price)
             if status not in {s.value for s in TERMINAL}:
                 self._order_owner[(config.account_id, order_id)] = config.id
+                self._order_symbols[(config.account_id, order_id)] = symbol
                 pending.add(order_id)
         positions = {symbol: quantity for symbol, quantity in positions.items() if quantity}
         return position, positions, filled, pending, last_fill, entry_fill_at

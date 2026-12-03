@@ -90,8 +90,11 @@ async def _services(app: FastAPI):
         raise
     yield
     await app.state.auto_login.stop()
-    await runner.shutdown()
+    # Stop new strategy work first, then close/drain broker sockets while the runner still keeps
+    # order ownership. Only then may it finish telemetry tasks and discard in-memory attribution.
+    await runner.quiesce()
     await accounts.stop_all()
+    await runner.shutdown()
     await db.close()
 
 

@@ -302,7 +302,7 @@ def options(deploy, monkeypatch):
     from app.brokers.base import Depth
     from app.brokers.paper import PaperBroker
 
-    async def depth(self, symbol):
+    async def depth(self, symbol, *, stream_max_age=None):
         price = self.prices[symbol]
         return Depth(bid=BOOK.get("bid", price), ask=BOOK.get("ask", price))
 
@@ -349,19 +349,40 @@ def test_strategy_basket_places_and_accounts_for_each_leg(options):
     assert not running.pending_order_ids
 
 
-@pytest.mark.parametrize(("side", "position", "closing"), [
-    ("SELL", 0, False),     # opening a short
-    ("SELL", -30, False),   # increasing a partially filled short
-    ("BUY", -30, True),     # covering a partially filled short
-    ("SELL", 30, True),     # closing a long hedge
-    ("BUY", 30, False),     # increasing a long hedge
+def test_live_basket_fails_closed_until_per_leg_async_ownership_is_available(
+        options, monkeypatch):
+    quiet, inst = options(max_position=65, max_order_qty=65)
+    service = runtime(quiet).service
+    monkeypatch.setattr(service, "name", "fyers")
+    before = len(service.broker.orders)
+    SCRIPT.append(("basket", [{
+        "side": "BUY", "quantity": 65, "symbol": OPT,
+        "product": Product.DELIVERY,
+    }], "live basket"))
+
+    tick(quiet)
+
+    [signal] = signals(quiet, inst["id"])
+    assert signal["outcome"] == "blocked"
+    assert "per-leg asynchronous broker ownership" in signal["message"]
+    assert len(service.broker.orders) == before
+
+
+@pytest.mark.parametrize(("side", "position", "quantity", "closing"), [
+    ("SELL", 0, 65, False),     # opening a short
+    ("SELL", -30, 65, False),   # increasing a partially filled short
+    ("BUY", -30, 30, True),     # covering a partially filled short
+    ("SELL", 30, 30, True),     # closing a long hedge
+    ("BUY", 30, 65, False),     # increasing a long hedge
+    ("BUY", -30, 65, False),    # reversing short to long, not merely closing
+    ("SELL", 30, 65, False),    # reversing long to short, not merely closing
 ])
 def test_restarted_option_chase_classifies_order_from_position(
-        options, monkeypatch, side, position, closing):
+        options, monkeypatch, side, position, quantity, closing):
     quiet, instance_record = options()
     limit = 1000 if side == "SELL" else 1  # deliberately leave the paper order open
     response = quiet.post("/api/accounts/1/orders", json={
-        "symbol": OPT, "side": side, "quantity": 65,
+        "symbol": OPT, "side": side, "quantity": quantity,
         "order_type": "LIMIT", "limit_price": limit,
     }, headers=AUTH)
     assert response.status_code == 201, response.text
@@ -475,10 +496,10 @@ def test_option_entry_and_exit_use_depth_priced_limits(options):
 
     assert option_orders(quiet) == [
         ("BUY", 201.0, "FILLED"),   # best ask 200 + 0.5%
-        ("SELL", 199.0, "FILLED"),  # protective exit: best bid 200 - 0.5%
+        ("SELL", 198.0, "FILLED"),  # protective exit: best bid 200 - 1%
     ]
     assert [s["message"] for s in reversed(signals(quiet, inst["id"]))] == [
-        "Limit 201.00 (ask 200)", "Limit 199.00 (bid 200)"]
+        "Limit 201.00 (ask 200)", "Limit 198.00 (bid 200)"]
     assert instance(quiet, inst["id"])["position"] == 0
 
 
@@ -495,7 +516,7 @@ def test_fresh_option_chain_book_skips_redundant_entry_depth_request(options, mo
         OptionGreeks(OPT, "CE", 25_000, date(2026, 12, 3), 0.5, bid=199, ask=200),
     ])
 
-    async def unexpected_depth(self, symbol):
+    async def unexpected_depth(self, symbol, *, stream_max_age=None):
         raise AssertionError("fresh option-chain ask should avoid a depth REST request")
 
     monkeypatch.setattr(PaperBroker, "get_depth", unexpected_depth)
@@ -518,7 +539,7 @@ def test_fresh_streamed_option_price_does_not_override_exit_best_bid(options, mo
     depth_calls = 0
     original_depth = PaperBroker.get_depth
 
-    async def counted_depth(self, symbol):
+    async def counted_depth(self, symbol, *, stream_max_age=None):
         nonlocal depth_calls
         depth_calls += 1
         return await original_depth(self, symbol)
@@ -532,8 +553,8 @@ def test_fresh_streamed_option_price_does_not_override_exit_best_bid(options, mo
     tick(quiet)
 
     assert depth_calls == 1
-    assert option_orders(quiet)[1] == ("SELL", 199.0, "FILLED")
-    assert signals(quiet, inst["id"])[0]["message"] == "Limit 199.00 (bid 200)"
+    assert option_orders(quiet)[1] == ("SELL", 198.0, "FILLED")
+    assert signals(quiet, inst["id"])[0]["message"] == "Limit 198.00 (bid 200)"
 
 
 def test_initial_exit_prefers_current_depth_over_fresh_option_chain_bid(options, monkeypatch):
@@ -562,8 +583,8 @@ def test_initial_exit_prefers_current_depth_over_fresh_option_chain_bid(options,
     SCRIPT.append(("sell", 1, "exit", OPT))
     tick(quiet)
 
-    assert option_orders(quiet)[1] == ("SELL", 199.0, "FILLED")
-    assert signals(quiet, inst["id"])[0]["message"] == "Limit 199.00 (bid 200)"
+    assert option_orders(quiet)[1] == ("SELL", 198.0, "FILLED")
+    assert signals(quiet, inst["id"])[0]["message"] == "Limit 198.00 (bid 200)"
 
 
 def test_fresh_streamed_option_price_does_not_override_entry_best_ask(options, monkeypatch):
@@ -599,11 +620,11 @@ def test_low_latency_entry_prefers_websocket_bbo_over_option_chain(options, monk
         OptionGreeks(OPT, "CE", 25_000, date(2026, 12, 3), 0.5, bid=199, ask=200),
     ])
 
-    async def stream_depth(symbol):
+    async def stream_depth(symbol, *, max_age=None):
         assert symbol == OPT
         return Depth(bid=149.0, ask=150.0)
 
-    async def unexpected_depth(symbol):
+    async def unexpected_depth(symbol, *, stream_max_age=None):
         raise AssertionError("fresh WebSocket BBO must avoid REST depth")
 
     monkeypatch.setattr(broker, "get_stream_depth", stream_depth)
@@ -631,7 +652,31 @@ def test_entry_execution_timings_are_persisted_after_submission(options):
     assert timing["tick_to_trigger_detected_ms"] >= 0
     assert timing["tick_to_submit_started_ms"] >= timing["tick_to_trigger_detected_ms"]
     assert timing["tick_to_broker_response_received_ms"] >= timing["tick_to_submit_started_ms"]
-    assert timing["tick_to_fill_received_ms"] >= timing["tick_to_broker_response_received_ms"]
+    # An order-socket fill may legitimately beat the synchronous REST acknowledgement.
+    assert timing["tick_to_fill_received_ms"] >= timing["tick_to_submit_started_ms"]
+    assert timing["unknown_client_order_id"]
+    assert timing["submission_closing"] is False
+    assert timing["submission_account_position_before"] == 0
+    assert timing["submission_strategy_signed_fills_before"] == 0
+
+
+def test_discard_execution_trace_is_phase_guarded_and_unsubmitted_only(options):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+
+    runner.start_execution_trace(running, phase="exit")
+    trace = running.execution_trace
+    assert not runner.discard_execution_trace(running, phase="entry")
+    assert running.execution_trace is trace
+
+    running.execution_traces_by_order["submitted"] = trace
+    assert not runner.discard_execution_trace(running, phase="exit")
+    assert running.execution_trace is trace
+
+    running.execution_traces_by_order.clear()
+    assert runner.discard_execution_trace(running, phase="exit")
+    assert running.execution_trace is None
 
 
 def test_fresh_streamed_ltp_is_used_only_when_exit_bid_is_unavailable(options, monkeypatch):
@@ -732,7 +777,7 @@ def test_option_entry_price_guard_clamps_order_and_chase(options):
 def test_without_depth_option_orders_use_ltp_for_a_protected_limit(options, monkeypatch):
     from app.brokers.paper import PaperBroker
 
-    async def no_depth(self, symbol):
+    async def no_depth(self, symbol, *, stream_max_age=None):
         return None
 
     monkeypatch.setattr(PaperBroker, "get_depth", no_depth)
@@ -752,7 +797,7 @@ def test_without_bid_option_exit_uses_ltp_limit(options, monkeypatch):
     SCRIPT.append(("buy", None, "entry", OPT))
     tick(quiet)
 
-    async def no_depth(self, symbol):
+    async def no_depth(self, symbol, *, stream_max_age=None):
         return None
 
     monkeypatch.setattr(PaperBroker, "get_depth", no_depth)
@@ -787,7 +832,7 @@ def test_option_entry_reprices_immediately_before_first_interval(options, monkey
 
     calls = 0
 
-    async def moving_depth(self, symbol):
+    async def moving_depth(self, symbol, *, stream_max_age=None):
         nonlocal calls
         calls += 1
         return Depth(bid=190.0, ask=190.0 if calls == 1 else 199.0)
@@ -837,7 +882,7 @@ def test_immediate_exit_reprice_uses_stream_only_after_bid_is_missing(options, m
     run(quiet, runner.on_tick, ACCOUNT, OPT, 200.0)
     depth_calls = 0
 
-    async def moving_depth(self, symbol):
+    async def moving_depth(self, symbol, *, stream_max_age=None):
         nonlocal depth_calls
         depth_calls += 1
         # The initial exit is patient at the current bid. The immediate chase then sees
@@ -937,8 +982,1881 @@ def test_option_exit_uses_bid_without_ltp_override(options):
     tick(quiet)
     BOOK["bid"] = 260.0
     tick(quiet)
-    assert option_orders(quiet)[1] == ("SELL", 258.7, "OPEN")
-    assert signals(quiet, inst["id"])[0]["message"] == "Limit 258.70 (bid 260)"
+    assert option_orders(quiet)[1] == ("SELL", 257.4, "OPEN")
+    assert signals(quiet, inst["id"])[0]["message"] == "Limit 257.40 (bid 260)"
+
+
+def test_exit_open_socket_update_is_owned_before_rest_response(options, monkeypatch):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    calls = []
+    release = asyncio.Event()
+
+    async def held_chase(*args):
+        calls.append(args)
+        await release.wait()
+
+    monkeypatch.setattr(runner, "_chase", held_chase)
+    SCRIPT.append(("buy", None, "entry", OPT))
+    tick(quiet)
+    BOOK["bid"] = 260.0  # sell limit remains above paper LTP, so its early update is OPEN
+    SCRIPT.append(("sell", 1, "exit", OPT))
+    tick(quiet)
+    wait(quiet, 0.01)
+
+    exit_signal = signals(quiet, inst["id"])[0]
+    timings = exit_signal["timings"]
+    assert len(calls) == 1
+    assert running.pending_order_id == exit_signal["order_id"]
+    assert runner._order_owner[(ACCOUNT, exit_signal["order_id"])] == inst["id"]
+    assert timings["phase"] == "exit"
+    assert timings["decision_to_open_received_ms"] <= timings[
+        "decision_to_broker_response_received_ms"
+    ]
+    assert not runner._pending_submissions
+
+    release.set()
+    wait(quiet, 0.01)
+    run(quiet, runtime(quiet).service.cancel_order, exit_signal["order_id"])
+
+
+def test_early_open_survives_lost_rest_reply_without_duplicate_exit(options, monkeypatch):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    broker = runtime(quiet).service.broker
+    release = asyncio.Event()
+    placements = []
+
+    async def held_chase(*_args):
+        await release.wait()
+
+    monkeypatch.setattr(runner, "_chase", held_chase)
+    SCRIPT.append(("buy", None, "entry", OPT))
+    tick(quiet)
+
+    async def open_then_lose_reply(req):
+        placements.append(req.client_order_id)
+        await runner.on_order(ACCOUNT, Order(
+            id="early-open-lost-reply",
+            client_order_id=req.client_order_id,
+            symbol=req.symbol,
+            side=req.side,
+            quantity=req.quantity,
+            order_type=req.order_type,
+            limit_price=req.limit_price,
+            status=OrderStatus.OPEN,
+        ))
+        raise ConnectionError("REST reply lost after broker accepted the order")
+
+    monkeypatch.setattr(broker, "place_order", open_then_lose_reply)
+    SCRIPT.append(("sell", 1, "first exit", OPT))
+    tick(quiet)
+    first = signals(quiet, inst["id"])[0]
+    assert placements, first
+
+    # A strategy retry must remain blocked by the accepted order, never submit a fresh client id.
+    SCRIPT.append(("sell", 1, "duplicate exit", OPT))
+    tick(quiet)
+    second = signals(quiet, inst["id"])[0]
+
+    release.set()
+    run(quiet, runner.on_order, ACCOUNT, Order(
+        id="early-open-lost-reply",
+        client_order_id=placements[0],
+        symbol=OPT,
+        side=Side.SELL,
+        quantity=1,
+        order_type=OrderType.LIMIT,
+        limit_price=198.0,
+        status=OrderStatus.CANCELLED,
+    ))
+    wait(quiet, 0.01)
+
+    assert first["outcome"] == "placed"
+    assert first["order_id"] == "early-open-lost-reply"
+    assert second["outcome"] == "blocked"
+    assert len(placements) == 1
+    assert "early-open-lost-reply" not in running.pending_order_ids
+
+
+def test_mismatched_early_client_tag_never_binds_to_strategy(options, monkeypatch):
+    from app.brokers import OrderError
+
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    broker = runtime(quiet).service.broker
+
+    async def mismatched_then_reject(req):
+        await runner.on_order(ACCOUNT, Order(
+            id="mismatched-client-tag",
+            client_order_id=req.client_order_id,
+            symbol="NSE:NIFTY26N0426000CE",
+            side=req.side,
+            quantity=req.quantity,
+            order_type=req.order_type,
+            limit_price=req.limit_price,
+            status=OrderStatus.OPEN,
+        ))
+        raise OrderError("expected test rejection")
+
+    monkeypatch.setattr(broker, "place_order", mismatched_then_reject)
+    SCRIPT.append(("buy", None, "entry", OPT))
+    tick(quiet)
+
+    signal = signals(quiet, inst["id"])[0]
+    assert signal["outcome"] == "rejected"
+    assert (ACCOUNT, "mismatched-client-tag") not in runner._order_owner
+    assert "mismatched-client-tag" not in running.pending_order_ids
+    assert (ACCOUNT, "mismatched-client-tag") not in runner._chase_by_order
+    assert not runner._pending_submissions
+
+
+def test_transient_exit_reprice_failure_keeps_protective_order(options, monkeypatch):
+    from app.brokers import OrderError
+
+    quiet, inst = options()
+    SCRIPT.append(("buy", None, "entry", OPT))
+    tick(quiet)
+
+    service = runtime(quiet).service
+    original_modify = service.modify_order
+    calls = 0
+
+    async def flaky_modify(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OrderError("order is still settling at broker")
+        return await original_modify(*args, **kwargs)
+
+    monkeypatch.setattr(service, "modify_order", flaky_modify)
+    BOOK["bid"] = 260.0
+    SCRIPT.append(("sell", 1, "protective exit", OPT))
+    tick(quiet)
+    BOOK["bid"] = 200.0
+    wait(quiet, 0.25)
+
+    assert calls >= 2, (
+        signals(quiet, inst["id"]), option_orders(quiet),
+        quiet.app.state.strategy_runner.running[inst["id"]].pending_order_ids,
+    )
+    assert option_orders(quiet)[1] == ("SELL", 198.0, "FILLED")
+    assert instance(quiet, inst["id"])["position"] == 0
+
+
+def test_permanent_exit_modify_rejection_backs_off_without_resync_hammer(options, monkeypatch):
+    from app.brokers import OrderError
+
+    quiet, inst = options()
+    SCRIPT.append(("buy", None, "entry", OPT))
+    tick(quiet)
+
+    service = runtime(quiet).service
+    modify_calls = 0
+    resync_calls = 0
+
+    async def reject_modify(*_args, **_kwargs):
+        nonlocal modify_calls
+        modify_calls += 1
+        raise OrderError("maximum allowed order modifications exceeded")
+
+    async def count_resync():
+        nonlocal resync_calls
+        resync_calls += 1
+        return 0
+
+    monkeypatch.setattr(service, "modify_order", reject_modify)
+    monkeypatch.setattr(service, "resync", count_resync)
+    BOOK["bid"] = 260.0
+    SCRIPT.append(("sell", 1, "protective exit", OPT))
+    tick(quiet)
+    BOOK["bid"] = 200.0
+    wait(quiet, 0.18)
+
+    # A fixed 20 ms retry would make about nine modify + orderbook calls here. Consecutive
+    # deterministic failures instead back off (20, 40, 80, 160 ms). The first failure resyncs
+    # once in case the original order filled/cancelled; later failures do not hammer orderbook.
+    assert 2 <= modify_calls <= 4
+    assert resync_calls == 1
+    assert option_orders(quiet)[1][2] == "OPEN"
+    assert quiet.app.state.strategy_runner.running[inst["id"]].pending_order_ids
+
+
+def test_early_fill_before_rest_response_is_applied_exactly_once(options, monkeypatch):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    broker = runtime(quiet).service.broker
+
+    async def fill_then_stale_open(req):
+        filled = Order(
+            id="early-fill-before-rest",
+            client_order_id=req.client_order_id,
+            symbol=req.symbol,
+            side=req.side,
+            quantity=req.quantity,
+            order_type=req.order_type,
+            limit_price=req.limit_price,
+            status=OrderStatus.FILLED,
+            filled_quantity=req.quantity,
+            filled_price=200.0,
+        )
+        await runner.on_order(ACCOUNT, filled)
+        return filled.model_copy(update={
+            "status": OrderStatus.OPEN,
+            "filled_quantity": 0,
+            "filled_price": None,
+        })
+
+    monkeypatch.setattr(broker, "place_order", fill_then_stale_open)
+    SCRIPT.append(("buy", None, "entry", OPT))
+    tick(quiet)
+    wait(quiet, 0.01)
+
+    signal = signals(quiet, inst["id"])[0]
+    assert signal["outcome"] == "placed", signal
+    assert signal["order_id"] == "early-fill-before-rest"
+    assert running.position == 1
+    assert running.positions == {OPT: 1}
+    assert running.filled["early-fill-before-rest"] == 1
+    assert "early-fill-before-rest" not in running.pending_order_ids
+    assert (ACCOUNT, "early-fill-before-rest") not in runner._chase_by_order
+
+
+def test_late_socket_fill_resolves_unknown_submission_without_resending(options, monkeypatch):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    service = runtime(quiet).service
+    broker = service.broker
+    placements = []
+
+    async def lose_reply_before_socket(req):
+        placements.append(req.client_order_id)
+        raise ConnectionError("REST reply lost before the first socket update")
+
+    monkeypatch.setattr(broker, "place_order", lose_reply_before_socket)
+    SCRIPT.append(("buy", None, "unknown entry", OPT))
+    tick(quiet)
+
+    first = signals(quiet, inst["id"])[0]
+    client_order_id = placements[0]
+    assert first["outcome"] == "blocked"
+    assert first["order_id"] is None
+    assert running.orders_today == 0
+    assert running.unknown_submission_ids == {client_order_id}
+    assert client_order_id in service._unknown_outcome
+
+    # A strategy retry while the outcome is unknown must not create another physical order.
+    SCRIPT.append(("buy", None, "retry unknown entry", OPT))
+    tick(quiet)
+    retry = signals(quiet, inst["id"])[0]
+    assert retry["outcome"] == "blocked"
+    assert "being reconciled" in retry["message"]
+    assert placements == [client_order_id]
+
+    filled = Order(
+        id="late-fill-after-lost-reply",
+        client_order_id=client_order_id,
+        symbol=OPT,
+        side=Side.BUY,
+        quantity=1,
+        order_type=OrderType.LIMIT,
+        limit_price=201.0,
+        status=OrderStatus.FILLED,
+        filled_quantity=1,
+        filled_price=200.0,
+    )
+    run(quiet, runner.on_order, ACCOUNT, filled)
+    wait(quiet, 0.1)
+
+    resolved = next(
+        signal for signal in signals(quiet, inst["id"]) if signal["id"] == first["id"]
+    )
+    assert resolved["outcome"] == "placed"
+    assert resolved["order_id"] == filled.id
+    assert not running.unknown_submission_ids
+    assert client_order_id not in service._unknown_outcome
+    assert not runner._pending_submissions
+    assert running.orders_today == 1
+    assert runner._order_owner[(ACCOUNT, filled.id)] == inst["id"]
+    assert running.position == 1
+    assert running.positions == {OPT: 1}
+    assert running.filled == {filled.id: 1}
+    assert placements == [client_order_id]
+
+
+def test_client_order_intent_is_durable_before_physical_send(options, monkeypatch):
+    """Even cancellation/process death after dispatch must leave a restart-stable broker tag."""
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    broker = runtime(quiet).service.broker
+    placements = []
+
+    async def die_in_flight(req):
+        placements.append(req.client_order_id)
+        # BaseException deliberately bypasses the normal unknown-response catch, approximating
+        # a task/process disappearing while the broker request is in flight.
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(broker, "place_order", die_in_flight)
+
+    async def interrupted_request():
+        with pytest.raises(asyncio.CancelledError):
+            await runner.request(
+                running, Side.BUY, 1, "crash-window entry", symbol=OPT,
+            )
+
+    run(quiet, interrupted_request)
+
+    recorded = signals(quiet, inst["id"])
+    assert len(recorded) == 1
+    assert recorded[0]["outcome"] == "blocked"
+    assert recorded[0]["order_id"] is None
+    assert recorded[0]["timings"]["unknown_client_order_id"] == placements[0]
+    assert recorded[0]["timings"]["submission_intent_at"]
+    assert next(iter(runner._pending_submissions))[1] == placements[0]
+
+    run(quiet, runner.on_order, ACCOUNT, Order(
+        id="cancelled-intent-cleanup",
+        client_order_id=placements[0],
+        symbol=OPT,
+        side=Side.BUY,
+        quantity=1,
+        order_type=OrderType.LIMIT,
+        limit_price=201.0,
+        status=OrderStatus.REJECTED,
+        reason="test cleanup rejection",
+    ))
+
+
+def test_cancelled_placement_caller_still_owns_late_shielded_broker_result(options, monkeypatch):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    broker = runtime(quiet).service.broker
+    started = asyncio.Event()
+    release = asyncio.Event()
+    placements = []
+
+    async def delayed_fill(req):
+        placements.append(req.client_order_id)
+        started.set()
+        await release.wait()
+        filled = Order(
+            id="shielded-fill-after-caller-cancel",
+            client_order_id=req.client_order_id,
+            symbol=req.symbol,
+            side=req.side,
+            quantity=req.quantity,
+            order_type=req.order_type,
+            limit_price=req.limit_price,
+            status=OrderStatus.FILLED,
+            filled_quantity=req.quantity,
+            filled_price=200.0,
+        )
+        await runner.on_order(ACCOUNT, filled)
+        return filled
+
+    monkeypatch.setattr(broker, "place_order", delayed_fill)
+
+    async def cancel_caller_not_send():
+        caller = asyncio.create_task(runner.request(
+            running, Side.BUY, 1, "cancelled caller", symbol=OPT,
+        ))
+        await started.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        pending = next(iter(runner._pending_submissions.values()))
+        assert pending.submission_unknown is True
+        assert running.unknown_submission_ids == {placements[0]}
+        release.set()
+        await asyncio.sleep(0.15)
+
+    run(quiet, cancel_caller_not_send)
+
+    recorded = signals(quiet, inst["id"])
+    assert len(recorded) == 1
+    assert recorded[0]["outcome"] == "placed"
+    assert recorded[0]["order_id"] == "shielded-fill-after-caller-cancel"
+    assert not runner._pending_submissions
+    assert not running.unknown_submission_ids
+    assert running.position == 1
+    assert running.filled == {"shielded-fill-after-caller-cancel": 1}
+
+
+def test_manual_stop_cannot_restart_while_submission_is_unknown(options, monkeypatch):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    broker = runtime(quiet).service.broker
+    placements = []
+
+    async def lose_reply_before_socket(req):
+        placements.append(req.client_order_id)
+        raise ConnectionError("REST reply lost before the first socket update")
+
+    monkeypatch.setattr(broker, "place_order", lose_reply_before_socket)
+    SCRIPT.append(("buy", None, "unknown entry", OPT))
+    tick(quiet)
+
+    client_order_id = placements[0]
+    assert running.unknown_submission_ids == {client_order_id}
+    assert next(iter(runner._pending_submissions.values())).instance is running
+
+    stopped = quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
+    assert stopped.status_code == 200
+    assert stopped.json()["status"] == "stopped"
+    assert inst["id"] not in runner.running
+    assert next(iter(runner._pending_submissions.values())).instance is running
+
+    restarted = quiet.post(f"/api/strategies/{inst['id']}/start", headers=AUTH)
+    assert restarted.status_code == 409
+    assert "still being reconciled" in restarted.json()["detail"]
+    assert placements == [client_order_id]
+
+    run(quiet, runner.on_order, ACCOUNT, Order(
+        id="manual-stop-unknown-cleanup",
+        client_order_id=client_order_id,
+        symbol=OPT,
+        side=Side.BUY,
+        quantity=1,
+        order_type=OrderType.LIMIT,
+        limit_price=201.0,
+        status=OrderStatus.REJECTED,
+        reason="test cleanup rejection",
+    ))
+
+
+def test_stopped_unknown_fill_is_recovered_and_contained_without_resuming_strategy(
+        options, monkeypatch):
+    from app.orders.schemas import Position
+
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    service = runtime(quiet).service
+    broker = service.broker
+    placements = []
+
+    async def lose_reply(req):
+        placements.append(req.client_order_id)
+        raise ConnectionError("placement acknowledgement lost")
+
+    monkeypatch.setattr(broker, "place_order", lose_reply)
+    SCRIPT.append(("buy", None, "unknown entry before stop", OPT))
+    tick(quiet)
+    client_order_id = placements[0]
+    stopped = quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
+    assert stopped.status_code == 200
+
+    # Approximate a process restart: in-memory ownership is gone, while broker/orderbook truth
+    # shows that the stopped strategy's unknown entry actually filled.
+    runner._pending_submissions.clear()
+    running.unknown_submission_ids.clear()
+    filled = Order(
+        id="stopped-unknown-recovered-fill",
+        client_order_id=client_order_id,
+        symbol=OPT,
+        side=Side.BUY,
+        quantity=1,
+        order_type=OrderType.LIMIT,
+        limit_price=201.0,
+        status=OrderStatus.FILLED,
+        filled_quantity=1,
+        filled_price=200.0,
+    )
+    broker.orders[filled.id] = filled
+    broker.positions[OPT] = Position(symbol=OPT, quantity=1, avg_price=200.0)
+    run(quiet, service.resync)
+
+    monkeypatch.setattr(broker, "place_order", type(broker).place_order.__get__(broker))
+    run(quiet, runner._recover_stopped_unknown_submissions)
+
+    recorded = signals(quiet, inst["id"])
+    original = next(signal for signal in recorded if signal["reason"] == "unknown entry before stop")
+    containment = next(
+        signal for signal in recorded
+        if signal["reason"] == "Contain stopped entry fill recovered after restart"
+    )
+    assert original["outcome"] == "placed"
+    assert original["order_id"] == filled.id
+    assert containment["outcome"] == "placed"
+    assert containment["side"] == "SELL" and containment["quantity"] == 1
+    assert OPT not in broker.positions
+    assert inst["id"] not in runner.running
+
+
+def test_stopped_recovery_reprices_open_containment_and_replaces_partial_terminal_residual(
+        options, monkeypatch):
+    from app.orders.schemas import Position
+
+    quiet, inst = options(max_position=2, max_order_qty=2)
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    service = runtime(quiet).service
+    broker = service.broker
+    original_place = broker.place_order
+    requests = []
+
+    async def lose_entry_ack(req):
+        requests.append(req)
+        raise ConnectionError("entry acknowledgement lost")
+
+    monkeypatch.setattr(broker, "place_order", lose_entry_ack)
+    SCRIPT.append(("buy", 2, "unknown two-lot entry", OPT))
+    tick(quiet)
+    client_order_id = requests[0].client_order_id
+    quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
+    runner._pending_submissions.clear()
+    running.unknown_submission_ids.clear()
+
+    entry = Order(
+        id="recovered-two-lot-entry",
+        client_order_id=client_order_id,
+        symbol=OPT,
+        side=Side.BUY,
+        quantity=2,
+        order_type=OrderType.LIMIT,
+        limit_price=201.0,
+        status=OrderStatus.FILLED,
+        filled_quantity=2,
+        filled_price=200.0,
+    )
+    broker.orders[entry.id] = entry
+    broker.positions[OPT] = Position(symbol=OPT, quantity=2, avg_price=200.0)
+    run(quiet, service.resync)
+    monkeypatch.setattr(broker, "place_order", original_place)
+
+    # First recovery close is deliberately non-marketable and must remain durable/managed rather
+    # than being treated as complete merely because the broker accepted it OPEN.
+    BOOK["bid"] = 260.0
+    run(quiet, runner._recover_stopped_unknown_submissions)
+    first_pass = signals(quiet, inst["id"])
+    parent = next(signal for signal in first_pass if signal["reason"] == "unknown two-lot entry")
+    children = [
+        signal for signal in first_pass
+        if signal["reason"] == "Contain stopped entry fill recovered after restart"
+    ]
+    assert parent["outcome"] == "blocked"
+    assert len(children) == 1 and children[0]["outcome"] == "blocked"
+    first_close = broker.orders[children[0]["order_id"]]
+    assert first_close.status == OrderStatus.OPEN
+    assert (ACCOUNT, OPT) in runner._recovery_submission_symbols
+    assert "Stopped-order recovery owns" in runner._check(
+        running, Side.SELL, 1, OPT, force_closing=True,
+    )
+    BOOK["bid"] = 250.0
+    wait(quiet, 0.08)
+    assert (first_close.limit_price, first_close.status) == (247.5, OrderStatus.OPEN)
+
+    # It then terminates after filling only one. Recovery must send exactly the residual one,
+    # never mark the parent safe and never duplicate the original two-lot close.
+    first_close.status = OrderStatus.CANCELLED
+    first_close.filled_quantity = 1
+    first_close.filled_price = 200.0
+    broker.positions[OPT].quantity = 1
+    BOOK["bid"] = 200.0
+    for _ in range(40):
+        if (ACCOUNT, OPT) not in runner._recovery_submission_symbols:
+            break
+        wait(quiet, 0.1)
+
+    final = signals(quiet, inst["id"])
+    parent = next(signal for signal in final if signal["reason"] == "unknown two-lot entry")
+    children = [
+        signal for signal in final
+        if signal["reason"] == "Contain stopped entry fill recovered after restart"
+    ]
+    assert parent["outcome"] == "placed"
+    assert len(children) == 2
+    assert sorted((child["quantity"], child["outcome"]) for child in children) == [
+        (1, "placed"), (2, "rejected"),
+    ]
+    assert OPT not in broker.positions
+    assert not runner._recovery_chase_by_order
+    assert (ACCOUNT, OPT) not in runner._recovery_submission_symbols
+
+
+def test_stopped_recovery_does_not_overclose_durable_presubmit_baseline(
+        options, monkeypatch):
+    quiet, inst = options(max_position=3, max_order_qty=3)
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    service = runtime(quiet).service
+    broker = service.broker
+    original_place = broker.place_order
+    requests = []
+
+    SCRIPT.append(("buy", 2, "durable baseline long", OPT))
+    tick(quiet)
+    assert broker.positions[OPT].quantity == 2
+
+    async def lose_entry_ack(req):
+        requests.append(req)
+        raise ConnectionError("entry acknowledgement lost")
+
+    monkeypatch.setattr(broker, "place_order", lose_entry_ack)
+    SCRIPT.append(("buy", 1, "unknown add after baseline", OPT))
+    tick(quiet)
+    unknown_signal = signals(quiet, inst["id"])[0]
+    assert unknown_signal["timings"]["submission_account_position_before"] == 2
+    assert unknown_signal["timings"]["submission_strategy_signed_fills_before"] == 2
+    client_order_id = requests[0].client_order_id
+    quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
+    runner._pending_submissions.clear()
+    running.unknown_submission_ids.clear()
+
+    # The unknown BUY filled, but a manual/broker SELL already removed exactly that extra unit
+    # while the process was down. Broker net is back at the durable baseline, so auto-recovery
+    # must not sell another unit and reduce the original long.
+    filled = Order(
+        id="unknown-add-manually-squared-off",
+        client_order_id=client_order_id,
+        symbol=OPT,
+        side=Side.BUY,
+        quantity=1,
+        order_type=OrderType.LIMIT,
+        limit_price=201.0,
+        status=OrderStatus.FILLED,
+        filled_quantity=1,
+        filled_price=200.0,
+    )
+    broker.orders[filled.id] = filled
+    broker.positions[OPT].quantity = 2
+    run(quiet, service.resync)
+    monkeypatch.setattr(broker, "place_order", original_place)
+    before = len(broker.orders)
+    run(quiet, runner._recover_stopped_unknown_submissions)
+
+    assert len(broker.orders) == before
+    assert broker.positions[OPT].quantity == 2
+    recovered = next(
+        signal for signal in signals(quiet, inst["id"])
+        if signal["reason"] == "unknown add after baseline"
+    )
+    assert recovered["outcome"] == "placed"
+    assert not any(
+        signal["reason"] == "Contain stopped entry fill recovered after restart"
+        for signal in signals(quiet, inst["id"])
+    )
+
+
+def test_stopped_recovery_passes_are_serialized(options, monkeypatch):
+    quiet, _ = options()
+    runner = quiet.app.state.strategy_runner
+    active = 0
+    maximum = 0
+    calls = 0
+
+    async def held_recovery():
+        nonlocal active, maximum, calls
+        calls += 1
+        active += 1
+        maximum = max(maximum, active)
+        await asyncio.sleep(0.03)
+        active -= 1
+
+    monkeypatch.setattr(runner, "_recover_stopped_unknown_submissions_locked", held_recovery)
+
+    async def concurrent_passes():
+        await asyncio.gather(
+            runner._recover_stopped_unknown_submissions(),
+            runner._recover_stopped_unknown_submissions(),
+        )
+
+    run(quiet, concurrent_passes)
+    assert calls == 2
+    assert maximum == 1
+
+
+def test_stopped_recovery_retries_transient_broker_uncertainty(options, monkeypatch):
+    quiet, _ = options()
+    runner = quiet.app.state.strategy_runner
+    calls = 0
+    retried = asyncio.Event()
+
+    async def transient_then_clear():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("temporary recovery database failure")
+        if calls == 2:
+            retried.set()
+
+    monkeypatch.setattr(
+        runner, "_recover_stopped_unknown_submissions_locked", transient_then_clear,
+    )
+    runner._recovery_submission_symbols.add((ACCOUNT, OPT))
+
+    async def recover_and_wait():
+        with pytest.raises(RuntimeError, match="temporary recovery"):
+            await runner._recover_stopped_unknown_submissions()
+        assert (ACCOUNT, OPT) in runner._recovery_submission_symbols
+        await asyncio.wait_for(retried.wait(), timeout=1)
+        task = runner._stopped_recovery_retry_task
+        if task is not None:
+            await task
+
+    run(quiet, recover_and_wait)
+    assert calls == 2
+    assert runner._stopped_recovery_retry_task is None
+    assert (ACCOUNT, OPT) not in runner._recovery_submission_symbols
+
+
+def test_multiple_ambiguous_same_symbol_roots_fail_closed_for_manual_reconciliation(
+        options, monkeypatch):
+    from app.core import db
+    from app.orders.schemas import Position
+    from app.strategies.models import StrategySignal
+
+    quiet, inst = options(max_position=2, max_order_qty=2)
+    runner = quiet.app.state.strategy_runner
+    service = runtime(quiet).service
+    broker = service.broker
+    requests = []
+
+    async def lose_ack(req):
+        requests.append(req)
+        raise ConnectionError("first acknowledgement lost")
+
+    monkeypatch.setattr(broker, "place_order", lose_ack)
+    SCRIPT.append(("buy", 1, "first ambiguous root", OPT))
+    tick(quiet)
+    quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
+    runner._pending_submissions.clear()
+
+    first = Order(
+        id="first-ambiguous-open-entry",
+        client_order_id=requests[0].client_order_id,
+        symbol=OPT,
+        side=Side.BUY,
+        quantity=1,
+        order_type=OrderType.LIMIT,
+        limit_price=201.0,
+        status=OrderStatus.OPEN,
+    )
+    second = Order(
+        id="second-ambiguous-partial-entry",
+        client_order_id="second-ambiguous-client-id",
+        symbol=OPT,
+        side=Side.BUY,
+        quantity=2,
+        order_type=OrderType.LIMIT,
+        limit_price=201.0,
+        status=OrderStatus.OPEN,
+        filled_quantity=1,
+        filled_price=200.0,
+    )
+    broker.orders[first.id] = first
+    broker.orders[second.id] = second
+    broker.positions[OPT] = Position(symbol=OPT, quantity=1, avg_price=200.0)
+    # Make both accepted orders durable. The second signal deliberately remains ``placed`` so
+    # multi-root detection must include fresh DB-open rows, not only blocked acknowledgements.
+    run(quiet, service.resync)
+
+    async def add_second_root():
+        async with db.session() as session, session.begin():
+            session.add(StrategySignal(
+                instance_id=inst["id"],
+                symbol=OPT,
+                side=Side.BUY.value,
+                quantity=1,
+                reason="second ambiguous root",
+                outcome="placed",
+                order_id=second.id,
+                message="broker accepted",
+                timings={
+                    "unknown_client_order_id": "second-ambiguous-client-id",
+                    "submission_closing": False,
+                    "submission_account_position_before": 0,
+                    "submission_strategy_signed_fills_before": 0,
+                },
+            ))
+
+    run(quiet, add_second_root)
+    run(quiet, runner._recover_stopped_unknown_submissions)
+
+    ambiguous = [
+        signal for signal in signals(quiet, inst["id"])
+        if signal["reason"] in {"first ambiguous root", "second ambiguous root"}
+    ]
+    assert len(ambiguous) == 2
+    assert all(signal["timings"]["recovery_manual_required"] for signal in ambiguous)
+    assert all("manual reconciliation" in signal["message"] for signal in ambiguous)
+    assert {order.status for order in broker.orders.values()} == {OrderStatus.CANCELLED}
+    assert all(order.side == Side.BUY for order in broker.orders.values())
+    assert broker.positions[OPT].quantity == 1
+    assert not any(
+        "Contain" in signal["reason"] for signal in signals(quiet, inst["id"])
+    )
+    assert (ACCOUNT, OPT) in runner._manual_reconciliation_symbols
+
+
+def test_recovery_claim_suppresses_late_live_containment_after_child_is_open(
+        options, monkeypatch):
+    from app.orders.schemas import Position
+
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    service = runtime(quiet).service
+    broker = service.broker
+    original_place = broker.place_order
+    requests = []
+
+    async def lose_entry_ack(req):
+        requests.append(req)
+        raise ConnectionError("entry acknowledgement lost")
+
+    monkeypatch.setattr(broker, "place_order", lose_entry_ack)
+    SCRIPT.append(("buy", 1, "recovery-first late socket entry", OPT))
+    tick(quiet)
+    quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
+
+    entry = Order(
+        id="recovery-first-entry",
+        client_order_id=requests[0].client_order_id,
+        symbol=OPT,
+        side=Side.BUY,
+        quantity=1,
+        order_type=OrderType.LIMIT,
+        limit_price=201.0,
+        status=OrderStatus.FILLED,
+        filled_quantity=1,
+        filled_price=200.0,
+    )
+    # Expose broker truth to restart recovery without emitting the delayed original socket event.
+    broker.orders[entry.id] = entry
+    broker.positions[OPT] = Position(symbol=OPT, quantity=1, avg_price=200.0)
+    monkeypatch.setattr(broker, "place_order", original_place)
+    BOOK["bid"] = 260.0  # keep the recovery SELL child open
+    run(quiet, runner._recover_stopped_unknown_submissions)
+
+    recovery_children = [
+        order for order in broker.orders.values()
+        if order.side == Side.SELL and order.id != entry.id
+    ]
+    assert len(recovery_children) == 1
+    assert recovery_children[0].status == OrderStatus.OPEN
+
+    # The original terminal event now reaches the retained instance. The recovery lineage claim
+    # must suppress the ordinary live containment path rather than submit a second SELL.
+    run(quiet, runner.on_order, ACCOUNT, entry)
+    wait(quiet, 0.05)
+
+    assert len([
+        order for order in broker.orders.values()
+        if order.side == Side.SELL and order.id != entry.id
+    ]) == 1
+    assert not any(
+        signal["reason"] == "Contain entry fill received after strategy stop"
+        for signal in signals(quiet, inst["id"])
+    )
+    assert (ACCOUNT, entry.id) in runner._containment_claims
+    assert runner._containment_claims[(ACCOUNT, entry.id)] == "recovery"
+    assert running.position == 1
+
+
+def test_zero_residual_recovery_claim_suppresses_delayed_original_fill_socket(
+        options, monkeypatch):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    service = runtime(quiet).service
+    broker = service.broker
+    original_place = broker.place_order
+    requests = []
+
+    async def lose_entry_ack(req):
+        requests.append(req)
+        raise ConnectionError("entry acknowledgement lost")
+
+    monkeypatch.setattr(broker, "place_order", lose_entry_ack)
+    SCRIPT.append(("buy", 1, "manually squared before late socket", OPT))
+    tick(quiet)
+    quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
+
+    entry = Order(
+        id="zero-residual-late-socket-entry",
+        client_order_id=requests[0].client_order_id,
+        symbol=OPT,
+        side=Side.BUY,
+        quantity=1,
+        order_type=OrderType.LIMIT,
+        limit_price=201.0,
+        status=OrderStatus.FILLED,
+        filled_quantity=1,
+        filled_price=200.0,
+    )
+    broker.orders[entry.id] = entry
+    # Broker position is already back at the durable zero baseline (manual square-off).
+    broker.positions.pop(OPT, None)
+    monkeypatch.setattr(broker, "place_order", original_place)
+
+    run(quiet, runner._recover_stopped_unknown_submissions)
+    assert list(broker.orders) == [entry.id]
+    assert runner._containment_claims[(ACCOUNT, entry.id)] == "recovery"
+
+    run(quiet, runner.on_order, ACCOUNT, entry)
+    wait(quiet, 0.05)
+
+    assert list(broker.orders) == [entry.id]
+    assert not any(
+        signal["reason"] == "Contain entry fill received after strategy stop"
+        for signal in signals(quiet, inst["id"])
+    )
+    assert not runner._containment_tasks
+
+
+def test_live_first_late_socket_does_not_reverse_manual_square_off(options, monkeypatch):
+    from app.orders.schemas import Position
+
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    broker = runtime(quiet).service.broker
+    original_place = broker.place_order
+    requests = []
+
+    async def lose_entry_ack(req):
+        requests.append(req)
+        raise ConnectionError("entry acknowledgement lost")
+
+    monkeypatch.setattr(broker, "place_order", lose_entry_ack)
+    SCRIPT.append(("buy", 1, "live first after manual square off", OPT))
+    tick(quiet)
+    quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
+    monkeypatch.setattr(broker, "place_order", original_place)
+
+    entry = Order(
+        id="live-first-manually-squared-entry",
+        client_order_id=requests[0].client_order_id,
+        symbol=OPT,
+        side=Side.BUY,
+        quantity=1,
+        order_type=OrderType.LIMIT,
+        limit_price=201.0,
+        status=OrderStatus.FILLED,
+        filled_quantity=1,
+        filled_price=200.0,
+    )
+    broker.orders[entry.id] = entry
+    broker.positions.pop(OPT, None)  # manual SELL already restored the durable zero baseline
+    position_reads = 0
+
+    async def stale_exposure_then_manual_flat():
+        nonlocal position_reads
+        position_reads += 1
+        if position_reads == 1:
+            return [Position(symbol=OPT, quantity=1, avg_price=200.0)]
+        return []
+
+    monkeypatch.setattr(broker, "get_positions", stale_exposure_then_manual_flat)
+    run(quiet, runner.on_order, ACCOUNT, entry)
+    for _ in range(40):
+        if not runner._containment_tasks:
+            break
+        wait(quiet, 0.1)
+
+    assert list(broker.orders) == [entry.id]
+    assert not any(
+        signal["reason"] == "Contain entry fill received after strategy stop"
+        for signal in signals(quiet, inst["id"])
+    )
+    assert not runner._containment_tasks
+    assert runner._containment_claims[(ACCOUNT, entry.id)] == "live"
+
+
+def test_stopped_known_open_entry_is_cancelled_after_restart_recovery(
+        options, monkeypatch):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    broker = runtime(quiet).service.broker
+
+    async def leave_entry_open(req):
+        order = Order(
+            id="known-open-entry-after-stop",
+            client_order_id=req.client_order_id,
+            symbol=req.symbol,
+            side=req.side,
+            quantity=req.quantity,
+            order_type=req.order_type,
+            limit_price=req.limit_price,
+            product=req.product,
+            status=OrderStatus.OPEN,
+        )
+        broker.orders[order.id] = order
+        await broker._emit_order(order)
+        return order
+
+    monkeypatch.setattr(broker, "place_order", leave_entry_open)
+    monkeypatch.setattr(runner, "_start_chase", lambda *args, **kwargs: None)
+    runner.start_execution_trace(runner.running[inst["id"]])
+    SCRIPT.append(("buy", 1, "known open before stop", OPT))
+    tick(quiet)
+    [placed] = signals(quiet, inst["id"])
+    assert placed["outcome"] == "placed"
+    assert broker.orders[placed["order_id"]].status == OrderStatus.OPEN
+    runner._order_symbols.clear()
+    run(quiet, runner._preload_resuming_open_orders)
+    assert runner._order_symbols[(ACCOUNT, placed["order_id"])] == OPT
+
+    response = quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
+    assert response.status_code == 200
+    before = len(broker.orders)
+    run(quiet, runner._recover_stopped_unknown_submissions)
+
+    assert broker.orders[placed["order_id"]].status == OrderStatus.CANCELLED
+    assert len(broker.orders) == before
+    recovered = next(
+        signal for signal in signals(quiet, inst["id"])
+        if signal["id"] == placed["id"]
+    )
+    assert recovered["outcome"] == "placed"
+    assert not runner._recovery_chase_by_order
+
+
+def test_quiesce_finishes_recovered_stopped_entry_cancellation(options, monkeypatch):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    service = runtime(quiet).service
+    broker = service.broker
+
+    async def leave_entry_open(req):
+        order = Order(
+            id="recovered-open-entry-at-shutdown",
+            client_order_id=req.client_order_id,
+            symbol=req.symbol,
+            side=req.side,
+            quantity=req.quantity,
+            order_type=req.order_type,
+            limit_price=req.limit_price,
+            product=req.product,
+            status=OrderStatus.OPEN,
+        )
+        broker.orders[order.id] = order
+        await broker._emit_order(order)
+        return order
+
+    monkeypatch.setattr(broker, "place_order", leave_entry_open)
+    monkeypatch.setattr(runner, "_start_chase", lambda *args, **kwargs: None)
+    SCRIPT.append(("buy", 1, "open entry before shutdown", OPT))
+    tick(quiet)
+    [placed] = signals(quiet, inst["id"])
+    quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
+
+    original_cancel = service.cancel_order
+
+    async def transient_cancel_failure(*args, **kwargs):
+        raise ConnectionError("temporary cancel failure")
+
+    monkeypatch.setattr(service, "cancel_order", transient_cancel_failure)
+    run(quiet, runner._recover_stopped_unknown_submissions)
+    key = (ACCOUNT, placed["order_id"])
+    assert key in runner._stopped_entry_cancel_orders
+
+    monkeypatch.setattr(service, "cancel_order", original_cancel)
+    run(quiet, runner.quiesce)
+
+    assert broker.orders[placed["order_id"]].status == OrderStatus.CANCELLED
+    assert key not in runner._stopped_entry_cancel_orders
+
+
+def test_legacy_stopped_open_order_is_cancelled_and_left_for_manual_reconciliation(
+        options, monkeypatch):
+    from app.core import db
+    from app.strategies.models import StrategySignal
+
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    broker = runtime(quiet).service.broker
+
+    async def leave_entry_open(req):
+        order = Order(
+            id="legacy-open-entry-after-stop",
+            client_order_id=None,
+            symbol=req.symbol,
+            side=req.side,
+            quantity=req.quantity,
+            order_type=req.order_type,
+            limit_price=req.limit_price,
+            product=req.product,
+            status=OrderStatus.OPEN,
+        )
+        broker.orders[order.id] = order
+        await broker._emit_order(order)
+        return order
+
+    monkeypatch.setattr(broker, "place_order", leave_entry_open)
+    monkeypatch.setattr(runner, "_start_chase", lambda *args, **kwargs: None)
+    SCRIPT.append(("buy", 1, "legacy known open", OPT))
+    tick(quiet)
+    [placed] = signals(quiet, inst["id"])
+
+    async def strip_pre_upgrade_metadata():
+        async with db.session() as session, session.begin():
+            row = await session.get(StrategySignal, placed["id"])
+            row.timings = {}
+
+    run(quiet, strip_pre_upgrade_metadata)
+    quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
+    run(quiet, runner._recover_stopped_unknown_submissions)
+
+    assert broker.orders[placed["order_id"]].status == OrderStatus.CANCELLED
+    recovered = next(
+        signal for signal in signals(quiet, inst["id"])
+        if signal["id"] == placed["id"]
+    )
+    assert recovered["outcome"] == "blocked"
+    assert recovered["timings"]["recovery_manual_required"] is True
+    assert (ACCOUNT, OPT) in runner._durable_unknown_symbols
+
+
+def test_unknown_entry_filled_after_stop_is_contained_exactly_once(options, monkeypatch):
+    from app.orders.schemas import Position
+
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    service = runtime(quiet).service
+    broker = service.broker
+    original_place = broker.place_order
+    placement_requests = []
+
+    async def lose_entry_reply_then_place_containment(req):
+        placement_requests.append(req)
+        if len(placement_requests) == 1:
+            raise ConnectionError("entry REST reply lost before its socket update")
+        return await original_place(req)
+
+    monkeypatch.setattr(broker, "place_order", lose_entry_reply_then_place_containment)
+    SCRIPT.append(("buy", None, "unknown entry", OPT))
+    tick(quiet)
+
+    first = signals(quiet, inst["id"])[0]
+    client_order_id = placement_requests[0].client_order_id
+    assert first["outcome"] == "blocked"
+    assert running.position == 0
+
+    stopped = quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
+    assert stopped.status_code == 200
+    late_fill = Order(
+        id="unknown-entry-filled-after-stop",
+        client_order_id=client_order_id,
+        symbol=OPT,
+        side=Side.BUY,
+        quantity=1,
+        order_type=OrderType.LIMIT,
+        limit_price=201.0,
+        status=OrderStatus.FILLED,
+        filled_quantity=1,
+        filled_price=200.0,
+    )
+    broker.orders[late_fill.id] = late_fill
+    broker.positions[OPT] = Position(symbol=OPT, quantity=1, avg_price=200.0)
+    actual_positions = broker.get_positions
+    position_reads = 0
+
+    async def socket_leads_positions_once():
+        nonlocal position_reads
+        position_reads += 1
+        if position_reads == 1:
+            return []
+        return await actual_positions()
+
+    monkeypatch.setattr(broker, "get_positions", socket_leads_positions_once)
+    run(quiet, runner.on_order, ACCOUNT, late_fill)
+    for _ in range(40):
+        if not runner._containment_tasks:
+            break
+        wait(quiet, 0.1)
+
+    recorded = signals(quiet, inst["id"])
+    resolved = next(signal for signal in recorded if signal["id"] == first["id"])
+    containment = next(
+        signal for signal in recorded
+        if signal["reason"] == "Contain entry fill received after strategy stop"
+    )
+    assert resolved["outcome"] == "placed"
+    assert resolved["order_id"] == late_fill.id
+    assert (containment["side"], containment["quantity"], containment["outcome"]) == (
+        "SELL", 1, "placed",
+    )
+    assert [(request.side, request.quantity) for request in placement_requests] == [
+        (Side.BUY, 1),
+        (Side.SELL, 1),
+    ]
+    assert running.position == 0
+    assert not running.positions
+    assert not running.pending_order_ids
+    assert not running.unknown_submission_ids
+    assert not runner._containment_tasks
+    assert not runner._stop_fill_baseline
+
+
+def test_live_late_fill_containment_replaces_partial_terminal_residual(
+        options, monkeypatch):
+    from app.orders.schemas import Position
+
+    quiet, inst = options(max_position=2, max_order_qty=2)
+    runner = quiet.app.state.strategy_runner
+    service = runtime(quiet).service
+    broker = service.broker
+    original_place = broker.place_order
+    requests = []
+
+    async def lose_entry_ack(req):
+        requests.append(req)
+        raise ConnectionError("entry acknowledgement lost")
+
+    monkeypatch.setattr(broker, "place_order", lose_entry_ack)
+    SCRIPT.append(("buy", 2, "two-lot late live fill", OPT))
+    tick(quiet)
+    quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
+    monkeypatch.setattr(broker, "place_order", original_place)
+
+    entry = Order(
+        id="two-lot-live-late-entry",
+        client_order_id=requests[0].client_order_id,
+        symbol=OPT,
+        side=Side.BUY,
+        quantity=2,
+        order_type=OrderType.LIMIT,
+        limit_price=201.0,
+        status=OrderStatus.FILLED,
+        filled_quantity=2,
+        filled_price=200.0,
+    )
+    broker.orders[entry.id] = entry
+    broker.positions[OPT] = Position(symbol=OPT, quantity=2, avg_price=200.0)
+    BOOK["bid"] = 260.0  # first SELL stays OPEN
+    run(quiet, runner.on_order, ACCOUNT, entry)
+    for _ in range(40):
+        if any(
+            order.id != entry.id and order.side == Side.SELL
+            for order in broker.orders.values()
+        ):
+            break
+        wait(quiet, 0.1)
+
+    [first_close] = [
+        order for order in broker.orders.values()
+        if order.id != entry.id and order.side == Side.SELL
+    ]
+    assert first_close.status == OrderStatus.OPEN
+    first_close.status = OrderStatus.CANCELLED
+    first_close.filled_quantity = 1
+    first_close.filled_price = 200.0
+    broker.positions[OPT].quantity = 1
+    BOOK["bid"] = 200.0
+    run(quiet, broker._emit_order, first_close)
+    for _ in range(50):
+        if not runner._containment_tasks:
+            break
+        wait(quiet, 0.1)
+
+    closes = [
+        order for order in broker.orders.values()
+        if order.id != entry.id and order.side == Side.SELL
+    ]
+    assert sorted((order.quantity, order.filled_quantity) for order in closes) == [
+        (1, 1), (2, 1),
+    ]
+    assert OPT not in broker.positions
+    live_signals = [
+        signal for signal in signals(quiet, inst["id"])
+        if signal["reason"] == "Contain entry fill received after strategy stop"
+    ]
+    assert sorted((signal["quantity"], signal["outcome"]) for signal in live_signals) == [
+        (1, "placed"), (2, "placed"),
+    ]
+    assert all(
+        signal["timings"]["containment_for_client_order_id"]
+        == entry.client_order_id
+        for signal in live_signals
+    )
+    assert not runner._containment_tasks
+
+
+def test_live_containment_lost_ack_then_terminal_partial_retries_residual(
+        options, monkeypatch):
+    from app.orders.schemas import Position
+
+    quiet, inst = options(max_position=2, max_order_qty=2)
+    runner = quiet.app.state.strategy_runner
+    broker = runtime(quiet).service.broker
+    original_place = broker.place_order
+    entry_requests = []
+
+    async def lose_entry_ack(req):
+        entry_requests.append(req)
+        raise ConnectionError("entry acknowledgement lost")
+
+    monkeypatch.setattr(broker, "place_order", lose_entry_ack)
+    SCRIPT.append(("buy", 2, "late fill with unknown containment", OPT))
+    tick(quiet)
+    quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
+
+    containment_requests = []
+    unknown_children = []
+
+    async def accept_containment_but_lose_ack(req):
+        containment_requests.append(req)
+        child = Order(
+            id="unknown-live-containment",
+            client_order_id=req.client_order_id,
+            symbol=req.symbol,
+            side=req.side,
+            quantity=req.quantity,
+            order_type=req.order_type,
+            limit_price=req.limit_price,
+            product=req.product,
+            status=OrderStatus.OPEN,
+        )
+        broker.orders[child.id] = child
+        unknown_children.append(child)
+        raise ConnectionError("containment acknowledgement lost")
+
+    monkeypatch.setattr(broker, "place_order", accept_containment_but_lose_ack)
+    entry = Order(
+        id="entry-before-unknown-live-containment",
+        client_order_id=entry_requests[0].client_order_id,
+        symbol=OPT,
+        side=Side.BUY,
+        quantity=2,
+        order_type=OrderType.LIMIT,
+        limit_price=201.0,
+        status=OrderStatus.FILLED,
+        filled_quantity=2,
+        filled_price=200.0,
+    )
+    broker.orders[entry.id] = entry
+    broker.positions[OPT] = Position(symbol=OPT, quantity=2, avg_price=200.0)
+    run(quiet, runner.on_order, ACCOUNT, entry)
+    for _ in range(40):
+        if containment_requests:
+            break
+        wait(quiet, 0.1)
+    assert len(containment_requests) == len(unknown_children) == 1
+
+    child = unknown_children[0]
+    child.status = OrderStatus.CANCELLED
+    child.filled_quantity = 1
+    child.filled_price = 200.0
+    broker.positions[OPT].quantity = 1
+    BOOK["bid"] = 200.0
+    monkeypatch.setattr(broker, "place_order", original_place)
+    run(quiet, broker._emit_order, child)
+    for _ in range(50):
+        if not runner._containment_tasks:
+            break
+        wait(quiet, 0.1)
+
+    closes = [
+        order for order in broker.orders.values()
+        if order.id != entry.id and order.side == Side.SELL
+    ]
+    assert sorted((order.quantity, order.filled_quantity) for order in closes) == [
+        (1, 1), (2, 1),
+    ]
+    assert OPT not in broker.positions
+    assert not runner._containment_tasks
+
+
+def test_other_strategy_unknown_gate_blocks_exit_that_could_reverse_account(
+        options, monkeypatch):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    SCRIPT.append(("buy", 1, "owned position", OPT))
+    tick(quiet)
+    assert running.positions[OPT] == 1
+
+    runner._durable_unknown_symbols.add((ACCOUNT, OPT))
+
+    async def retain_cross_strategy_gate():
+        return None
+
+    monkeypatch.setattr(
+        runner, "_refresh_durable_unknown_symbols", retain_cross_strategy_gate,
+    )
+    SCRIPT.append(("sell", 1, "protective exit", OPT))
+    tick(quiet)
+    blocked = signals(quiet, inst["id"])[0]
+    assert blocked["reason"] == "protective exit"
+    assert blocked["outcome"] == "blocked"
+    assert "still being reconciled" in blocked["message"]
+
+    runner._durable_unknown_symbols.clear()
+    SCRIPT.append(("sell", 1, "protective exit after reconciliation", OPT))
+    tick(quiet)
+    placed = signals(quiet, inst["id"])[0]
+    assert placed["reason"] == "protective exit after reconciliation"
+    assert placed["outcome"] == "placed"
+
+
+def test_other_strategy_known_open_order_blocks_same_symbol_submission(options):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    runner._order_symbols[(ACCOUNT, "other-strategy-open")] = OPT
+
+    signal = run(
+        quiet, runner.request, running, Side.BUY, 1,
+        "would overlap known order", OPT,
+    )
+
+    assert signal.outcome == "blocked"
+    assert "strategy order on this account is still open" in signal.message
+    assert not runtime(quiet).service.broker.orders
+
+
+def test_active_stopped_recovery_blocks_even_internal_force_close(options):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    runner._recovery_submission_symbols.add((ACCOUNT, OPT))
+
+    signal = run(
+        quiet, runner.request, running, Side.SELL, 1,
+        "must wait for recovery", OPT, None, None, True,
+    )
+
+    assert signal.outcome == "blocked"
+    assert "Stopped-order recovery owns" in signal.message
+    assert not runtime(quiet).service.broker.orders
+
+
+def test_unrelated_live_containment_cannot_bypass_recovery_reservation(options):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+
+    async def attempt_unrelated_force_close():
+        release = asyncio.Event()
+        other_key = (ACCOUNT, "other-original-entry")
+        other_task = asyncio.create_task(release.wait())
+        runner._containment_claims[other_key] = "live"
+        runner._containment_tasks[other_key] = other_task
+        runner._containment_task_symbols[other_key] = (ACCOUNT, OPT)
+        runner._recovery_submission_symbols.add((ACCOUNT, OPT))
+        try:
+            return await runner.request(
+                running,
+                Side.SELL,
+                1,
+                "unrelated force close must wait",
+                OPT,
+                None,
+                None,
+                True,
+            )
+        finally:
+            other_task.cancel()
+            await asyncio.gather(other_task, return_exceptions=True)
+            runner._containment_tasks.pop(other_key, None)
+            runner._containment_task_symbols.pop(other_key, None)
+
+    signal = run(quiet, attempt_unrelated_force_close)
+
+    assert signal.outcome == "blocked"
+    assert "Stopped-order recovery owns" in signal.message
+    assert not runtime(quiet).service.broker.orders
+
+
+def test_transferred_containment_token_stays_blocked_after_reservation_clears(options):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    parent_id = "recovery-took-live-claim"
+    runner._containment_claims[(ACCOUNT, parent_id)] = "recovery"
+
+    signal = run(
+        quiet,
+        runner.request,
+        running,
+        Side.SELL,
+        1,
+        "stale queued live containment",
+        OPT,
+        None,
+        None,
+        True,
+        parent_id,
+    )
+
+    assert signal.outcome == "blocked"
+    assert "recovery owns original order" in signal.message
+    assert not runner._recovery_submission_symbols
+    assert not runtime(quiet).service.broker.orders
+
+
+def test_durable_unknown_refresh_cannot_restore_an_older_snapshot(options, monkeypatch):
+    quiet, _ = options()
+    runner = quiet.app.state.strategy_runner
+    stale_loaded = asyncio.Event()
+    release_stale = asyncio.Event()
+    calls = 0
+
+    async def staged_load():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            stale_loaded.set()
+            await release_stale.wait()
+            return {(ACCOUNT, OPT)}
+        return set()
+
+    monkeypatch.setattr(runner, "_load_durable_unknown_symbols", staged_load)
+
+    async def race():
+        stale = asyncio.create_task(runner._refresh_durable_unknown_symbols())
+        await stale_loaded.wait()
+        final = asyncio.create_task(runner._refresh_durable_unknown_symbols())
+        await asyncio.sleep(0)
+        release_stale.set()
+        await asyncio.gather(stale, final)
+
+    run(quiet, race)
+    assert calls == 2
+    assert (ACCOUNT, OPT) not in runner._durable_unknown_symbols
+
+
+def test_reversal_fill_after_stop_restores_preorder_position(options, monkeypatch):
+    quiet, inst = options(max_position=2, max_order_qty=2)
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    broker = runtime(quiet).service.broker
+    original_place = broker.place_order
+    reversal_requests = []
+
+    async def lose_only_reversal(req):
+        if req.side == Side.SELL and req.quantity == 2:
+            reversal_requests.append(req)
+            raise ConnectionError("reversal acknowledgement lost")
+        return await original_place(req)
+
+    monkeypatch.setattr(broker, "place_order", lose_only_reversal)
+    SCRIPT.append(("buy", 1, "baseline long", OPT))
+    tick(quiet)
+    assert running.position == 1
+
+    SCRIPT.append(("sell", 2, "unknown long-to-short reversal", OPT))
+    tick(quiet)
+    unknown = signals(quiet, inst["id"])[0]
+    client_order_id = reversal_requests[0].client_order_id
+    assert unknown["outcome"] == "blocked"
+    assert unknown["timings"]["submission_closing"] is False
+
+    stopped = quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
+    assert stopped.status_code == 200
+    broker.positions[OPT].quantity -= 2
+    reversal_fill = Order(
+        id="reversal-filled-after-stop",
+        client_order_id=client_order_id,
+        symbol=OPT,
+        side=Side.SELL,
+        quantity=2,
+        order_type=OrderType.LIMIT,
+        limit_price=198.0,
+        status=OrderStatus.FILLED,
+        filled_quantity=2,
+        filled_price=199.0,
+    )
+    broker.orders[reversal_fill.id] = reversal_fill
+    run(quiet, runner.on_order, ACCOUNT, reversal_fill)
+    for _ in range(40):
+        if any(
+            signal["reason"] == "Contain entry fill received after strategy stop"
+            for signal in signals(quiet, inst["id"])
+        ):
+            break
+        wait(quiet, 0.1)
+
+    containments = [
+        signal for signal in signals(quiet, inst["id"])
+        if signal["reason"] == "Contain entry fill received after strategy stop"
+    ]
+    containment = next(signal for signal in containments if signal["side"] == "BUY")
+    assert containment["quantity"] == 2
+    assert containment["outcome"] == "placed"
+    assert running.position == 1
+    assert running.positions == {OPT: 1}
+    assert broker.positions[OPT].quantity == 1
+
+
+def test_partial_entry_after_stop_cancels_remainder_and_contains_only_late_delta(
+        options, monkeypatch):
+    quiet, inst = options(max_position=5, max_order_qty=5)
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    service = runtime(quiet).service
+    broker = service.broker
+
+    # This position predates the stopped entry and must survive containment unchanged.
+    SCRIPT.append(("buy", 2, "baseline position", OPT))
+    tick(quiet)
+    assert running.position == 2
+
+    BOOK["ask"] = 190.0
+    SCRIPT.append(("buy", 3, "resting risk-increasing entry", OPT))
+    tick(quiet)
+    entry_signal = signals(quiet, inst["id"])[0]
+    entry_id = entry_signal["order_id"]
+    entry_key = (ACCOUNT, entry_id)
+    assert option_orders(quiet)[1] == ("BUY", 190.95, "OPEN")
+
+    original_cancel = service.cancel_order
+    cancel_release = asyncio.Event()
+    cancel_calls = []
+
+    async def fail_once_then_cancel_partial(*args, **kwargs):
+        cancel_calls.append(args[0])
+        if len(cancel_calls) == 1:
+            raise ConnectionError("cancel acknowledgement timed out")
+        await cancel_release.wait()
+        return await original_cancel(*args, **kwargs)
+
+    monkeypatch.setattr(service, "cancel_order", fail_once_then_cancel_partial)
+    stopped = quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
+    assert stopped.status_code == 200
+
+    # One contract fills after stop while the remaining two are still live at the broker.
+    paper_order = broker.orders[entry_id]
+    paper_order.filled_quantity = 1
+    paper_order.filled_price = 200.0
+    broker.positions[OPT].quantity += 1
+    partial = paper_order.model_copy()
+    run(quiet, runner.on_order, ACCOUNT, partial)
+    assert running.position == 3
+    assert running.filled[entry_id] == 1
+    assert runner._stop_fill_baseline[entry_key] == 0
+
+    cancel_release.set()
+    for _ in range(40):
+        if any(
+            signal["reason"] == "Contain entry fill received after strategy stop"
+            for signal in signals(quiet, inst["id"])
+        ):
+            break
+        wait(quiet, 0.1)
+
+    containment = next(
+        signal for signal in signals(quiet, inst["id"])
+        if signal["reason"] == "Contain entry fill received after strategy stop"
+    )
+    assert cancel_calls == [entry_id, entry_id]
+    assert (containment["side"], containment["quantity"], containment["outcome"]) == (
+        "SELL", 1, "placed",
+    )
+    assert running.position == 2
+    assert running.positions == {OPT: 2}
+    assert broker.positions[OPT].quantity == 2
+    assert entry_id not in running.pending_order_ids
+    assert entry_key not in runner._order_instances
+    assert not runner._containment_tasks
+    assert entry_key not in runner._stop_fill_baseline
+
+
+def test_protective_exit_keeps_chasing_and_stream_ownership_after_stop(options, monkeypatch):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    running.strategy.low_latency_option_pricing = True
+    service = runtime(quiet).service
+
+    SCRIPT.append(("buy", None, "entry", OPT))
+    tick(quiet)
+
+    original_modify = service.modify_order
+    modify_while_running = []
+
+    async def track_modify(*args, **kwargs):
+        modify_while_running.append(inst["id"] in runner.running)
+        return await original_modify(*args, **kwargs)
+
+    monkeypatch.setattr(service, "modify_order", track_modify)
+    BOOK["bid"] = 260.0
+    SCRIPT.append(("sell", 1, "protective exit", OPT))
+    tick(quiet)
+
+    exit_signal = signals(quiet, inst["id"])[0]
+    order_id = exit_signal["order_id"]
+    key = (ACCOUNT, order_id)
+    assert option_orders(quiet)[1] == ("SELL", 257.4, "OPEN")
+    assert runner._order_instances[key] is running
+
+    stopped = quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
+    assert stopped.status_code == 200
+    assert key in runner._chase_by_order
+    assert runner._order_instances[key] is running
+    assert OPT in service.watched_symbols()
+
+    BOOK["bid"] = 200.0
+    wait(quiet, 0.15)
+
+    assert modify_while_running and not any(modify_while_running)
+    assert option_orders(quiet)[1] == ("SELL", 198.0, "FILLED")
+    assert running.position == 0
+    assert not running.positions
+    assert not running.pending_order_ids
+    assert key not in runner._order_instances
+    assert OPT not in service.watched_symbols()
+
+
+def test_stopped_entry_chaser_retries_cancel_after_transient_failure(options, monkeypatch):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    service = runtime(quiet).service
+    original_cancel = service.cancel_order
+    cancel_while_running = []
+
+    async def flaky_cancel(*args, **kwargs):
+        cancel_while_running.append(inst["id"] in runner.running)
+        if len(cancel_while_running) == 1:
+            raise ConnectionError("broker cancel acknowledgement timed out")
+        return await original_cancel(*args, **kwargs)
+
+    monkeypatch.setattr(service, "cancel_order", flaky_cancel)
+    BOOK["ask"] = 190.0
+    SCRIPT.append(("buy", None, "resting entry", OPT))
+    tick(quiet)
+
+    order_id = signals(quiet, inst["id"])[0]["order_id"]
+    key = (ACCOUNT, order_id)
+    assert option_orders(quiet) == [("BUY", 190.95, "OPEN")]
+
+    stopped = quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
+    assert stopped.status_code == 200
+    wait(quiet, 0.15)
+
+    assert cancel_while_running == [False, False]
+    assert option_orders(quiet) == [("BUY", 190.95, "CANCELLED")]
+    assert running.position == 0
+    assert not running.pending_order_ids
+    assert key not in runner._order_instances
+
+
+def test_quiesce_retains_open_order_attribution_until_final_shutdown(options):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    running.strategy.low_latency_option_pricing = True
+    accounts = quiet.app.state.accounts
+    service = runtime(quiet).service
+
+    SCRIPT.append(("buy", None, "entry", OPT))
+    tick(quiet)
+    BOOK["bid"] = 260.0
+    SCRIPT.append(("sell", 1, "resting protective exit", OPT))
+    tick(quiet)
+
+    order_id = signals(quiet, inst["id"])[0]["order_id"]
+    key = (ACCOUNT, order_id)
+    assert runner._order_instances[key] is running
+
+    run(quiet, runner.quiesce)
+    assert runner._order_owner[key] == inst["id"]
+    assert runner._order_instances[key] is running
+    assert OPT in runner.symbols(ACCOUNT)
+
+    run(quiet, accounts.stop_all)
+    assert not service.connected
+    assert runner._order_instances[key] is running
+    assert OPT in runner.symbols(ACCOUNT)
+
+    run(quiet, runner.shutdown)
+    assert not runner._order_instances
+    assert not runner.running
+
+
+def test_quiesce_contains_only_fill_that_wins_entry_cancel_race(options, monkeypatch):
+    from app.orders.schemas import Position
+
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    service = runtime(quiet).service
+    broker = service.broker
+
+    BOOK["ask"] = 190.0
+    SCRIPT.append(("buy", None, "entry resting at shutdown", OPT))
+    tick(quiet)
+    entry_id = signals(quiet, inst["id"])[0]["order_id"]
+    entry = broker.orders[entry_id]
+    assert entry.status == OrderStatus.OPEN
+
+    async def fill_while_cancelling(order_id, **_kwargs):
+        assert order_id == entry_id
+        entry.status = OrderStatus.FILLED
+        entry.filled_quantity = 1
+        entry.filled_price = 200.0
+        broker.positions[OPT] = Position(symbol=OPT, quantity=1, avg_price=200.0)
+        return entry.model_copy()
+
+    monkeypatch.setattr(service, "cancel_order", fill_while_cancelling)
+    run(quiet, runner.quiesce)
+
+    containment = next(
+        signal for signal in signals(quiet, inst["id"])
+        if signal["reason"] == "Contain entry fill received after strategy stop"
+    )
+    assert containment["side"] == "SELL"
+    assert containment["quantity"] == 1
+    assert containment["outcome"] == "placed"
+    assert running.position == 0
+    assert not running.positions
+    assert OPT not in broker.positions
+    assert not runner._containment_tasks
+
+
+def test_quiesce_reconciles_unknown_client_id_before_cancelling_entry(options, monkeypatch):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    service = runtime(quiet).service
+    broker = service.broker
+    requests = []
+
+    async def lose_ack(req):
+        requests.append(req)
+        raise ConnectionError("entry acknowledgement lost")
+
+    monkeypatch.setattr(broker, "place_order", lose_ack)
+    SCRIPT.append(("buy", None, "unknown entry before shutdown", OPT))
+    tick(quiet)
+    client_order_id = requests[0].client_order_id
+    assert running.unknown_submission_ids == {client_order_id}
+
+    accepted = Order(
+        id="accepted-unknown-before-shutdown",
+        client_order_id=client_order_id,
+        symbol=OPT,
+        side=Side.BUY,
+        quantity=1,
+        order_type=OrderType.LIMIT,
+        limit_price=201.0,
+        status=OrderStatus.OPEN,
+    )
+    broker.orders[accepted.id] = accepted
+    run(quiet, runner.quiesce)
+    wait(quiet, 0.05)
+
+    assert broker.orders[accepted.id].status == OrderStatus.CANCELLED
+    assert not running.pending_order_ids
+    assert not running.unknown_submission_ids
+    assert not runner._pending_submissions
+    recovered = next(
+        signal for signal in signals(quiet, inst["id"])
+        if signal["reason"] == "unknown entry before shutdown"
+    )
+    assert recovered["outcome"] == "placed"
+    assert recovered["order_id"] == accepted.id
 
 
 def test_unfilled_option_exit_reprices_until_filled(options, monkeypatch):
@@ -948,12 +2866,19 @@ def test_unfilled_option_exit_reprices_until_filled(options, monkeypatch):
     tick(quiet)
     BOOK["bid"] = 260.0
     tick(quiet)
-    assert option_orders(quiet)[1] == ("SELL", 258.7, "OPEN")
+    assert option_orders(quiet)[1] == ("SELL", 257.4, "OPEN")
 
     BOOK["bid"] = 200.0
     wait(quiet, 0.12)
-    assert option_orders(quiet)[1] == ("SELL", 199.0, "FILLED")
+    assert option_orders(quiet)[1] == ("SELL", 198.0, "FILLED")
     assert instance(quiet, inst["id"])["position"] == 0
+    timing = signals(quiet, inst["id"])[0]["timings"]
+    assert timing["phase"] == "exit"
+    assert timing["initial_buffer_pct"] == 1.0
+    assert timing["reprice_count"] >= 1
+    assert timing["reprices"][0]["old_limit"] == 257.4
+    assert timing["reprices"][0]["new_limit"] == 198.0
+    assert timing["decision_to_fill_received_ms"] >= timing["decision_to_submit_started_ms"]
 
 
 def test_option_limit_price_rounds_to_the_tick():
@@ -965,6 +2890,16 @@ def test_option_limit_price_rounds_to_the_tick():
     assert option_limit_price(0.04, Side.SELL, 3) == 0.05      # never below one tick
     assert [bool(OPTION_SYMBOL.search(s)) for s in (OPT, "NFO:NIFTY25OCT25000PE", SYM, "NSE:NIFTY50-INDEX")] == [
         True, True, False, False]
+
+
+def test_option_exit_buffer_is_spread_aware_and_capped():
+    from app.brokers.base import Depth
+    from app.strategies.runner import option_exit_buffer_pct
+
+    assert option_exit_buffer_pct(Depth(165.35, 165.55), 1.0, 3.0, 2.0) == 1.0
+    assert option_exit_buffer_pct(Depth(100.0, 101.0), 1.0, 3.0, 2.0) == 2.0
+    assert option_exit_buffer_pct(Depth(100.0, 0.0), 1.0, 3.0, 2.0) == 1.0
+    assert option_exit_buffer_pct(Depth(101.0, 100.0), 1.0, 3.0, 2.0) == 1.0
 
 
 # ---------- failures, kill switch, restarts ----------

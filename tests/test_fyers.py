@@ -1,15 +1,18 @@
 """FyersBroker tests with a fake REST model and fake sockets — no network, no real orders."""
 
 import asyncio
+import json
 import threading
 import time
 from datetime import date, timedelta
 
+import httpx
 import pytest
 
-from app.brokers import MissingCredentials, OrderError
+from app.brokers import MissingCredentials, OrderError, create_broker
 from app.brokers.base import Depth, immediate_order_listener
 from app.brokers.fyers import FyersBroker, parse_option_greeks
+from app.core.config import Settings
 from tests.conftest import AUTH, TOKEN
 from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Side
 
@@ -19,6 +22,7 @@ class FakeModel:
         self.placed = []
         self.baskets = []
         self.cancel_ok = True
+        self.cancelled = []
         self.modified = []
         self.history_requests = []
         self.optionchain_requests = []
@@ -55,6 +59,7 @@ class FakeModel:
         }}}
 
     def cancel_order(self, data):
+        self.cancelled.append(data)
         if self.cancel_ok:
             return {"s": "ok", "id": data["id"]}
         return {"s": "error", "message": "Order already executed"}
@@ -103,6 +108,7 @@ class FakeSocket:
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
+        self.order_mapper = {}
         self.subscribed = []
         self.unsubscribed = []
         self.closed = False
@@ -137,9 +143,105 @@ def make_broker():
     return broker, model
 
 
+def make_async_broker(http: httpx.AsyncClient, *, timeout: float = 0.1):
+    FakeSocket.instances = []
+    model = FakeModel()
+    broker = FyersBroker(
+        client_id="XB12345-100", access_token="tok",
+        log_dir="/tmp/autotrade-test-logs", model=model,
+        async_orders=True, async_order_timeout=timeout, async_http_client=http,
+        data_socket_factory=FakeSocket, order_socket_factory=FakeSocket,
+    )
+    return broker, model
+
+
+async def wait_for_async_action(broker: FyersBroker, fyers_id: str) -> None:
+    for _ in range(100):
+        if fyers_id in broker._async_order_waiters:
+            return
+        await asyncio.sleep(0.001)
+    raise AssertionError(f"FYERS async waiter {fyers_id!r} was not registered")
+
+
 def test_requires_credentials():
     with pytest.raises(MissingCredentials):
         FyersBroker(client_id="", access_token="", model=FakeModel())
+
+
+def test_create_broker_enables_native_async_orders_by_default(monkeypatch, tmp_path):
+    captured = {}
+
+    def fake_broker(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr("app.brokers.fyers.FyersBroker", fake_broker)
+    value = Settings(_env_file=None, fyers_log_dir=str(tmp_path))
+    create_broker(
+        value, "fyers", {"client_id": "XB12345-100"}, {},
+        access_token="tok", account_id=7,
+    )
+
+    assert value.fyers_async_orders is True
+    assert captured["async_orders"] is True
+    assert captured["async_order_timeout"] == 2.0
+
+
+def test_existing_positional_socket_injection_signature_is_preserved(tmp_path):
+    model = FakeModel()
+    broker = FyersBroker(
+        "XB12345-100", "tok", "INTRADAY", str(tmp_path), model,
+        FakeSocket, FakeSocket, 0.25,
+    )
+
+    assert broker._model is model
+    assert broker._data_socket_factory is FakeSocket
+    assert broker._order_socket_factory is FakeSocket
+    assert broker._watchdog_interval == 0.25
+    assert broker._async_orders is False
+
+
+def test_production_broker_builds_an_independent_action_model(monkeypatch, tmp_path):
+    created = []
+
+    def make_model(**kwargs):
+        model = FakeModel()
+        created.append((model, kwargs))
+        return model
+
+    monkeypatch.setattr("app.brokers.fyers.fyersModel.FyersModel", make_model)
+    broker = FyersBroker(
+        client_id="XB12345-100", access_token="tok", log_dir=str(tmp_path),
+        data_socket_factory=FakeSocket, order_socket_factory=FakeSocket,
+    )
+
+    assert len(created) == 2
+    assert broker._model is created[0][0]
+    assert broker._action_model is created[1][0]
+    assert broker._action_model is not broker._model
+    assert created[0][1] == created[1][1]
+
+
+def test_injected_action_model_handles_modify_and_cancel():
+    async def run():
+        FakeSocket.instances = []
+        model, actions = FakeModel(), FakeModel()
+        broker = FyersBroker(
+            client_id="XB12345-100", access_token="tok",
+            log_dir="/tmp/autotrade-test-logs", model=model, action_model=actions,
+            data_socket_factory=FakeSocket, order_socket_factory=FakeSocket,
+        )
+
+        await broker.modify_order("2410250001", 801.0)
+        await broker.cancel_order("2410250001")
+
+        assert model.modified == [] and model.cancelled == []
+        assert actions.modified == [
+            {"id": "2410250001", "type": 1, "limitPrice": 801.0},
+        ]
+        assert actions.cancelled == [{"id": "2410250001"}]
+
+    asyncio.run(run())
 
 
 def test_option_chain_returns_live_greeks_for_requested_expiry():
@@ -213,6 +315,7 @@ def test_place_order_maps_payload_and_tracks_socket_updates():
         data_sock, order_sock = FakeSocket.instances
         assert data_sock.kwargs["access_token"] == "XB12345-100:tok"
         assert order_sock.subscribed == [{"data_type": "OnOrders"}]
+        assert order_sock.order_mapper["report_type"] == "reportType"
 
         order = await broker.place_order(PlaceOrder(
             action="place_order", symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=10,
@@ -236,6 +339,541 @@ def test_place_order_maps_payload_and_tracks_socket_updates():
 
         await broker.stop()
         assert data_sock.closed and order_sock.closed
+
+    asyncio.run(run())
+
+
+def test_native_async_place_waits_for_matching_socket_outcome():
+    async def run():
+        requests = []
+
+        async def handler(request):
+            requests.append(request)
+            return httpx.Response(200, json={"s": "ok", "id_fyers": "queue-place"})
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://api-t1.fyers.in/api/v3",
+        ) as http:
+            broker, model = make_async_broker(http)
+            await broker.start()
+            order_sock = FakeSocket.instances[1]
+            placing = asyncio.create_task(broker.place_order(PlaceOrder(
+                action="place_order", symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=10,
+                order_type=OrderType.LIMIT, limit_price=800.0, client_order_id="asyncplace",
+            )))
+            await wait_for_async_action(broker, "queue-place")
+            assert not placing.done()  # HTTP 200 is only a queue acknowledgement.
+            order_sock.push("on_orders", {"s": "ok", "orders": {
+                "id": "2410250001", "id_fyers": "queue-place",
+                "symbol": "NSE:SBIN-EQ", "qty": 10, "type": 1, "side": 1,
+                "status": 6, "filledQty": 0, "limitPrice": 800.0,
+                "tradedPrice": 0, "orderTag": "1:asyncplace", "message": "",
+            }})
+            order = await asyncio.wait_for(placing, timeout=0.2)
+
+            assert (order.id, order.status, order.fyers_id) == (
+                "2410250001", OrderStatus.OPEN, "queue-place",
+            )
+            assert order.client_order_id == "asyncplace"
+            assert order.broker_response_ns is not None
+            assert order.broker_response_ns <= order.broker_update_ns
+            assert model.placed == []
+            assert [(request.method, request.url.path) for request in requests] == [
+                ("POST", "/api/v3/orders/async"),
+            ]
+            assert json.loads(requests[0].content)["orderTag"] == "asyncplace"
+            await broker.stop()
+            assert not http.is_closed  # injected clients remain owned by their caller
+
+    asyncio.run(run())
+
+
+def test_native_async_socket_before_http_race_preserves_ack_on_canonical_order():
+    async def run():
+        async def handler(request):
+            return httpx.Response(200, json={"s": "ok", "id_fyers": "socket-first"})
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://api-t1.fyers.in/api/v3",
+        ) as http:
+            broker, _ = make_async_broker(http)
+            await broker._apply_order_update({
+                "id": "2410250001", "id_fyers": "socket-first",
+                "symbol": "NSE:SBIN-EQ", "qty": 1, "type": 2, "side": 1,
+                "status": 2, "filledQty": 1, "tradedPrice": 800.0,
+                "orderTag": "socketfirst", "message": "",
+            })
+            assert broker._orders["2410250001"].broker_response_ns is None
+
+            order = await broker.place_order(PlaceOrder(
+                action="place_order", symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=1,
+                client_order_id="socketfirst",
+            ))
+
+            canonical = broker._orders["2410250001"]
+            assert order.broker_response_ns is not None
+            assert canonical.broker_response_ns == order.broker_response_ns
+            assert canonical.broker_response_at == order.broker_response_at
+
+    asyncio.run(run())
+
+
+def test_native_async_modify_accepts_price_only_socket_update():
+    async def run():
+        requests = []
+
+        async def handler(request):
+            requests.append(request)
+            return httpx.Response(200, json={"s": "ok", "id_fyers": "queue-modify"})
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://api-t1.fyers.in/api/v3",
+        ) as http:
+            broker, model = make_async_broker(http)
+            await broker._record(Order(
+                id="2410250001", client_order_id="modifytag", symbol="NSE:SBIN-EQ",
+                side=Side.BUY, quantity=10, order_type=OrderType.LIMIT,
+                limit_price=800.0, status=OrderStatus.OPEN,
+            ))
+            updates = []
+
+            async def listener(order):
+                updates.append(order)
+
+            broker.on_order_update(listener)
+            await broker.start()
+            moving = asyncio.create_task(broker.modify_order("2410250001", 801.0))
+            await wait_for_async_action(broker, "queue-modify")
+            FakeSocket.instances[1].push("on_orders", {"s": "ok", "orders": {
+                "id": "2410250001", "id_fyers": "queue-modify",
+                "symbol": "NSE:SBIN-EQ", "qty": 10, "type": 1, "side": 1,
+                "status": 6, "filledQty": 0, "limitPrice": 801.0,
+                "tradedPrice": 0, "orderTag": "1:modifytag", "message": "",
+            }})
+            order = await asyncio.wait_for(moving, timeout=0.2)
+
+            assert order.limit_price == 801.0 and order.client_order_id == "modifytag"
+            assert [item.limit_price for item in updates] == [801.0]
+            assert model.modified == []
+            assert requests[0].method == "PATCH"
+            assert json.loads(requests[0].content) == {
+                "id": "2410250001", "type": 1, "limitPrice": 801.0,
+            }
+            await broker.stop()
+
+    asyncio.run(run())
+
+
+def test_native_async_action_id_replaces_prior_id_on_metadata_only_update():
+    async def run():
+        async def handler(request):
+            return httpx.Response(200, json={
+                "s": "ok", "id_fyers": "queue-same-price-modify",
+            })
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://api-t1.fyers.in/api/v3",
+        ) as http:
+            broker, _ = make_async_broker(http)
+            await broker._record(Order(
+                id="2410250001", fyers_id="queue-place", symbol="NSE:SBIN-EQ",
+                side=Side.BUY, quantity=10, order_type=OrderType.LIMIT,
+                limit_price=800.0, status=OrderStatus.OPEN,
+                broker_response_ns=1,
+            ))
+            prior_update_ns = broker._orders["2410250001"].broker_update_ns
+            await broker.start()
+            moving = asyncio.create_task(broker.modify_order("2410250001", 800.0))
+            await wait_for_async_action(broker, "queue-same-price-modify")
+            FakeSocket.instances[1].push("on_orders", {"s": "ok", "orders": {
+                "id": "2410250001", "id_fyers": "queue-same-price-modify",
+                "symbol": "NSE:SBIN-EQ", "qty": 10, "type": 1, "side": 1,
+                "status": 6, "filledQty": 0, "limitPrice": 800.0, "tradedPrice": 0,
+            }})
+            order = await asyncio.wait_for(moving, timeout=0.2)
+
+            canonical = broker._orders["2410250001"]
+            assert order.fyers_id == canonical.fyers_id == "queue-same-price-modify"
+            assert order.broker_response_ns != 1
+            assert canonical.broker_response_ns == order.broker_response_ns
+            assert order.broker_update_ns > prior_update_ns
+            await broker.stop()
+
+    asyncio.run(run())
+
+
+def test_native_async_cancel_waits_for_terminal_socket_outcome():
+    async def run():
+        requests = []
+
+        async def handler(request):
+            requests.append(request)
+            return httpx.Response(200, json={"s": "ok", "id_fyers": "queue-cancel"})
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://api-t1.fyers.in/api/v3",
+        ) as http:
+            broker, model = make_async_broker(http)
+            await broker.start()
+            order_sock = FakeSocket.instances[1]
+            cancelling = asyncio.create_task(broker.cancel_order("2410250001"))
+            await wait_for_async_action(broker, "queue-cancel")
+            base = {
+                "id": "2410250001", "id_fyers": "queue-cancel",
+                "symbol": "NSE:SBIN-EQ", "qty": 10, "type": 1, "side": 1,
+                "filledQty": 0, "limitPrice": 800.0, "tradedPrice": 0,
+                "orderTag": "canceltag", "message": "",
+            }
+            order_sock.push("on_orders", {"s": "ok", "orders": base | {"status": 6}})
+            await asyncio.sleep(0.005)
+            assert not cancelling.done()  # an OPEN update does not prove cancellation
+            order_sock.push("on_orders", {"s": "ok", "orders": base | {"status": 1}})
+            order = await asyncio.wait_for(cancelling, timeout=0.2)
+
+            assert order.status == OrderStatus.CANCELLED
+            assert order.fyers_id == "queue-cancel"
+            assert order.client_order_id == "canceltag"
+            assert model.cancelled == []
+            assert requests[0].method == "DELETE"
+            assert json.loads(requests[0].content) == {"id": "2410250001"}
+            await broker.stop()
+
+    asyncio.run(run())
+
+
+def test_native_async_modify_and_cancel_rejections_preserve_working_order():
+    async def run():
+        action_ids = {"PATCH": "reject-modify", "DELETE": "reject-cancel"}
+
+        async def handler(request):
+            return httpx.Response(200, json={
+                "s": "ok", "id_fyers": action_ids[request.method],
+            })
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://api-t1.fyers.in/api/v3",
+        ) as http:
+            broker, _ = make_async_broker(http)
+            await broker._record(Order(
+                id="2410250001", fyers_id="queue-place", client_order_id="workingtag",
+                symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=10,
+                order_type=OrderType.LIMIT, limit_price=800.0, status=OrderStatus.OPEN,
+            ))
+            updates = []
+
+            async def listener(order):
+                updates.append(order)
+
+            broker.on_order_update(listener)
+            await broker.start()
+            order_sock = FakeSocket.instances[1]
+
+            for action_id, action in (
+                ("reject-modify", broker.modify_order("2410250001", 801.0)),
+                ("reject-cancel", broker.cancel_order("2410250001")),
+            ):
+                task = asyncio.create_task(action)
+                await wait_for_async_action(broker, action_id)
+                order_sock.push("on_orders", {"s": "ok", "orders": {
+                    "id": "2410250001", "id_fyers": action_id,
+                    "symbol": "NSE:SBIN-EQ", "qty": 10, "type": 1, "side": 1,
+                    "status": 5, "filledQty": 0, "limitPrice": 800.0,
+                    "tradedPrice": 0, "orderTag": "workingtag",
+                    "message": f"{action_id} rejected",
+                }})
+                with pytest.raises(OrderError, match="rejected"):
+                    await asyncio.wait_for(task, timeout=0.2)
+
+                canonical = broker._orders["2410250001"]
+                assert canonical.status == OrderStatus.OPEN
+                assert canonical.limit_price == 800.0
+                assert canonical.fyers_id == "queue-place"
+
+            # Rejected actions are returned to their callers, never emitted as terminal state
+            # changes for the still-working exchange order.
+            assert updates == []
+            await broker.stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["modify", "cancel"])
+def test_native_async_late_action_rejection_after_lost_queue_ack_preserves_working_order(action):
+    async def run():
+        async def handler(request):
+            raise httpx.ReadTimeout("queue acknowledgement lost", request=request)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://api-t1.fyers.in/api/v3",
+        ) as http:
+            broker, _ = make_async_broker(http)
+            await broker._record(Order(
+                id="2410250001", fyers_id="queue-place", client_order_id="workingtag",
+                symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=10,
+                order_type=OrderType.LIMIT, limit_price=800.0, status=OrderStatus.OPEN,
+            ))
+
+            with pytest.raises(ConnectionError, match="did not respond"):
+                if action == "modify":
+                    await broker.modify_order("2410250001", 801.0)
+                else:
+                    await broker.cancel_order("2410250001")
+            assert not broker._async_existing_action_targets
+
+            # The queue response carrying this id_fyers never reached us. Its distinct action id
+            # still proves that status=5 rejects PATCH/DELETE, not the original working order.
+            await broker._apply_order_update({
+                "id": "2410250001", "id_fyers": f"late-reject-{action}",
+                "symbol": "NSE:SBIN-EQ", "qty": 10, "type": 1, "side": 1,
+                "status": 5, "filledQty": 0, "limitPrice": 800.0,
+                "tradedPrice": 0, "orderTag": "workingtag",
+                "message": f"{action} rejected",
+            })
+
+            canonical = broker._orders["2410250001"]
+            assert canonical.status == OrderStatus.OPEN
+            assert canonical.limit_price == 800.0
+            assert canonical.fyers_id == "queue-place"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["modify", "cancel"])
+def test_native_async_restart_lost_action_ack_does_not_poison_empty_canonical_cache(action):
+    async def run():
+        async def handler(request):
+            raise httpx.ReadTimeout("queue acknowledgement lost", request=request)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://api-t1.fyers.in/api/v3",
+        ) as http:
+            broker, _ = make_async_broker(http)
+            # The first process sends PATCH/DELETE but dies with only an uncertain local marker.
+            assert not broker._orders
+            with pytest.raises(ConnectionError, match="did not respond"):
+                if action == "modify":
+                    await broker.modify_order("2410250001", 801.0)
+                else:
+                    await broker.cancel_order("2410250001")
+            assert "2410250001" in broker._async_uncertain_existing_action_targets
+
+            # A genuinely new broker object has none of process one's canonical/action caches.
+            restarted, _ = make_async_broker(http)
+            updates = []
+
+            async def listener(order):
+                updates.append(order)
+
+            restarted.on_order_update(listener)
+            assert not restarted._orders
+            assert not restarted._async_uncertain_existing_action_targets
+
+            await restarted._apply_order_update({
+                "id": "2410250001", "id_fyers": f"late-restart-reject-{action}",
+                "symbol": "NSE:SBIN-EQ", "qty": 10, "type": 1, "side": 1,
+                "status": 5, "filledQty": 0, "limitPrice": 800.0,
+                "tradedPrice": 0, "orderTag": "workingtag",
+                "productType": "INTRADAY", "message": f"{action} rejected",
+                "reportType": f"{action.title()} Rej",
+            })
+            assert not restarted._orders
+            assert updates == []
+
+            # A later authoritative orderbook/socket OPEN must still become canonical; it cannot
+            # be rejected as a terminal-to-open regression by the lost action's status=5 event.
+            await restarted._apply_order_update({
+                "id": "2410250001", "id_fyers": "queue-place",
+                "symbol": "NSE:SBIN-EQ", "qty": 10, "type": 1, "side": 1,
+                "status": 6, "filledQty": 0, "limitPrice": 800.0,
+                "tradedPrice": 0, "orderTag": "workingtag",
+                "productType": "INTRADAY", "message": "",
+            })
+            await restarted._drain_order_updates()
+            assert restarted._orders["2410250001"].status == OrderStatus.OPEN
+            assert updates[-1].status == OrderStatus.OPEN
+
+    asyncio.run(run())
+
+
+def test_native_async_explicit_new_rejection_overrides_stale_uncertain_action_target():
+    async def run():
+        async def handler(request):
+            raise AssertionError("no HTTP call expected")
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://api-t1.fyers.in/api/v3",
+        ) as http:
+            broker, _ = make_async_broker(http)
+            await broker._record(Order(
+                id="2410250001", fyers_id="queue-place", symbol="NSE:SBIN-EQ",
+                side=Side.BUY, quantity=10, order_type=OrderType.LIMIT,
+                limit_price=800.0, status=OrderStatus.OPEN,
+            ))
+            broker._remember_uncertain_existing_action_target("2410250001")
+
+            await broker._apply_order_update({
+                "id": "2410250001", "id_fyers": "queue-place",
+                "symbol": "NSE:SBIN-EQ", "qty": 10, "type": 1, "side": 1,
+                "status": 5, "filledQty": 0, "limitPrice": 800.0,
+                "tradedPrice": 0, "orderTag": "workingtag",
+                "productType": "INTRADAY", "message": "new order rejected",
+                "reportType": "New Rej",
+            })
+
+            assert broker._orders["2410250001"].status == OrderStatus.REJECTED
+            assert "2410250001" not in broker._async_uncertain_existing_action_targets
+
+    asyncio.run(run())
+
+
+def test_native_async_restart_missing_report_fails_closed_without_blocking_bbo_pump():
+    async def run():
+        requests = []
+
+        async def handler(request):
+            requests.append(request)
+            raise AssertionError("socket rejection handling must not perform inline REST")
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://api-t1.fyers.in/api/v3",
+        ) as http:
+            broker, _ = make_async_broker(http)
+            # Both process-local action state and raw reportType are absent after restart. The
+            # orderbook repeats the same action id, which is not independent New-Rej evidence.
+            await broker._apply_order_update({
+                "id": "2410250001", "id_fyers": "lost-modify-action",
+                "symbol": "NSE:SBIN-EQ", "qty": 10, "type": 1, "side": 1,
+                "status": 5, "filledQty": 0, "limitPrice": 800.0,
+                "tradedPrice": 0, "orderTag": "workingtag",
+                "productType": "INTRADAY", "message": "modify rejected",
+            })
+
+            assert not broker._orders
+            assert "lost-modify-action" in broker._async_existing_action_ids
+            assert requests == []
+
+    asyncio.run(run())
+
+
+def test_native_async_missing_report_rejection_does_not_poison_working_canonical():
+    async def run():
+        async def handler(request):
+            raise AssertionError("ambiguous socket rejection must not perform inline REST")
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://api-t1.fyers.in/api/v3",
+        ) as http:
+            broker, _ = make_async_broker(http)
+            await broker._record(Order(
+                id="2410250001", fyers_id="same-unknown-action",
+                symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=10,
+                order_type=OrderType.LIMIT, limit_price=800.0, status=OrderStatus.OPEN,
+            ))
+
+            await broker._apply_order_update({
+                "id": "2410250001", "id_fyers": "same-unknown-action",
+                "symbol": "NSE:SBIN-EQ", "qty": 10, "type": 1, "side": 1,
+                "status": 5, "filledQty": 0, "limitPrice": 800.0,
+                "tradedPrice": 0, "orderTag": "workingtag",
+                "productType": "INTRADAY", "message": "unclassified rejection",
+            })
+
+            assert broker._orders["2410250001"].status == OrderStatus.OPEN
+            assert "same-unknown-action" in broker._async_existing_action_ids
+
+    asyncio.run(run())
+
+
+def test_native_async_timeout_reconciles_exact_id_through_reused_orderbook_client():
+    async def run():
+        requests = []
+
+        async def handler(request):
+            requests.append(request)
+            if request.method == "POST":
+                return httpx.Response(200, json={"s": "ok", "id_fyers": "queue-fallback"})
+            assert request.method == "GET" and request.url.path == "/api/v3/orders"
+            return httpx.Response(200, json={"s": "ok", "orderBook": [{
+                "id": "2410250001", "id_fyers": "queue-fallback",
+                "symbol": "NSE:SBIN-EQ", "qty": 10, "type": 1, "side": 1,
+                "status": 6, "filledQty": 0, "limitPrice": 800.0,
+                "tradedPrice": 0, "orderTag": "1:fallbacktag", "message": "",
+            }]})
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://api-t1.fyers.in/api/v3",
+        ) as http:
+            broker, model = make_async_broker(http, timeout=0.01)
+            model.orderbook = lambda: (_ for _ in ()).throw(
+                AssertionError("native async get_orders must not use the sync SDK"),
+            )
+            order = await broker.place_order(PlaceOrder(
+                action="place_order", symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=10,
+                order_type=OrderType.LIMIT, limit_price=800.0,
+            ))
+
+            assert order.fyers_id == "queue-fallback"
+            assert order.client_order_id == "fallbacktag"
+            assert [(request.method, request.url.path) for request in requests] == [
+                ("POST", "/api/v3/orders/async"),
+                ("GET", "/api/v3/orders"),
+            ]
+
+    asyncio.run(run())
+
+
+def test_native_async_timeout_keeps_socket_outcome_that_arrives_during_failed_fallback():
+    async def run():
+        broker = None
+
+        async def handler(request):
+            if request.method == "POST":
+                return httpx.Response(200, json={
+                    "s": "ok", "id_fyers": "socket-during-failed-get",
+                })
+            assert broker is not None
+            await broker._apply_order_update({
+                "id": "2410250001", "id_fyers": "socket-during-failed-get",
+                "symbol": "NSE:SBIN-EQ", "qty": 1, "type": 2, "side": 1,
+                "status": 2, "filledQty": 1, "tradedPrice": 800.0,
+                "orderTag": "timeoutedge", "message": "",
+            })
+            raise httpx.ReadTimeout("orderbook fallback failed", request=request)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://api-t1.fyers.in/api/v3",
+        ) as http:
+            broker, _ = make_async_broker(http, timeout=0.01)
+            order = await broker.place_order(PlaceOrder(
+                action="place_order", symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=1,
+                client_order_id="timeoutedge",
+            ))
+
+            assert order.status == OrderStatus.FILLED
+            assert order.fyers_id == "socket-during-failed-get"
+            assert order.client_order_id == "timeoutedge"
+
+    asyncio.run(run())
+
+
+def test_native_async_http_ack_without_socket_or_exact_orderbook_row_is_not_success():
+    async def run():
+        async def handler(request):
+            if request.method == "POST":
+                return httpx.Response(200, json={"s": "ok", "id_fyers": "missing-outcome"})
+            return httpx.Response(200, json={"s": "ok", "orderBook": [{
+                "id": "other", "id_fyers": "different-action",
+                "symbol": "NSE:SBIN-EQ", "qty": 1, "type": 2, "side": 1, "status": 2,
+            }]})
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://api-t1.fyers.in/api/v3",
+        ) as http:
+            broker, _ = make_async_broker(http, timeout=0.01)
+            with pytest.raises(ConnectionError, match="outcome unavailable"):
+                await broker.place_order(PlaceOrder(
+                    action="place_order", symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=1,
+                ))
 
     asyncio.run(run())
 
@@ -370,6 +1008,38 @@ def test_stop_drains_socket_events_and_deferred_order_updates():
     asyncio.run(run())
 
 
+def test_stop_fails_pending_native_async_waiter_and_closes_only_owned_http_client():
+    async def run():
+        async def handler(request):
+            return httpx.Response(200, json={"s": "ok", "id_fyers": "pending-stop"})
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://api-t1.fyers.in/api/v3",
+        ) as injected:
+            broker, _ = make_async_broker(injected, timeout=10)
+            await broker.start()
+            placing = asyncio.create_task(broker.place_order(PlaceOrder(
+                action="place_order", symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=1,
+            )))
+            await wait_for_async_action(broker, "pending-stop")
+            await broker.stop()
+            with pytest.raises(ConnectionError, match="broker stopped"):
+                await placing
+            assert not injected.is_closed
+
+        owned_broker = FyersBroker(
+            client_id="XB12345-100", access_token="tok",
+            log_dir="/tmp/autotrade-test-logs", model=FakeModel(), async_orders=True,
+            data_socket_factory=FakeSocket, order_socket_factory=FakeSocket,
+        )
+        owned = owned_broker._async_http
+        assert owned is not None and not owned.is_closed
+        await owned_broker.stop()
+        assert owned.is_closed
+
+    asyncio.run(run())
+
+
 def test_place_orders_uses_fyers_native_multi_order_and_preserves_leg_results():
     async def run():
         broker, model = make_broker()
@@ -497,6 +1167,54 @@ def test_fresh_full_mode_bbo_serves_depth_without_rest():
         })
         await asyncio.wait_for(broker._events.join(), timeout=0.2)
         assert await broker.get_depth("NSE:SBIN-EQ") == Depth(bid=799.25, ask=0)
+
+    asyncio.run(run())
+
+
+def test_exit_bbo_age_limit_falls_back_without_evicting_entry_quote(monkeypatch):
+    import app.brokers.fyers as fyers_module
+
+    now = [100.0]
+    monkeypatch.setattr(fyers_module, "monotonic", lambda: now[0])
+
+    async def run():
+        broker, model = make_broker()
+        calls = []
+        original_depth = model.depth
+
+        def counted_depth(data):
+            calls.append(data)
+            return original_depth(data)
+
+        model.depth = counted_depth
+        await broker.start()
+        await broker.subscribe(["NSE:SBIN-EQ"])
+        data_sock = FakeSocket.instances[0]
+        data_sock.push("on_message", {
+            "symbol": "NSE:SBIN-EQ", "ltp": 800.0,
+            "bid_price": 799.5, "ask_price": 800.5, "type": "sf",
+        })
+        await asyncio.wait_for(broker._events.join(), timeout=0.2)
+
+        now[0] += 0.249
+        fresh = await broker.get_depth("NSE:SBIN-EQ", stream_max_age=0.25)
+        assert fresh == Depth(bid=799.5, ask=800.5)
+        assert fresh.source == "stream"
+        assert fresh.age_ms == pytest.approx(249.0)
+        assert calls == []
+
+        now[0] += 0.002
+        exit_depth = await broker.get_depth("NSE:SBIN-EQ", stream_max_age=0.25)
+        assert exit_depth == Depth(bid=799.5, ask=800.5)
+        assert exit_depth.source == "rest"
+        assert calls == [{"symbol": "NSE:SBIN-EQ", "ohlcv_flag": 1}]
+
+        # Rejecting the quote for a latency-sensitive exit must not discard it for ordinary
+        # callers, whose existing one-second freshness budget is deliberately unchanged.
+        ordinary = await broker.get_stream_depth("NSE:SBIN-EQ")
+        assert ordinary == Depth(bid=799.5, ask=800.5)
+        assert ordinary.source == "stream"
+        assert ordinary.age_ms == pytest.approx(251.0)
 
     asyncio.run(run())
 
@@ -821,6 +1539,14 @@ def test_order_tag_maps_to_client_order_id():
     assert _order_from_fyers(row | {"orderTag": "abc123"}).client_order_id == "abc123"
     assert _order_from_fyers(row | {"orderTag": "2:Untagged"}).client_order_id is None
     assert _order_from_fyers(row).client_order_id is None
+    timed = _order_from_fyers(row | {
+        "orderDateTime": "03-Dec-2026 14:53:57", "exchOrdId": "1200000196713924",
+        "id_fyers": "25120300000042",
+    })
+    assert timed.broker_event_at.isoformat() == "2026-12-03T09:23:57+00:00"
+    assert timed.exchange_order_id == "1200000196713924"
+    assert timed.fyers_id == "25120300000042"
+    assert _order_from_fyers(row | {"status": 7}).status == OrderStatus.CANCELLED
 
 
 def test_stop_orders_and_product_map_to_fyers():
@@ -845,6 +1571,18 @@ def test_stop_orders_and_product_map_to_fyers():
     order = _order_from_fyers({"id": "1", "symbol": "NSE:SBIN-EQ", "qty": 1, "type": 3, "side": -1,
                                "status": 6, "limitPrice": 0, "stopPrice": 790.0})
     assert (order.order_type, order.trigger_price, order.limit_price) == (OrderType.SL_M, 790.0, None)
+    assert _order_from_fyers({
+        "id": "2", "symbol": "NSE:SBIN-EQ", "qty": 1, "type": 1, "side": 1,
+        "status": 6, "productType": "INTRADAY",
+    }).product == Product.INTRADAY
+    assert _order_from_fyers({
+        "id": "3", "symbol": "NSE:SBIN-EQ", "qty": 1, "type": 1, "side": 1,
+        "status": 6, "productType": "CNC",
+    }).product == Product.DELIVERY
+    assert _order_from_fyers({
+        "id": "4", "symbol": "NSE:NIFTY26NOVFUT", "qty": 75, "type": 1, "side": -1,
+        "status": 6, "productType": "MARGIN",
+    }).product == Product.DELIVERY
 
 
 def test_market_depth_and_modify():

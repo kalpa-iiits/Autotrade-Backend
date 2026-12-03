@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from time import monotonic_ns
 from typing import Awaitable, Callable, Literal
@@ -61,6 +61,12 @@ class Depth:
 
     bid: float
     ask: float
+    # Optional execution telemetry. Excluded from equality so existing broker-neutral callers
+    # and tests can continue comparing only the executable prices.
+    source: str | None = field(default=None, compare=False)
+    age_ms: float | None = field(default=None, compare=False)
+    bid_quantity: int | None = field(default=None, compare=False)
+    ask_quantity: int | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -234,14 +240,32 @@ class Broker(ABC):
             if order.broker_response_ns is not None and prev.broker_response_ns is None:
                 prev.broker_response_ns = order.broker_response_ns
                 prev.broker_response_at = order.broker_response_at
-            if (prev.status, prev.filled_quantity, prev.filled_price) == (
-                order.status, order.filled_quantity, order.filled_price
+            order.broker_response_ns = order.broker_response_ns or prev.broker_response_ns
+            order.broker_response_at = order.broker_response_at or prev.broker_response_at
+            # Metadata-only socket updates are not broadcast, but must still enrich the
+            # retained order so a later native-async waiter can correlate by broker action id.
+            prev.client_order_id = prev.client_order_id or order.client_order_id
+            # id_fyers identifies the action, not the exchange order. A later modify/cancel on
+            # the same order must replace the placement action id even when state is unchanged.
+            prev.fyers_id = order.fyers_id or prev.fyers_id
+            prev.exchange_order_id = prev.exchange_order_id or order.exchange_order_id
+            prev.broker_event_at = order.broker_event_at or prev.broker_event_at
+            if (
+                prev.status, prev.filled_quantity, prev.filled_price,
+                prev.limit_price, prev.trigger_price,
+            ) == (
+                order.status, order.filled_quantity, order.filled_price,
+                order.limit_price, order.trigger_price,
             ) or moves_backwards(prev.status, prev.filled_quantity, order.status, order.filled_quantity):
                 if wait_for_deferred:
                     await self._drain_order_updates()
                 return prev
             order.created_at = prev.created_at
             order.client_order_id = order.client_order_id or prev.client_order_id
+            order.product = order.product or prev.product
+            order.fyers_id = order.fyers_id or prev.fyers_id
+            order.exchange_order_id = order.exchange_order_id or prev.exchange_order_id
+            order.broker_event_at = order.broker_event_at or prev.broker_event_at
         order.updated_at = _now()
         self._orders[order.id] = order
         await self._emit_order(order, wait_for_deferred=wait_for_deferred)
@@ -271,7 +295,9 @@ class Broker(ABC):
     async def unsubscribe(self, symbols: list[str]) -> None:
         """Stop streaming ticks for symbols no client wants any more."""
 
-    async def get_stream_depth(self, symbol: str) -> Depth | None:
+    async def get_stream_depth(
+        self, symbol: str, *, max_age: float | None = None,
+    ) -> Depth | None:
         """Return only a fresh streamed BBO, without making a REST request."""
         return None
 
@@ -302,7 +328,9 @@ class Broker(ABC):
         """Tradable cash-market instruments, using this broker's exact symbol spelling."""
         raise OrderError(f"{type(self).__name__} does not provide an instrument catalogue")
 
-    async def get_depth(self, symbol: str) -> Depth | None:
+    async def get_depth(
+        self, symbol: str, *, stream_max_age: float | None = None,
+    ) -> Depth | None:
         """Best bid and ask for `symbol`, or None if this broker doesn't provide market depth."""
         return None
 

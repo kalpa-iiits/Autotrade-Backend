@@ -165,10 +165,12 @@ class PaperBroker(Broker):
         await self._emit_order(order)
         return order
 
-    async def get_depth(self, symbol: str) -> Depth | None:
+    async def get_depth(
+        self, symbol: str, *, stream_max_age: float | None = None,
+    ) -> Depth | None:
         """No order book here: both sides at the last price."""
         price = self.prices.get(symbol)
-        return Depth(bid=price, ask=price) if price is not None else None
+        return Depth(bid=price, ask=price, source="paper", age_ms=0.0) if price is not None else None
 
     async def modify_order(self, order_id: str, limit_price: float) -> Order:
         async with self._lock:

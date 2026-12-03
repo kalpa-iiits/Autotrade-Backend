@@ -156,6 +156,7 @@ def test_fresh_generated_order_id_skips_the_ledger_lookup(client, monkeypatch):
             self.placed = []
 
         async def place_order(self, req):
+            events.append(("broker", req.client_order_id))
             order = Order(
                 client_order_id=req.client_order_id,
                 symbol=req.symbol,
@@ -182,13 +183,22 @@ def test_fresh_generated_order_id_skips_the_ledger_lookup(client, monkeypatch):
 
     service = BrokerService(settings, no_broker, name="paper", account_id=1)
     service.broker = broker = ImmediateBroker()
+    events = []
+
+    def prepared(req):
+        assert req.client_order_id
+        events.append(("prepared", req.client_order_id))
 
     async def scenario():
         generated = await service.place_order(PlaceOrder(
             action="place_order", symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=1,
-        ))
+        ), on_prepared=prepared)
         assert generated.client_order_id
         assert lookups == []
+        assert events == [
+            ("prepared", generated.client_order_id),
+            ("broker", generated.client_order_id),
+        ]
 
         explicit = await service.place_order(PlaceOrder(
             action="place_order", symbol="NSE:TCS-EQ", side=Side.BUY, quantity=1,
@@ -196,6 +206,7 @@ def test_fresh_generated_order_id_skips_the_ledger_lookup(client, monkeypatch):
         ))
         assert explicit.client_order_id == "explicit1"
         assert lookups == [(1, "explicit1")]
+        assert events[-1] == ("broker", "explicit1")
 
     run(client, scenario)
     assert len(broker.placed) == 2

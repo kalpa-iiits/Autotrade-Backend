@@ -54,15 +54,24 @@ async def find_by_client_order_id(account_id: int, client_order_id: str) -> Orde
 
 
 async def recorded_states(account_id: int, order_ids: list[str]) -> dict[str, tuple]:
-    """order id -> (status, filled quantity, filled price) as recorded, for the given ids."""
+    """Order id -> status/fills/limit state as recorded, for the given ids."""
     if not order_ids:
         return {}
     async with db.session() as s:
         rows = await s.execute(
-            select(OrderRecord.id, OrderRecord.status, OrderRecord.filled_quantity, OrderRecord.filled_price)
+            select(
+                OrderRecord.id,
+                OrderRecord.status,
+                OrderRecord.filled_quantity,
+                OrderRecord.filled_price,
+                OrderRecord.limit_price,
+            )
             .where(OrderRecord.account_id == account_id, OrderRecord.id.in_(order_ids))
         )
-        return {oid: (status, filled, price) for oid, status, filled, price in rows}
+        return {
+            oid: (status, filled, price, limit_price)
+            for oid, status, filled, price, limit_price in rows
+        }
 
 
 async def list_events(account_id: int, order_id: str) -> list[dict]:

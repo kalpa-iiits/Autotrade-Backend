@@ -2,6 +2,7 @@
 it and a broker login can reconnect it. There is one per broker account."""
 
 import asyncio
+import inspect
 import logging
 from datetime import date, datetime
 from decimal import Decimal
@@ -37,13 +38,21 @@ def _today_ist() -> date:
     return datetime.now(IST).date()
 
 
-def _state(order: Order) -> tuple[str, int, Decimal | None]:
+def _money(value: float | Decimal | None) -> Decimal | None:
+    return Decimal(str(value)).quantize(Decimal("0.0001")) if value is not None else None
+
+
+def _state(order: Order) -> tuple[str, int, Decimal | None, Decimal | None]:
     """What the ledger records about an order, normalised the way the ledger stores it."""
     filled = order.filled_quantity
     if order.status == OrderStatus.FILLED and not filled:
         filled = order.quantity
-    price = Decimal(str(order.filled_price)).quantize(Decimal("0.0001")) if order.filled_price else None
-    return order.status.value, filled, price
+    return (
+        order.status.value,
+        filled,
+        _money(order.filled_price) if order.filled_price else None,
+        _money(order.limit_price),
+    )
 
 
 class BrokerService:
@@ -259,15 +268,35 @@ class BrokerService:
 
     # ---------- orders ----------
 
-    async def place_order(self, req: PlaceOrder, *, priority: bool = False) -> Order:
+    async def place_order(
+        self,
+        req: PlaceOrder,
+        *,
+        priority: bool = False,
+        on_prepared: Callable[[PlaceOrder], Awaitable[None] | None] | None = None,
+    ) -> Order:
         """Place an order at most once per client order id (one is made up if missing).
         Placing again with the same id, also while the first call is still running, returns
-        that order instead of sending a second one. Every order placement goes through here."""
+        that order instead of sending a second one. Every order placement goes through here.
+
+        ``on_prepared`` runs for a new, generated client order id before the physical request
+        starts. It may be async so StrategyRunner can durably record the id/intent before any
+        bytes are sent, while also registering in-memory ownership for a WebSocket update that
+        beats the HTTP acknowledgement. Explicit ids are recovery calls and keep their existing
+        ownership record instead of invoking this callback again.
+        """
         broker = self.require()
         generated = req.client_order_id is None
         if generated:
             req = req.model_copy(update={"client_order_id": new_client_order_id()})
         cid = req.client_order_id
+        # Only a brand-new generated id represents a physical first submission.  Explicit ids
+        # are retries/recovery calls; invoking the hot-path callback for those could replace the
+        # runner's original ownership record while it is reconciling an uncertain outcome.
+        if generated and on_prepared is not None:
+            prepared = on_prepared(req)
+            if inspect.isawaitable(prepared):
+                await prepared
         task = self._placing.get(cid)
         if task is None:
             # A locally generated id cannot already be in the ledger. Avoid a database round
@@ -320,6 +349,10 @@ class BrokerService:
         for request in prepared:
             self._unknown_outcome.discard(request.client_order_id)
         return orders
+
+    def confirm_client_order_id(self, client_order_id: str) -> None:
+        """A broker socket/order-book update resolved a previously unknown placement."""
+        self._unknown_outcome.discard(client_order_id)
 
     async def _place_once(
         self, broker: Broker, req: PlaceOrder, *, check_history: bool = True,

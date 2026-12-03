@@ -1,9 +1,10 @@
-"""Fyers API v3 broker: real orders via REST, live ticks and order updates via WebSockets.
+"""Fyers API v3 broker: native-async orders plus live WebSocket market/order updates.
 
-The Fyers SDK is synchronous and runs its sockets on its own threads, so REST calls go
-through asyncio.to_thread and socket callbacks hop back onto the event loop through one queue.
-In-memory listeners see ticks and order updates there, in order; durable order bookkeeping
-continues on Broker's own ordered chain so it cannot hold up later ticks.
+Production single-order actions use FYERS' asynchronous HTTP queue and reconcile the exact
+``id_fyers`` outcome on the General WebSocket (or a bounded orderbook fallback). Remaining SDK
+calls are synchronous and run through ``asyncio.to_thread``. Socket callbacks hop from SDK
+threads onto the event loop through one queue; durable bookkeeping continues on Broker's own
+ordered chain so it cannot hold up later ticks.
 """
 
 import asyncio
@@ -12,9 +13,12 @@ import io
 import logging
 import math
 import re
+from collections import OrderedDict
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from time import monotonic, monotonic_ns
+from typing import Callable
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -63,6 +67,8 @@ SOCKET_WATCHDOG_INTERVAL = 10.0  # seconds between liveness checks
 SOCKET_DOWN_CHECKS = 3  # ~30s down before we report a socket or restart it
 SOCKET_FAST_RESYNC_CHECKS = 60  # check the order book every 10s for the first ~10 min of an outage
 SHUTDOWN_DRAIN_TIMEOUT = 10.0
+FYERS_API_BASE_URL = "https://api-t1.fyers.in/api/v3"
+ASYNC_ORDER_RESULT_CACHE_SIZE = 500
 # Full-mode SymbolUpdate carries exchange top-of-book bid/ask. Reuse it only briefly; stale
 # or missing streamed depth falls back to FYERS REST in ``get_depth``.
 LIVE_BBO_MAX_AGE = 1.0
@@ -99,6 +105,9 @@ FYERS_STATUS = {
     4: OrderStatus.OPEN,  # transit
     5: OrderStatus.REJECTED,
     6: OrderStatus.OPEN,  # pending
+    # FYERS reports an expired DAY/trigger order as status 7. Our broker-neutral model has no
+    # EXPIRED state; CANCELLED is the equivalent terminal, unfilled outcome.
+    7: OrderStatus.CANCELLED,
 }
 FYERS_ORDER_TYPE = {OrderType.LIMIT: 1, OrderType.MARKET: 2, OrderType.SL_M: 3, OrderType.SL: 4}
 FYERS_ORDER_TYPE_OF = {code: t for t, code in FYERS_ORDER_TYPE.items()}
@@ -251,6 +260,18 @@ def _product_type(req: PlaceOrder, default: str) -> str:
     if req.product == Product.DELIVERY:
         return "MARGIN" if _is_derivative(req.symbol) else "CNC"
     return default
+
+
+def _product_from_fyers(value) -> Product | None:
+    """Map FYERS orderbook/socket productType back to broker-neutral position ownership."""
+    product = str(value or "").upper()
+    if product == "INTRADAY":
+        return Product.INTRADAY
+    if product in {"CNC", "MARGIN"}:
+        return Product.DELIVERY
+    return None
+
+
 FYERS_SIDE = {Side.BUY: 1, Side.SELL: -1}
 
 
@@ -258,6 +279,25 @@ def _client_order_id(tag) -> str | None:
     """Our client order id from a Fyers orderTag ("abc123", or with a "1:" style prefix)."""
     tag = str(tag or "").rsplit(":", 1)[-1]
     return tag if tag and tag != "Untagged" else None
+
+
+def _broker_event_at(value) -> datetime | None:
+    """FYERS OMS/trade time, normalized from IST to UTC when present."""
+    if not value:
+        return None
+    text = str(value).strip()
+    for pattern in ("%d-%b-%Y %H:%M:%S", "%d-%m-%Y %H:%M:%S"):
+        try:
+            return datetime.strptime(text, pattern).replace(tzinfo=IST).astimezone(timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def _normalized_report_type(data: dict) -> str:
+    """FYERS action kind retained from the raw General Socket payload."""
+    value = data.get("reportType") or data.get("report_type") or ""
+    return re.sub(r"[^a-z]+", " ", str(value).lower()).strip()
 
 
 def _order_from_fyers(data: dict) -> Order:
@@ -272,10 +312,14 @@ def _order_from_fyers(data: dict) -> Order:
         order_type=order_type,
         limit_price=data.get("limitPrice") if order_type in (OrderType.LIMIT, OrderType.SL) else None,
         trigger_price=data.get("stopPrice") if order_type in (OrderType.SL, OrderType.SL_M) else None,
+        product=_product_from_fyers(data.get("productType")),
         status=FYERS_STATUS.get(data.get("status"), OrderStatus.OPEN),
         filled_quantity=int(data.get("filledQty") or 0),
         filled_price=data.get("tradedPrice") or None,
         reason=data.get("message") or None,
+        broker_event_at=_broker_event_at(data.get("orderDateTime")),
+        exchange_order_id=str(data.get("exchOrdId") or "") or None,
+        fyers_id=str(data.get("id_fyers") or "") or None,
     )
 
 
@@ -290,6 +334,10 @@ class FyersBroker(Broker):
         data_socket_factory=None,
         order_socket_factory=None,
         watchdog_interval: float = SOCKET_WATCHDOG_INTERVAL,
+        action_model=None,
+        async_orders: bool = False,
+        async_order_timeout: float = 2.0,
+        async_http_client: httpx.AsyncClient | None = None,
     ) -> None:
         super().__init__()
         if not client_id or not access_token:
@@ -306,9 +354,55 @@ class FyersBroker(Broker):
         self._log_dir = str(Path(log_dir).resolve())
         Path(self._log_dir).mkdir(parents=True, exist_ok=True)
 
-        self._model = model or fyersModel.FyersModel(
-            client_id=client_id, token=access_token, is_async=False, log_path=self._log_dir
+        def new_model():
+            return fyersModel.FyersModel(
+                client_id=client_id, token=access_token, is_async=False, log_path=self._log_dir,
+            )
+
+        self._model = model or new_model()
+        # An early order-socket OPEN can start a protective reprice before the synchronous
+        # placement request returns. Keep modify/cancel on a separate SDK client in production:
+        # the FYERS SDK's shared requests session is not documented as thread-safe. Tests and
+        # callers that inject one fake model retain the historical single-model behavior unless
+        # they explicitly inject a second action model.
+        self._action_model = (
+            action_model
+            if action_model is not None
+            else (self._model if model is not None else new_model())
         )
+        if async_order_timeout <= 0:
+            raise ValueError("async_order_timeout must be positive")
+        self._async_orders = async_orders
+        self._async_order_timeout = async_order_timeout
+        self._owns_async_http = bool(async_orders and async_http_client is None)
+        self._async_http = async_http_client
+        if async_orders and self._async_http is None:
+            self._async_http = httpx.AsyncClient(
+                base_url=FYERS_API_BASE_URL,
+                headers={
+                    "Authorization": self._socket_token,
+                    "Content-Type": "application/json",
+                    "version": "3",
+                },
+                timeout=async_order_timeout,
+            )
+        # The WebSocket can beat the HTTP coroutine back onto the event loop. Keep a bounded
+        # result cache so an exact id_fyers update is never lost in that small race window.
+        self._async_order_waiters: dict[
+            str, tuple[asyncio.Future[Order], Callable[[Order], bool], int, datetime]
+        ] = {}
+        self._async_order_results: OrderedDict[str, Order] = OrderedDict()
+        # A rejected modify/cancel describes that action, not necessarily the state of the
+        # original working order. Track both the in-flight target (covers socket-before-HTTP)
+        # and the returned action id (covers late socket/fallback events) so such a rejection is
+        # resolved to its caller without poisoning the canonical order cache as terminal.
+        self._async_existing_action_targets: dict[str, int] = {}
+        self._async_existing_action_ids: OrderedDict[str, None] = OrderedDict()
+        # A transport failure can hide a PATCH/DELETE id_fyers. Retain the exchange order target
+        # for missing-report fallbacks in this process; raw report_type is the crash-safe primary
+        # discriminator after restart, when every process-local cache is necessarily empty.
+        self._async_uncertain_existing_action_targets: OrderedDict[str, None] = OrderedDict()
+        self._stopped = False
         self._data_socket_factory = data_socket_factory or data_ws.FyersDataSocket
         self._order_socket_factory = order_socket_factory or order_ws.FyersOrderSocket
 
@@ -363,11 +457,26 @@ class FyersBroker(Broker):
             on_error=lambda msg: self._on_socket_error("order", msg),
             on_close=lambda msg: log.info("Fyers order socket closed: %s", msg),
         )
+        # FYERS' SDK currently drops raw `report_type`, the only process-restart-safe way to
+        # distinguish New Rej from Modify/Cancel Rej for the same exchange order. Extend its
+        # instance mapper before connect without patching site-packages globally.
+        order_mapper = getattr(self._order_socket, "order_mapper", None)
+        if isinstance(order_mapper, dict):
+            order_mapper.setdefault("report_type", "reportType")
         await asyncio.to_thread(self._data_socket.connect)
         await asyncio.to_thread(self._order_socket.connect)
         self._watchdog = asyncio.create_task(self._run_watchdog())
 
     async def stop(self) -> None:
+        self._stopped = True
+        # Do this before potentially slow SDK socket shutdown so callers never remain stuck on
+        # an outcome which can no longer arrive through this broker instance.
+        for future, *_ in self._async_order_waiters.values():
+            if not future.done():
+                future.set_exception(ConnectionError(
+                    "FYERS broker stopped before the async order outcome arrived",
+                ))
+        self._async_order_waiters.clear()
         if self._watchdog is not None:
             self._watchdog.cancel()
             try:
@@ -412,6 +521,15 @@ class FyersBroker(Broker):
         # the event pump drained. A stopped broker must expose no stale streamed book.
         self._live_depth.clear()
         await self._drain_order_updates(timeout=SHUTDOWN_DRAIN_TIMEOUT)
+        self._async_order_results.clear()
+        self._async_existing_action_targets.clear()
+        self._async_existing_action_ids.clear()
+        self._async_uncertain_existing_action_targets.clear()
+        if self._owns_async_http and self._async_http is not None:
+            try:
+                await self._async_http.aclose()
+            except Exception:
+                log.warning("Error while closing FYERS async HTTP client", exc_info=True)
 
     async def _run_watchdog(self) -> None:
         """The SDK retries a dropped socket on its own, then gives up for good. Keep the banner
@@ -547,7 +665,23 @@ class FyersBroker(Broker):
         bid = positive_price(message.get("bid_price"))
         ask = positive_price(message.get("ask_price"))
         if bid or ask:
-            self._live_depth[symbol] = (received_at, Depth(bid=bid, ask=ask))
+            def positive_quantity(*names: str) -> int | None:
+                for name in names:
+                    try:
+                        quantity = int(message.get(name) or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if quantity > 0:
+                        return quantity
+                return None
+
+            self._live_depth[symbol] = (received_at, Depth(
+                bid=bid,
+                ask=ask,
+                source="stream",
+                bid_quantity=positive_quantity("bid_size", "bid_qty", "bid_quantity"),
+                ask_quantity=positive_quantity("ask_size", "ask_qty", "ask_quantity"),
+            ))
         elif "bid_price" in message or "ask_price" in message:
             # An explicitly empty book must not leave an older quote looking current.
             self._live_depth.pop(symbol, None)
@@ -558,7 +692,111 @@ class FyersBroker(Broker):
         if data and "id" in data:
             # Apply runner state now, but let durable/UI listeners finish on Broker's ordered
             # background chain so an SQLite commit cannot hold up later market-data ticks.
-            self._schedule(self._record(_order_from_fyers(data), wait_for_deferred=False))
+            self._schedule(self._apply_order_update(dict(data)))
+
+    async def _apply_order_update(self, data: dict) -> None:
+        incoming = _order_from_fyers(data)
+        report_type = _normalized_report_type(data)
+        explicit_action_rejection = bool(
+            incoming.status == OrderStatus.REJECTED
+            and report_type.startswith(("modify rej", "cancel rej"))
+        )
+        explicit_new_rejection = bool(
+            incoming.status == OrderStatus.REJECTED
+            and report_type.startswith("new rej")
+        )
+        fyers_id = incoming.fyers_id
+        waiter = self._async_order_waiters.get(fyers_id or "")
+        if waiter is not None:
+            incoming.broker_response_ns = waiter[2]
+            incoming.broker_response_at = waiter[3]
+        canonical = self._orders.get(incoming.id)
+        rejected_new_action_on_working_order = bool(
+            canonical is not None
+            and canonical.status not in {
+                OrderStatus.CANCELLED, OrderStatus.FILLED, OrderStatus.REJECTED,
+            }
+            and canonical.fyers_id
+            and fyers_id
+            and canonical.fyers_id != fyers_id
+        )
+        known_action_rejection = bool(
+            incoming.status == OrderStatus.REJECTED
+            and (
+                incoming.id in self._async_existing_action_targets
+                or (fyers_id and fyers_id in self._async_existing_action_ids)
+                # Covers a lost async PATCH/DELETE queue acknowledgement: its action id was
+                # never available to remember, but it is distinct from the placement action on
+                # the still-working canonical order.
+                or rejected_new_action_on_working_order
+            )
+        )
+        action_rejection = bool(
+            explicit_action_rejection
+            or (not explicit_new_rejection and known_action_rejection)
+        )
+        if (
+            incoming.status == OrderStatus.REJECTED
+            and not explicit_action_rejection
+            and not explicit_new_rejection
+            and not known_action_rejection
+            and waiter is None
+        ):
+            # Missing report_type is intrinsically ambiguous after a crash. Fail closed without
+            # awaiting REST on the single socket/BBO event pump; later background resync supplies
+            # canonical truth. An explicit New Rej is the only safe socket-side terminal proof.
+            action_rejection = True
+            log.warning(
+                "Ignoring ambiguous FYERS rejection for working order %s (action %s)",
+                incoming.id,
+                fyers_id or "unknown",
+            )
+        if action_rejection and fyers_id:
+            # Once identified, the action id is the bounded process-local tombstone for duplicate
+            # events; the broader uncertain target can be removed safely.
+            self._remember_existing_action_id(fyers_id)
+        if (
+            report_type.startswith(("modify ", "cancel "))
+            or explicit_new_rejection
+            or incoming.status in {OrderStatus.CANCELLED, OrderStatus.FILLED}
+            or action_rejection
+        ):
+            self._async_uncertain_existing_action_targets.pop(incoming.id, None)
+        if action_rejection:
+            # Do not emit/store this as the exchange order's terminal state. The original order
+            # may still be OPEN (and its protective chaser must stay alive); the caller below
+            # receives this separate rejected-action snapshot and performs a throttled resync.
+            order = incoming
+        else:
+            order = await self._record(incoming, wait_for_deferred=False)
+        if not fyers_id:
+            return
+        # A single exchange order receives a new id_fyers for every modify/cancel. Cache an
+        # action-specific snapshot so a later update cannot mutate an earlier correlation.
+        outcome_updates = {
+            "fyers_id": fyers_id,
+            # _record can deliberately dedupe a same-state action update. Its action snapshot
+            # still needs the receipt/event timing of this exact General Socket message.
+            "broker_update_ns": incoming.broker_update_ns,
+            "broker_event_at": incoming.broker_event_at or order.broker_event_at,
+            "updated_at": incoming.updated_at,
+        }
+        if waiter is not None:
+            # broker_response_* is per action. A same-price modify may reuse the canonical
+            # placement Order, but its returned snapshot must carry the modify queue ack.
+            outcome_updates.update({
+                "broker_response_ns": waiter[2], "broker_response_at": waiter[3],
+            })
+        outcome = order.model_copy(update=outcome_updates)
+        self._async_order_results.pop(fyers_id, None)
+        self._async_order_results[fyers_id] = outcome
+        while len(self._async_order_results) > ASYNC_ORDER_RESULT_CACHE_SIZE:
+            self._async_order_results.popitem(last=False)
+        waiter = self._async_order_waiters.get(fyers_id)
+        if waiter is not None:
+            future, accepts, _, _ = waiter
+            if not future.done() and accepts(outcome):
+                future.set_result(outcome)
 
     def _schedule(self, coro) -> None:
         loop, events = self._loop, self._events
@@ -686,6 +924,183 @@ class FyersBroker(Broker):
 
     # ---------- orders ----------
 
+    async def _async_api_json(
+        self, method: str, path: str, payload: dict | None = None,
+    ) -> tuple[dict, int, datetime]:
+        """Call FYERS on the reusable async connection and capture queue-ack timing."""
+        if self._async_http is None:
+            raise RuntimeError("FYERS native async orders are not enabled")
+        if self._stopped:
+            raise ConnectionError("FYERS broker is stopped")
+        kwargs = {"json": payload} if payload is not None else {}
+        try:
+            response = await self._async_http.request(method, path, **kwargs)
+        except (httpx.HTTPError, RuntimeError) as error:
+            raise ConnectionError(f"FYERS {method} {path} did not respond: {error}") from error
+        if self._stopped:
+            raise ConnectionError("FYERS broker stopped while the request was in flight")
+        response_ns = monotonic_ns()
+        response_at = datetime.now(timezone.utc)
+        try:
+            body = response.json()
+        except ValueError as error:
+            raise ConnectionError(
+                f"FYERS {method} {path} returned an invalid response",
+            ) from error
+        if not isinstance(body, dict):
+            raise ConnectionError(f"FYERS {method} {path} returned an invalid response")
+        if response.status_code >= 500:
+            raise ConnectionError(
+                body.get("message") or f"FYERS {method} {path} failed with HTTP {response.status_code}",
+            )
+        if response.status_code >= 400:
+            raise OrderError(
+                body.get("message") or f"FYERS {method} {path} failed with HTTP {response.status_code}",
+            )
+        if not 200 <= response.status_code < 300:
+            raise ConnectionError(
+                body.get("message") or f"FYERS {method} {path} returned HTTP {response.status_code}",
+            )
+        return body, response_ns, response_at
+
+    async def _queue_async_order(
+        self, method: str, payload: dict,
+    ) -> tuple[str, int, datetime]:
+        response, response_ns, response_at = await self._async_api_json(
+            method, "/orders/async", payload,
+        )
+        if response.get("s") != "ok":
+            raise OrderError(response.get("message") or "FYERS rejected the async order request")
+        fyers_id = str(response.get("id_fyers") or "")
+        if not fyers_id:
+            # A 2xx without the documented queue id is not proof that the action was rejected
+            # or accepted. Force the caller's normal unknown-outcome reconciliation path.
+            raise ConnectionError("FYERS async order acknowledgement had no id_fyers")
+        return fyers_id, response_ns, response_at
+
+    async def _await_async_order(
+        self,
+        fyers_id: str,
+        accepts: Callable[[Order], bool],
+        response_ns: int,
+        response_at: datetime,
+    ) -> Order:
+        """Wait for an exact WebSocket action id, then make one bounded orderbook fallback."""
+        if self._stopped:
+            raise ConnectionError("FYERS broker stopped before the async order outcome arrived")
+        cached = self._async_order_results.get(fyers_id)
+        if cached is not None and accepts(cached):
+            cached.broker_response_ns = response_ns
+            cached.broker_response_at = response_at
+            # The socket can be processed before the HTTP coroutine resumes. Its result cache
+            # is an action snapshot, so also enrich the canonical object retained by Broker;
+            # deferred telemetry listeners receive that object while the drain below completes.
+            canonical = self._orders.get(cached.id)
+            if canonical is not None and canonical.fyers_id == fyers_id:
+                canonical.broker_response_ns = response_ns
+                canonical.broker_response_at = response_at
+            await self._drain_order_updates()
+            return cached
+
+        future: asyncio.Future[Order] = asyncio.get_running_loop().create_future()
+        waiter = (future, accepts, response_ns, response_at)
+        self._async_order_waiters[fyers_id] = waiter
+        # No await occurs between the cache check and registration, but checking again keeps
+        # this correct if a custom callback inserted a result synchronously in a test/client.
+        cached = self._async_order_results.get(fyers_id)
+        if cached is not None and accepts(cached) and not future.done():
+            future.set_result(cached)
+        try:
+            order = await asyncio.wait_for(
+                asyncio.shield(future), timeout=self._async_order_timeout,
+            )
+        except asyncio.TimeoutError:
+            # The General Socket can drop during a reconnect. One exact-id orderbook lookup is
+            # the bounded safety net; never infer success merely from the HTTP 200 queue ack.
+            current = self._async_order_waiters.get(fyers_id)
+            if current is waiter:
+                self._async_order_waiters.pop(fyers_id, None)
+            if not future.done():
+                future.cancel()
+            try:
+                orders = await asyncio.wait_for(
+                    self.get_orders(), timeout=self._async_order_timeout,
+                )
+            except (asyncio.TimeoutError, OrderError, ConnectionError) as error:
+                # The exact socket outcome can arrive while a simultaneous order-book fallback
+                # is failing. It is stronger evidence than that failed snapshot; do not discard
+                # it merely because GET /orders timed out.
+                cached = self._async_order_results.get(fyers_id)
+                if cached is None or not accepts(cached):
+                    raise ConnectionError(
+                        f"FYERS async order {fyers_id} outcome unavailable",
+                    ) from error
+                orders = []
+            # The exact socket event may have landed while GET /orders was in flight. Prefer that
+            # newer action snapshot over a slightly stale order-book response at the timeout edge.
+            cached = self._async_order_results.get(fyers_id)
+            candidate = cached if cached is not None and accepts(cached) else next(
+                (item for item in orders if item.fyers_id == fyers_id), None,
+            )
+            if candidate is None:
+                raise ConnectionError(f"FYERS async order {fyers_id} outcome unavailable")
+            candidate.broker_response_ns = response_ns
+            candidate.broker_response_at = response_at
+            action_rejection = bool(
+                candidate.status == OrderStatus.REJECTED
+                and fyers_id in self._async_existing_action_ids
+            )
+            order = candidate if action_rejection else await self._record(candidate)
+            if not accepts(order):
+                raise ConnectionError(
+                    f"FYERS async order {fyers_id} did not confirm the requested outcome",
+                )
+        finally:
+            current = self._async_order_waiters.get(fyers_id)
+            if current is waiter:
+                self._async_order_waiters.pop(fyers_id, None)
+            if not future.done():
+                future.cancel()
+
+        canonical = self._orders.get(order.id)
+        if canonical is not None and canonical.fyers_id == fyers_id:
+            canonical.broker_response_ns = response_ns
+            canonical.broker_response_at = response_at
+        order = order.model_copy(update={
+            "fyers_id": fyers_id,
+            "broker_response_ns": response_ns,
+            "broker_response_at": response_at,
+        })
+        await self._drain_order_updates()
+        return order
+
+    def _begin_existing_order_action(self, order_id: str) -> None:
+        self._async_existing_action_targets[order_id] = (
+            self._async_existing_action_targets.get(order_id, 0) + 1
+        )
+
+    def _end_existing_order_action(self, order_id: str) -> None:
+        remaining = self._async_existing_action_targets.get(order_id, 0) - 1
+        if remaining > 0:
+            self._async_existing_action_targets[order_id] = remaining
+        else:
+            self._async_existing_action_targets.pop(order_id, None)
+
+    def _remember_existing_action_id(self, fyers_id: str) -> None:
+        self._async_existing_action_ids.pop(fyers_id, None)
+        self._async_existing_action_ids[fyers_id] = None
+        while len(self._async_existing_action_ids) > ASYNC_ORDER_RESULT_CACHE_SIZE:
+            self._async_existing_action_ids.popitem(last=False)
+
+    def _remember_uncertain_existing_action_target(self, order_id: str) -> None:
+        self._async_uncertain_existing_action_targets.pop(order_id, None)
+        self._async_uncertain_existing_action_targets[order_id] = None
+        while (
+            len(self._async_uncertain_existing_action_targets)
+            > ASYNC_ORDER_RESULT_CACHE_SIZE
+        ):
+            self._async_uncertain_existing_action_targets.popitem(last=False)
+
     async def place_order(self, req: PlaceOrder) -> Order:
         payload = {
             "symbol": req.symbol,
@@ -701,6 +1116,11 @@ class FyersBroker(Broker):
         }
         if req.client_order_id:
             payload["orderTag"] = req.client_order_id
+        if self._async_orders:
+            fyers_id, response_ns, response_at = await self._queue_async_order("POST", payload)
+            return await self._await_async_order(
+                fyers_id, lambda order: True, response_ns, response_at,
+            )
         resp = await asyncio.to_thread(self._model.place_order, payload)
         response_ns = monotonic_ns()
         response_at = datetime.now(timezone.utc)
@@ -791,7 +1211,31 @@ class FyersBroker(Broker):
         return orders
 
     async def cancel_order(self, order_id: str) -> Order:
-        resp = await asyncio.to_thread(self._model.cancel_order, {"id": order_id})
+        if self._async_orders:
+            self._begin_existing_order_action(order_id)
+            try:
+                try:
+                    fyers_id, response_ns, response_at = await self._queue_async_order(
+                        "DELETE", {"id": order_id},
+                    )
+                except (ConnectionError, asyncio.CancelledError):
+                    self._remember_uncertain_existing_action_target(order_id)
+                    raise
+                self._remember_existing_action_id(fyers_id)
+                order = await self._await_async_order(
+                    fyers_id,
+                    lambda item: item.id == order_id and item.status in {
+                        OrderStatus.CANCELLED, OrderStatus.FILLED, OrderStatus.REJECTED,
+                    },
+                    response_ns,
+                    response_at,
+                )
+            finally:
+                self._end_existing_order_action(order_id)
+            if order.status == OrderStatus.REJECTED:
+                raise OrderError(order.reason or f"Could not cancel order {order_id!r}")
+            return order
+        resp = await asyncio.to_thread(self._action_model.cancel_order, {"id": order_id})
         if resp.get("s") != "ok":
             raise OrderError(resp.get("message", f"Could not cancel order {order_id!r}"))
 
@@ -803,7 +1247,39 @@ class FyersBroker(Broker):
         return await self._record(order.model_copy(update={"status": OrderStatus.CANCELLED}))
 
     async def modify_order(self, order_id: str, limit_price: float) -> Order:
-        resp = await asyncio.to_thread(self._model.modify_order,
+        if self._async_orders:
+            self._begin_existing_order_action(order_id)
+            try:
+                try:
+                    fyers_id, response_ns, response_at = await self._queue_async_order(
+                        "PATCH",
+                        {"id": order_id, "type": FYERS_ORDER_TYPE[OrderType.LIMIT],
+                         "limitPrice": limit_price},
+                    )
+                except (ConnectionError, asyncio.CancelledError):
+                    self._remember_uncertain_existing_action_target(order_id)
+                    raise
+                self._remember_existing_action_id(fyers_id)
+                order = await self._await_async_order(
+                    fyers_id,
+                    lambda item: item.id == order_id and (
+                        item.status in {
+                            OrderStatus.CANCELLED, OrderStatus.FILLED, OrderStatus.REJECTED,
+                        }
+                        or (
+                            item.limit_price is not None
+                            and math.isclose(item.limit_price, limit_price, rel_tol=0, abs_tol=1e-9)
+                        )
+                    ),
+                    response_ns,
+                    response_at,
+                )
+            finally:
+                self._end_existing_order_action(order_id)
+            if order.status == OrderStatus.REJECTED:
+                raise OrderError(order.reason or f"Could not modify order {order_id!r}")
+            return order
+        resp = await asyncio.to_thread(self._action_model.modify_order,
                                        {"id": order_id, "type": FYERS_ORDER_TYPE[OrderType.LIMIT],
                                         "limitPrice": limit_price})
         if resp.get("s") != "ok":
@@ -811,7 +1287,10 @@ class FyersBroker(Broker):
         return await self._record_price(order_id, limit_price)
 
     async def get_orders(self) -> list[Order]:
-        resp = await asyncio.to_thread(self._model.orderbook)
+        if self._async_orders:
+            resp, _, _ = await self._async_api_json("GET", "/orders")
+        else:
+            resp = await asyncio.to_thread(self._model.orderbook)
         if resp.get("s") != "ok":
             raise OrderError(resp.get("message", "Could not fetch orderbook"))
         return [_order_from_fyers(row) for row in resp.get("orderBook", [])]
@@ -862,8 +1341,15 @@ class FyersBroker(Broker):
         ]
 
 
-    async def get_depth(self, symbol: str) -> Depth | None:
-        if cached := await self.get_stream_depth(symbol):
+    async def get_depth(
+        self, symbol: str, *, stream_max_age: float | None = None,
+    ) -> Depth | None:
+        cached = (
+            await self.get_stream_depth(symbol)
+            if stream_max_age is None
+            else await self.get_stream_depth(symbol, max_age=stream_max_age)
+        )
+        if cached:
             return cached
         resp = await asyncio.to_thread(self._model.depth, {"symbol": symbol, "ohlcv_flag": 1})
         if resp.get("s") != "ok":
@@ -871,18 +1357,30 @@ class FyersBroker(Broker):
         book = (resp.get("d") or {}).get(symbol)
         if not book:
             return None
-        best = lambda side: next((float(r["price"]) for r in book.get(side) or [] if r.get("price")), 0.0)
-        return Depth(bid=best("bids"), ask=best("ask"))
+        best = lambda side: next((r for r in book.get(side) or [] if r.get("price")), {})
+        bid, ask = best("bids"), best("ask")
+        quantity = lambda row: int(row.get("volume") or row.get("qty") or row.get("quantity") or 0) or None
+        return Depth(
+            bid=float(bid.get("price") or 0), ask=float(ask.get("price") or 0),
+            source="rest", age_ms=0.0,
+            bid_quantity=quantity(bid), ask_quantity=quantity(ask),
+        )
 
-    async def get_stream_depth(self, symbol: str) -> Depth | None:
+    async def get_stream_depth(
+        self, symbol: str, *, max_age: float | None = None,
+    ) -> Depth | None:
         """Fresh full-mode WebSocket BBO only; never falls back to REST."""
         cached = self._live_depth.get(symbol)
         if cached is not None:
             observed, depth = cached
             age = monotonic() - observed
-            if 0 <= age <= LIVE_BBO_MAX_AGE:
-                return depth
-            self._live_depth.pop(symbol, None)
+            accepted_age = LIVE_BBO_MAX_AGE if max_age is None else min(max_age, LIVE_BBO_MAX_AGE)
+            if 0 <= age <= accepted_age:
+                return replace(depth, source="stream", age_ms=age * 1000)
+            # An exit can require a tighter age without invalidating a quote still fresh enough
+            # for ordinary entry pricing and other consumers.
+            if age < 0 or age > LIVE_BBO_MAX_AGE:
+                self._live_depth.pop(symbol, None)
         return None
 
     async def get_quotes(self, symbols: list[str]) -> dict[str, float]:
