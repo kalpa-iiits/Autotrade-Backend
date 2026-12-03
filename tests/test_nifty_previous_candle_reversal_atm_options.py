@@ -1,5 +1,5 @@
 import asyncio
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -7,7 +7,7 @@ import pytest
 
 from app.brokers.base import Candle, OptionContract
 from app.strategies.backtest import Simulation
-from app.strategies.base import Tick
+from app.strategies.base import TIMEFRAMES, Tick
 from app.strategies.builtin.nifty_previous_candle_reversal_atm_options import (
     ATMOptionLegs,
     NiftyPreviousCandleReversalATMOptions,
@@ -52,12 +52,12 @@ def candle(at: datetime, open_: float, high: float, low: float, close: float) ->
     return Candle(at, open_, high, low, close)
 
 
-def run_backtest(candles: list[Candle]) -> Simulation:
+def run_backtest(candles: list[Candle], timeframe: str = "1m") -> Simulation:
     deployment = Deployment(
         key="previous-candle-reversal-atm-test",
         strategy=NiftyPreviousCandleReversalATMOptions,
         symbol=SYM,
-        timeframe="1m",
+        timeframe=timeframe,
         params=params(),
         quantity=1,
         max_order_qty=10,
@@ -66,7 +66,7 @@ def run_backtest(candles: list[Candle]) -> Simulation:
         backtest_fixed_quantity=1,
         backtest_commission_per_unit=0,
     )
-    simulation = Simulation(deployment, SYM, "1m", daily=[], fixed_quantity=1)
+    simulation = Simulation(deployment, SYM, timeframe, daily=[], fixed_quantity=1)
     asyncio.run(simulation.run(candles))
     return simulation
 
@@ -199,7 +199,8 @@ def test_atm_picker_uses_same_day_nearest_expiry_and_lower_strike_on_a_tie():
 
 def test_strategy_declares_the_latency_and_option_safety_capabilities():
     assert ATMOptionLegs is not None
-    assert NiftyPreviousCandleReversalATMOptions.timeframes == ("1m",)
+    assert NiftyPreviousCandleReversalATMOptions.timeframes == tuple(TIMEFRAMES)
+    assert NiftyPreviousCandleReversalATMOptions.default_timeframe == "1m"
     assert NiftyPreviousCandleReversalATMOptions.capital_sizing is False
     assert NiftyPreviousCandleReversalATMOptions.reconcile_option_positions is True
     assert NiftyPreviousCandleReversalATMOptions.low_latency_option_pricing is True
@@ -281,12 +282,108 @@ def test_a_reversed_state_cannot_reverse_again_inside_the_same_minute():
     ]
 
 
+@pytest.mark.parametrize(("timeframe", "entry_hour", "entry_minute"), [
+    ("3m", 9, 18),
+    ("5m", 9, 20),
+    ("10m", 9, 25),
+    ("15m", 9, 30),
+    ("30m", 9, 45),
+    ("60m", 10, 15),
+])
+def test_live_entry_waits_for_complete_session_anchored_reference(timeframe, entry_hour, entry_minute):
+    async def scenario():
+        ctx = LiveOptionContext()
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, TIMEFRAMES[timeframe])
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        entry_at = start.replace(hour=entry_hour, minute=entry_minute)
+        await strategy.on_start()
+        minute = start
+        while minute < entry_at:
+            await send_tick(strategy, ctx, 25_000, minute)
+            await send_tick(strategy, ctx, 25_000, minute + timedelta(seconds=59))
+            minute += timedelta(minutes=1)
+        assert not ctx.orders
+
+        await send_tick(strategy, ctx, 25_000, entry_at)
+        await strategy.on_stop()
+        return ctx
+
+    ctx = asyncio.run(scenario())
+    assert [(o["side"], o["symbol"][-2:]) for o in ctx.orders] == [("BUY", "CE")]
+    assert ctx.entry_fill_at == datetime(2026, 12, 3, entry_hour, entry_minute, tzinfo=IST)
+
+
+def test_live_five_minute_reversal_uses_full_prior_bar_and_reverses_only_once():
+    async def scenario():
+        ctx = LiveOptionContext()
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, TIMEFRAMES["5m"])
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await strategy.on_start()
+        for minute in range(5):
+            minute_start = start + timedelta(minutes=minute)
+            await send_tick(strategy, ctx, 25_000, minute_start)
+            if minute == 2:
+                await send_tick(strategy, ctx, 24_980, minute_start + timedelta(seconds=15))
+            await send_tick(strategy, ctx, 25_000, minute_start + timedelta(seconds=59))
+
+        entry_at = start + timedelta(minutes=5)
+        await send_tick(strategy, ctx, 25_000, entry_at)
+        await send_tick(strategy, ctx, 24_990, entry_at + timedelta(seconds=10))
+        assert len(ctx.orders) == 1  # below the final 1m low, but above the 5m low
+        await send_tick(strategy, ctx, 24_979.75, entry_at + timedelta(seconds=20))
+        assert [o["side"] for o in ctx.orders] == ["BUY", "SELL", "BUY"]
+        await send_tick(strategy, ctx, 25_000, entry_at + timedelta(seconds=59))
+
+        for minute in range(1, 5):
+            minute_start = entry_at + timedelta(minutes=minute)
+            await send_tick(strategy, ctx, 25_030, minute_start)
+            await send_tick(strategy, ctx, 25_030, minute_start + timedelta(seconds=59))
+        assert ctx.held_symbol.endswith("PE")  # crossing the reference high in a later 1m slice
+
+        third_bar = entry_at + timedelta(minutes=5)
+        await send_tick(strategy, ctx, 25_030, third_bar)
+        assert ctx.held_symbol.endswith("PE")
+        await send_tick(strategy, ctx, 25_030.25, third_bar + timedelta(seconds=1))
+        await strategy.on_stop()
+        return ctx
+
+    ctx = asyncio.run(scenario())
+    assert [(o["side"], o["symbol"][-2:]) for o in ctx.orders] == [
+        ("BUY", "CE"), ("SELL", "CE"), ("BUY", "PE"), ("SELL", "PE"), ("BUY", "CE"),
+    ]
+
+
+@pytest.mark.parametrize("missing_minute", [0, 4])
+def test_live_skips_entry_when_feed_misses_a_reference_minute(missing_minute):
+    async def scenario():
+        ctx = LiveOptionContext()
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, TIMEFRAMES["10m"])
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await strategy.on_start()
+        for minute in range(10):
+            if minute == missing_minute:
+                continue
+            at = start + timedelta(minutes=minute)
+            await send_tick(strategy, ctx, 25_000, at)
+            await send_tick(strategy, ctx, 25_000, at + timedelta(seconds=59))
+        await send_tick(strategy, ctx, 25_000, start + timedelta(minutes=10))
+        await strategy.on_stop()
+        return ctx
+
+    ctx = asyncio.run(scenario())
+    assert not ctx.orders
+    assert any("controlled recovery" in msg.lower() for msg in ctx.logs)
+
+
 @pytest.mark.parametrize("cutoff_event", ["tick", "clock"])
 @pytest.mark.parametrize("close_already_filled", [False, True])
-def test_live_squares_off_without_opening_another_leg_at_1515(cutoff_event, close_already_filled):
+@pytest.mark.parametrize("timeframe", ["1m", "10m"])
+def test_live_squares_off_without_opening_another_leg_at_1515(
+    cutoff_event, close_already_filled, timeframe,
+):
     async def scenario():
         ctx = LiveOptionContext(defer_closes=close_already_filled)
-        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, 60)
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, TIMEFRAMES[timeframe])
         start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
         cutoff = start.replace(hour=15, minute=15)
         await strategy.on_start()
@@ -400,6 +497,55 @@ def test_backtest_long_reversal_gap_and_delayed_cutoff_use_the_available_open():
     assert simulation.trades[1].direction == "SHORT"
     assert simulation.trades[1].exit_price == 24_985
     assert simulation.trades[1].exit_at == start.replace(hour=15, minute=16)
+
+
+@pytest.mark.parametrize("timeframe", ["3m", "5m", "10m", "15m", "30m", "60m"])
+def test_backtest_aligned_reference_extremes_and_cutoff_fill(timeframe):
+    start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+    width = TIMEFRAMES[timeframe] // 60
+    cutoff_quote_at = start.replace(hour=15, minute=16)
+    source = [
+        candle((start + timedelta(minutes=i)).astimezone(timezone.utc),
+               25_000, 25_040 if i == width + 2 else 25_010,
+               {1: 24_980, width + 1: 24_979.75}.get(i, 24_990), 25_000)
+        for i in range(width * 2)
+    ]
+    source.append(candle(cutoff_quote_at, 25_005, 25_100, 24_900, 25_010))
+
+    simulation = run_backtest(source, timeframe)
+
+    long, short = simulation.trades
+    assert (long.direction, long.entry_at, long.entry_price) == (
+        "LONG", start + timedelta(minutes=width), 25_000,
+    )
+    assert long.exit_price == short.entry_price == 24_979.75
+    assert (short.direction, short.exit_at, short.exit_price) == ("SHORT", cutoff_quote_at, 25_005)
+
+
+def test_backtest_does_not_supply_a_partial_reference_candle():
+    start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+    simulation = run_backtest([
+        candle(start + timedelta(minutes=i), 25_000, 25_010, 24_990, 25_000)
+        for i in range(20) if i != 3
+    ], "5m")
+
+    assert simulation.trades == []
+
+
+def test_backtest_closes_each_day_when_cutoff_quotes_are_missing():
+    start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+    simulation = run_backtest([
+        candle(start + timedelta(days=day, minutes=i), 25_000, 25_010, 24_990, 25_005)
+        for day in range(2) for i in range(10)
+    ], "5m")
+
+    assert [trade.entry_at for trade in simulation.trades] == [
+        start + timedelta(days=day, minutes=5) for day in range(2)
+    ]
+    for trade in simulation.trades:
+        assert trade.exit_at == trade.entry_at + timedelta(minutes=5)
+        assert trade.exit_price == 25_005
+        assert "cutoff quote unavailable" in trade.exit_reason
 
 
 def test_warmed_initial_entry_does_not_fetch_contract_metadata_on_the_trigger_path():

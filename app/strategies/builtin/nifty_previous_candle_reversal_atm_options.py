@@ -1,10 +1,10 @@
-"""Previous one-minute NIFTY candle reversal executed with long ATM options.
+"""Previous NIFTY candle reversal executed with long ATM options.
 
-The signal is an always-in NIFTY spot state machine. The 09:15 candle is the first
-reference, the signal starts LONG at the 09:16 open, and every later boundary comes
-from the immediately preceding completed candle. Live execution maps LONG to one
-ATM call and SHORT to one ATM put. A reversal always closes the held option first;
-only a confirmed terminal fill may open the opposite option.
+The signal is an always-in NIFTY spot state machine on session-aligned candles.
+The first candle starts at 09:15 IST and supplies the reference for the initial
+LONG at the second candle's open. Every later boundary comes from the immediately
+preceding completed candle. Live execution maps LONG to one ATM call and SHORT to
+one ATM put. A reversal closes the held option before opening the opposite option.
 
 The live hot path keeps candle state and the option catalogue in memory, pre-subscribes
 nearby ATM contracts, and opts into the runner's streamed-BBO pricing and monotonic
@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -26,24 +26,19 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.brokers import OrderError
 from app.brokers.base import Candle, OptionContract
 from app.orders.schemas import Product
-from app.strategies.base import OptionEntryLimits, Strategy, Tick, before_market_open
+from app.strategies.base import MARKET_OPEN, TIMEFRAMES, OptionEntryLimits, Strategy, Tick
 
 
 IST = ZoneInfo("Asia/Kolkata")
 log = logging.getLogger(__name__)
 
-SESSION_OPEN = time(9, 15)
-INITIAL_ENTRY = time(9, 16)
 SQUARE_OFF = time(15, 15)
 SQUARE_OFF_REASON = f"End-of-day square-off at {SQUARE_OFF:%H:%M} IST"
 PENETRATION_POINTS = 0.25
+ONE_MINUTE = timedelta(minutes=1)
 OPEN_EDGE = timedelta(seconds=2)
 EXIT_RETRY = timedelta(milliseconds=250)
 ATM_PRESELECT_PER_KIND = 3
-
-
-def _minute_start(at: datetime) -> datetime:
-    return at.astimezone(IST).replace(second=0, microsecond=0)
 
 
 def _direction(value: int) -> int:
@@ -311,12 +306,12 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
     checkpoint_version = 1
     name = "nifty_previous_candle_reversal_atm_options"
     description = (
-        "Always-in NIFTY one-minute previous-candle reversal: start LONG at 09:16, "
-        "reverse 0.25 points beyond the prior candle extreme, and execute one live ATM "
-        "CE/PE lot with close-confirmed-before-open sequencing."
+        "Start LONG at the second NIFTY candle's open. Reverse 0.25 points beyond the prior "
+        "candle extreme and trade one ATM CE/PE lot after the old leg closes. Candles start "
+        "from 09:15 IST on the selected timeframe."
     )
-    tags = ("NIFTY", "1-minute", "Reversal", "ATM options", "Low latency")
-    timeframes = ("1m",)
+    tags = ("NIFTY", "Reversal", "ATM options", "Low latency")
+    timeframes = tuple(TIMEFRAMES)
     default_timeframe = "1m"
     capital_sizing = False
     reconcile_option_positions = True
@@ -324,8 +319,9 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
     low_latency_option_pricing = True
     clock_interval = 0.25
     backtest_note = (
-        f"Strategy Tester reports NIFTY spot points x quantity and exits at the first candle "
-        f"open from {SQUARE_OFF:%H:%M} IST. It does not simulate historical ATM-option fills."
+        f"Strategy Tester reports NIFTY spot points x quantity. It exits at the first 1-minute "
+        f"open from {SQUARE_OFF:%H:%M} IST, or the last complete candle close if no cutoff "
+        "price is available. It does not simulate historical ATM-option fills."
     )
 
     class Params(BaseModel):
@@ -343,11 +339,12 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
     @classmethod
     def rules(cls, p: "NiftyPreviousCandleReversalATMOptions.Params") -> list[dict]:
         return [
-            {"kind": "filter", "title": "Exact one-minute NIFTY state", "conditions": [
-                "09:15 IST is reference-only; enter the initial LONG state at the 09:16 open",
+            {"kind": "filter", "title": "NIFTY previous-candle signal", "conditions": [
+                "The first candle starts at 09:15 IST on the selected timeframe and is reference-only",
+                "Enter the initial LONG at the second candle's open (09:16 IST on 1m)",
                 "LONG boundary = immediately previous candle low - 0.25 points",
                 "SHORT boundary = immediately previous candle high + 0.25 points",
-                "Equality is a hit; a gap is detected from the first live tick of the minute",
+                "Equality is a hit; a gap is detected from the first live tick of the candle",
                 "At most one reversal per candle; there is no cooldown or daily signal cap",
             ]},
             {"kind": "entry_long", "title": "LONG buys one ATM call", "conditions": [
@@ -376,6 +373,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         ]
 
     async def on_start(self) -> None:
+        self._bar_duration = timedelta(seconds=self.bar_seconds)
         if hasattr(self.ctx, "option_contracts"):
             self.ctx = ATMOptionLegs(
                 self.ctx,
@@ -389,7 +387,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         self._previous_bar: _LiveBar | None = None
         self._current_bar: _LiveBar | None = None
         self._last_tick_at: datetime | None = None
-        self._last_reversal_minute: datetime | None = None
+        self._last_reversal_bar: datetime | None = None
         self._pending_action: str | None = None
         self._pending_direction = 0
         self._transition_started_at: datetime | None = None
@@ -437,6 +435,13 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
     async def on_stop(self) -> None:
         if isinstance(self.ctx, ATMOptionLegs):
             await self.ctx.stop()
+        else:
+            await self._backtest_close_without_cutoff()
+
+    def _bar_start(self, at: datetime) -> datetime:
+        session_start = datetime.combine(at.date(), MARKET_OPEN, IST)
+        elapsed = at - session_start
+        return at - elapsed % self._bar_duration
 
     def _checkpoint(self) -> dict:
         return {
@@ -450,8 +455,9 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             "previous_bar": self._previous_bar.checkpoint() if self._previous_bar else None,
             "current_bar": self._current_bar.checkpoint() if self._current_bar else None,
             "last_tick_at": self._last_tick_at.isoformat() if self._last_tick_at else None,
+            # Keep the checkpoint field name for existing 1m sessions.
             "last_reversal_minute": (
-                self._last_reversal_minute.isoformat() if self._last_reversal_minute else None
+                self._last_reversal_bar.isoformat() if self._last_reversal_bar else None
             ),
             "pending_action": self._pending_action,
             "pending_direction": self._pending_direction,
@@ -523,7 +529,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         self._previous_bar = previous
         self._current_bar = current
         self._last_tick_at = last_tick_at
-        self._last_reversal_minute = last_reversal
+        self._last_reversal_bar = last_reversal
         self._pending_action = pending_action
         self._pending_direction = pending_direction
         self._transition_started_at = transition
@@ -555,7 +561,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         self._previous_bar = None
         self._current_bar = None
         self._last_tick_at = None
-        self._last_reversal_minute = None
+        self._last_reversal_bar = None
         self._pending_action = None
         self._pending_direction = 0
         self._transition_started_at = None
@@ -590,7 +596,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
 
     async def on_tick(self, tick: Tick) -> None:
         now = tick.at.astimezone(IST)
-        if before_market_open(tick.at):
+        if now.time() < MARKET_OPEN:
             return
         if self.day != now.date():
             if isinstance(self.ctx, ATMOptionLegs) and (
@@ -614,30 +620,40 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             await self._save_checkpoint()
             return
 
-        minute = _minute_start(now)
+        bar_start = self._bar_start(now)
         if self._current_bar is None:
-            if minute.time() != SESSION_OPEN or now - minute > OPEN_EDGE:
+            if bar_start.time() != MARKET_OPEN or now - bar_start > OPEN_EDGE:
                 self._halt("the complete 09:15 reference candle was not observed")
                 await self._drive_execution(now)
                 await self._save_checkpoint()
                 return
-            self._current_bar = _LiveBar.from_tick(minute, tick.price)
+            self._current_bar = _LiveBar.from_tick(bar_start, tick.price)
             self._last_tick_at = now
             return
 
-        if minute < self._current_bar.start:
-            return  # stale/out-of-order feed update
+        last_tick = self._last_tick_at
+        if bar_start < self._current_bar.start or (last_tick is not None and now < last_tick):
+            return
+        if (
+            self._bar_duration > ONE_MINUTE and last_tick is not None
+            and now - last_tick > ONE_MINUTE
+            and now >= last_tick.replace(second=0, microsecond=0) + 2 * ONE_MINUTE
+        ):
+            self._halt("a full minute of NIFTY ticks is missing from the candle")
+            await self._drive_execution(now)
+            await self._save_checkpoint()
+            return
 
-        if minute > self._current_bar.start:
+        if bar_start > self._current_bar.start:
             previous_start = self._current_bar.start
             continuous = (
-                minute - previous_start == timedelta(minutes=1)
-                and self._last_tick_at is not None
-                and timedelta(0) <= minute - self._last_tick_at <= OPEN_EDGE
-                and timedelta(0) <= now - minute <= OPEN_EDGE
+                bar_start - previous_start == self._bar_duration
+                and last_tick is not None
+                and timedelta(0) <= bar_start - last_tick <= OPEN_EDGE
+                and timedelta(0) <= now - bar_start <= OPEN_EDGE
             )
             if not continuous:
-                self._halt("a complete one-minute NIFTY candle was not observed")
+                self._halt("a complete NIFTY candle was not observed")
                 await self._drive_execution(now)
                 await self._save_checkpoint()
                 return
@@ -647,11 +663,11 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 await self._save_checkpoint()
                 return
             self._previous_bar = self._current_bar
-            self._current_bar = _LiveBar.from_tick(minute, tick.price)
+            self._current_bar = _LiveBar.from_tick(bar_start, tick.price)
             self._last_tick_at = now
-            if minute.time() == INITIAL_ENTRY:
-                if self._previous_bar.start.time() != SESSION_OPEN:
-                    self._halt("09:15 cannot be used as the initial reference")
+            if not self._session_started:
+                if previous_start.time() != MARKET_OPEN:
+                    self._halt("the initial entry at the second candle open was missed")
                     await self._save_checkpoint()
                     return
                 self.logical_direction = 1
@@ -665,17 +681,13 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 # Keep the trigger path free of checkpoint I/O until the crash-safe runner has
                 # prepared/submitted the order.
                 await self._save_checkpoint()
-            elif not self._session_started and minute.time() > INITIAL_ENTRY:
-                self._halt("the 09:16 initial entry was missed")
-                await self._save_checkpoint()
-                return
         else:
             self._current_bar.add(tick.price)
             self._last_tick_at = now
 
         if not self._session_started or self._previous_bar is None:
             return
-        if self._last_reversal_minute == minute:
+        if self._last_reversal_bar == bar_start:
             return
 
         trigger: float | None = None
@@ -693,7 +705,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
 
         self.logical_direction = next_direction
         self._target_direction = next_direction
-        self._last_reversal_minute = minute
+        self._last_reversal_bar = bar_start
         self._transition_started_at = now
         trace = getattr(self.ctx, "start_execution_trace", None)
         if trace is not None:
@@ -848,23 +860,65 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 self._target_direction,
                 float(spot),
                 now.date(),
-                "initial LONG" if self.logical_direction > 0 and self._last_reversal_minute is None
+                "initial LONG" if self.logical_direction > 0 and self._last_reversal_bar is None
                 else f"reversal to {'LONG' if self._target_direction > 0 else 'SHORT'}",
             )
             trace_started = False
 
         self._halt("execution transition exceeded its bounded local state-machine steps")
 
+    def backtest_candles(self, candles: Iterable[Candle]) -> Iterator[Candle]:
+        """Group complete minutes on the live session anchor and keep raw cutoff prices."""
+        if self._bar_duration == ONE_MINUTE:
+            yield from candles
+            return
+
+        bar: Candle | None = None
+        next_minute: datetime | None = None
+        for candle in candles:
+            minute = candle.start.astimezone(IST).replace(second=0, microsecond=0)
+            if minute.time() < MARKET_OPEN:
+                continue
+            if minute.time() >= SQUARE_OFF:
+                yield candle
+                continue
+
+            start = self._bar_start(minute)
+            if minute == start:
+                bar = Candle(start, candle.open, candle.high, candle.low, candle.close, candle.volume)
+            elif bar is not None and minute == next_minute:
+                bar = Candle(
+                    start, bar.open, max(bar.high, candle.high), min(bar.low, candle.low),
+                    candle.close, bar.volume + candle.volume,
+                )
+            else:
+                bar = None
+                continue
+
+            next_minute = minute + ONE_MINUTE
+            if next_minute == start + self._bar_duration:
+                yield bar
+                bar = None
+
+    async def _backtest_close_without_cutoff(self) -> None:
+        previous = self._backtest_previous
+        if previous is not None and self.ctx.position:
+            await self.ctx.exit_at(
+                float(previous.close), previous.start + self._bar_duration,
+                "End of session at last complete candle close; cutoff quote unavailable",
+            )
+
     async def on_backtest_candle(self, candle: Candle) -> None:
         """Replay the exact spot fills; never manufacture historical option premiums."""
         start = candle.start.astimezone(IST).replace(second=0, microsecond=0)
         if start.date() != self._backtest_day:
+            await self._backtest_close_without_cutoff()
             self._backtest_day = start.date()
             self._backtest_previous = None
             self._backtest_direction = 0
             self._backtest_disabled = False
 
-        if start.time() < SESSION_OPEN:
+        if start.time() < MARKET_OPEN:
             return
         if start.time() >= SQUARE_OFF:
             if self.ctx.position:
@@ -874,7 +928,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             return
         self.ctx.mark(float(candle.open), start)
 
-        if start.time() == SESSION_OPEN:
+        if start.time() == MARKET_OPEN:
             self._backtest_previous = candle
             self.ctx.mark(float(candle.close), start)
             return
@@ -883,7 +937,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         if (
             previous is None
             or start - previous.start.astimezone(IST).replace(second=0, microsecond=0)
-            != timedelta(minutes=1)
+            != self._bar_duration
         ):
             self._backtest_disabled = True
         if self._backtest_disabled:
@@ -891,18 +945,16 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             self.ctx.mark(float(candle.close), start)
             return
 
-        if start.time() == INITIAL_ENTRY and not self._backtest_direction:
-            self._backtest_direction = 1
-            await self.ctx.buy_at(
-                float(candle.open), start, "initial LONG at the 09:16 open",
-            )
-        elif not self._backtest_direction:
-            self._backtest_disabled = True
-            self._backtest_previous = candle
-            self.ctx.mark(float(candle.close), start)
-            return
-
         assert previous is not None
+        if not self._backtest_direction:
+            if previous.start.astimezone(IST).time() != MARKET_OPEN:
+                self._backtest_disabled = True
+                self._backtest_previous = candle
+                self.ctx.mark(float(candle.close), start)
+                return
+            self._backtest_direction = 1
+            await self.ctx.buy_at(float(candle.open), start, f"initial LONG at the {start:%H:%M} open")
+
         direction = self._backtest_direction
         trigger = (
             float(previous.low) - PENETRATION_POINTS

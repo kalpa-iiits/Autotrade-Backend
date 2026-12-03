@@ -5,8 +5,9 @@ provide a candle replay hook when their source platform has materially different
 The broker only gives daily and 1-minute candles, so every timeframe is replayed from
 1-minute candles: each one becomes four ticks (open, then low and high in the order the candle
 most likely took, then close), which the strategy's own BarBuilder groups into its bars, as it
-does with live ticks. Generic fills are at the price of the tick that asked for them. A deployment
-may configure commission; taxes and slippage are not modelled.
+does with live ticks. Candle replay strategies can define their own minute-to-bar grouping.
+Generic fills are at the price of the tick that asked for them. A deployment may configure
+commission; taxes and slippage are not modelled.
 
 A test covers a date range (up to MAX_RANGE_DAYS) and starting capital. Trades are sized from
 the capital like TradingView's "% of equity" order size unless the deployment specifies a fixed
@@ -272,7 +273,10 @@ class Simulation:
             await strategy.on_start()
             candle_replay = getattr(strategy, "on_backtest_candle", None)
             if candle_replay is not None:
-                for c in _aggregate(candles, TIMEFRAMES[self.timeframe]):
+                prepare_candles = getattr(strategy, "backtest_candles", None)
+                bars = (prepare_candles(candles) if prepare_candles is not None
+                        else _aggregate(candles, TIMEFRAMES[self.timeframe]))
+                for c in bars:
                     self.now, self.last_price = c.start, c.open
                     await candle_replay(c)
             else:
