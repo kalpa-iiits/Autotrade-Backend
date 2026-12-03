@@ -1,6 +1,6 @@
 import asyncio
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -639,6 +639,75 @@ def test_low_latency_entry_prefers_websocket_bbo_over_option_chain(options, monk
 
     assert option_orders(quiet) == [("BUY", 150.75, "FILLED")]
     assert signals(quiet, inst["id"])[0]["message"] == "Limit 150.75 (stream ask 150)"
+
+
+@pytest.mark.parametrize("bid,age_ms,expected", [
+    (199, 250, "placed"),
+    (199, 251, "rejected"),
+    (190, 250, "rejected"),
+])
+def test_option_entry_limits_are_enforced_by_the_runner(options, monkeypatch, bid, age_ms, expected):
+    from app.brokers.base import Depth
+    from app.strategies.base import OptionEntryLimits
+
+    client, inst = options()
+    running = client.app.state.strategy_runner.running[inst["id"]]
+    running.strategy.low_latency_option_pricing = True
+    broker = runtime(client).service.broker
+
+    async def stream_depth(symbol, *, max_age=None):
+        assert symbol == OPT
+        assert max_age == 0.25
+        return Depth(bid=bid, ask=200, source="stream", age_ms=age_ms)
+
+    monkeypatch.setattr(broker, "get_stream_depth", stream_depth)
+
+    async def enter():
+        return await running.strategy.ctx.buy(
+            1, symbol=OPT, option_entry_limits=OptionEntryLimits(
+                max_quote_age_ms=250, max_spread_pct=2,
+                submit_before=datetime.now(timezone.utc) + timedelta(minutes=1),
+            ),
+        )
+
+    signal = run(client, enter)
+    assert signal.outcome == expected
+    assert len(option_orders(client)) == (1 if expected == "placed" else 0)
+
+
+def test_option_entry_is_rejected_if_order_rate_limit_wait_reaches_cutoff(options, monkeypatch):
+    from app.brokers.base import Depth
+    from app.core import broker_service
+    from app.strategies.base import OptionEntryLimits
+
+    client, inst = options()
+    running = client.app.state.strategy_runner.running[inst["id"]]
+    service = runtime(client).service
+    now = datetime.now(timezone.utc)
+    deadline = now + timedelta(minutes=1)
+
+    async def depth(symbol, *, stream_max_age=None):
+        return Depth(bid=199, ask=200, source="paper", age_ms=0)
+
+    async def wait_for_order_slot(*, priority):
+        nonlocal now
+        now = deadline
+
+    monkeypatch.setattr(service.broker, "get_depth", depth)
+    monkeypatch.setattr(service._orders_limit, "acquire", wait_for_order_slot)
+    monkeypatch.setattr(broker_service, "utcnow", lambda: now)
+
+    async def enter():
+        return await running.strategy.ctx.buy(
+            1, symbol=OPT, option_entry_limits=OptionEntryLimits(
+                max_quote_age_ms=250, max_spread_pct=2, submit_before=deadline,
+            ),
+        )
+
+    signal = run(client, enter)
+    assert signal.outcome == "rejected"
+    assert signal.message == "Order submission cutoff reached"
+    assert option_orders(client) == []
 
 
 def test_entry_execution_timings_are_persisted_after_submission(options):

@@ -274,10 +274,12 @@ class BrokerService:
         *,
         priority: bool = False,
         on_prepared: Callable[[PlaceOrder], Awaitable[None] | None] | None = None,
+        submit_before: datetime | None = None,
     ) -> Order:
         """Place an order at most once per client order id (one is made up if missing).
         Placing again with the same id, also while the first call is still running, returns
         that order instead of sending a second one. Every order placement goes through here.
+        If ``submit_before`` is set, reject an expired request after waiting for rate capacity.
 
         ``on_prepared`` runs for a new, generated client order id before the physical request
         starts. It may be async so StrategyRunner can durably record the id/intent before any
@@ -304,6 +306,7 @@ class BrokerService:
             # de-duplication path because callers may be retrying an earlier request.
             task = asyncio.ensure_future(self._place_once(
                 broker, req, check_history=not generated, priority=priority,
+                submit_before=submit_before,
             ))
             self._placing[cid] = task
             task.add_done_callback(lambda _: self._placing.pop(cid, None))
@@ -356,7 +359,7 @@ class BrokerService:
 
     async def _place_once(
         self, broker: Broker, req: PlaceOrder, *, check_history: bool = True,
-        priority: bool = False,
+        priority: bool = False, submit_before: datetime | None = None,
     ) -> Order:
         cid = req.client_order_id
         # Already placed: the trade ledger recorded it when the broker reported it.
@@ -369,6 +372,8 @@ class BrokerService:
             if found := next((o for o in await broker.get_orders() if o.client_order_id == cid), None):
                 return found
         await self._orders_limit.acquire(priority=priority)
+        if submit_before is not None and utcnow() >= submit_before:
+            raise OrderError("Order submission cutoff reached")
         try:
             order = await broker.place_order(req)
         except OrderError:

@@ -3,6 +3,8 @@ from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from app.brokers.base import Candle, OptionContract
 from app.strategies.backtest import Simulation
 from app.strategies.base import Tick
@@ -115,8 +117,11 @@ class LiveOptionContext:
 
     async def buy(
         self, quantity=None, reason=None, symbol=None, product=None,
-        option_price_guard=None, **_kwargs,
+        option_price_guard=None, *, option_entry_limits=None,
     ):
+        assert option_entry_limits.submit_before == self.quote_at.replace(
+            hour=15, minute=15, second=0, microsecond=0,
+        )
         quantity = quantity or self.quantity
         self.orders.append({
             "side": "BUY", "quantity": quantity, "symbol": symbol, "reason": reason,
@@ -276,8 +281,82 @@ def test_a_reversed_state_cannot_reverse_again_inside_the_same_minute():
     ]
 
 
-def test_backtest_uses_exact_buffered_touch_gap_fill_and_1529_close():
+@pytest.mark.parametrize("cutoff_event", ["tick", "clock"])
+@pytest.mark.parametrize("close_already_filled", [False, True])
+def test_live_squares_off_without_opening_another_leg_at_1515(cutoff_event, close_already_filled):
+    async def scenario():
+        ctx = LiveOptionContext(defer_closes=close_already_filled)
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, 60)
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        cutoff = start.replace(hour=15, minute=15)
+        await strategy.on_start()
+        await seed_0915_candle(strategy, ctx, start)
+        minute = start + timedelta(minutes=1)
+        while minute < cutoff:
+            await send_tick(strategy, ctx, 25_000, minute)
+            price = 25_000
+            if close_already_filled and minute == cutoff - timedelta(minutes=1):
+                price = 24_999.75
+            await send_tick(strategy, ctx, price, minute + timedelta(seconds=59))
+            minute += timedelta(minutes=1)
+
+        if close_already_filled:
+            assert ctx.order_pending
+            ctx.complete_pending_close()
+        else:
+            await strategy.on_clock(cutoff - timedelta(milliseconds=1))
+            assert ctx.position == 65
+
+        if cutoff_event == "tick":
+            # This would trigger a reversal if the bar logic ran first.
+            await send_tick(strategy, ctx, 24_980, cutoff)
+        else:
+            await strategy.on_clock(cutoff)
+        await send_tick(strategy, ctx, 25_030, cutoff + timedelta(minutes=1))
+        await strategy.on_stop()
+        return ctx
+
+    ctx = asyncio.run(scenario())
+    assert ctx.position == 0
+    assert [(o["side"], o["symbol"][-2:]) for o in ctx.orders] == [("BUY", "CE"), ("SELL", "CE")]
+    if not close_already_filled:
+        assert "15:15 IST" in ctx.orders[-1]["reason"]
+
+
+def test_cutoff_cancels_an_open_entry_and_closes_a_fill_that_races_cancellation():
+    class PendingEntryContext(LiveOptionContext):
+        async def buy(self, *args, **kwargs):
+            result = await super().buy(*args, **kwargs)
+            self.position = 0
+            self.order_pending = True
+            return result
+
+        async def cancel_pending_entry(self, reason):
+            assert "15:15 IST" in reason
+            self.position = 25  # a partial fill wins the cancellation race
+            self.order_pending = False
+
+    async def scenario():
+        ctx = PendingEntryContext()
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, 60)
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await strategy.on_start()
+        await seed_0915_candle(strategy, ctx, start)
+        await send_tick(strategy, ctx, 25_000, start + timedelta(minutes=1))
+        assert ctx.order_pending
+
+        await strategy.on_clock(start.replace(hour=15, minute=15))
+        await strategy.on_stop()
+        return ctx
+
+    ctx = asyncio.run(scenario())
+    assert [(o["side"], o["quantity"]) for o in ctx.orders] == [("BUY", 65), ("SELL", 25)]
+    assert ctx.position == 0
+
+
+def test_backtest_uses_exact_buffered_touch_gap_fill_and_1515_open():
     start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+    cutoff = start.replace(hour=15, minute=15)
     simulation = run_backtest([
         candle(start, 25_000, 25_010, 24_990, 25_000),
         # Long at 25,000; equality at previous low - 0.25 reverses at 24,989.75.
@@ -285,33 +364,42 @@ def test_backtest_uses_exact_buffered_touch_gap_fill_and_1529_close():
         candle(start + timedelta(minutes=1), 25_000, 25_020, 24_989.75, 25_005),
         # The short boundary is 25,020.25; this adverse gap fills at the 25,030 open.
         candle(start + timedelta(minutes=2), 25_030, 25_035, 25_000, 25_020),
-        candle(start.replace(hour=15, minute=29), 25_020, 25_025, 25_010, 25_022),
+        *[
+            candle(start + timedelta(minutes=minute), 25_020, 25_040, 25_000, 25_015)
+            for minute in range(3, 360)
+        ],
+        # Price crosses the reversal level during this candle, after square-off.
+        candle(cutoff, 25_020, 25_025, 24_980, 25_022),
+        candle(cutoff + timedelta(minutes=1), 25_022, 25_030, 25_000, 25_005),
     ])
 
     assert [(trade.direction, trade.entry_price, trade.exit_price)
             for trade in simulation.trades] == [
         ("LONG", 25_000, 24_989.75),
         ("SHORT", 24_989.75, 25_030),
-        ("LONG", 25_030, 25_022),
+        ("LONG", 25_030, 25_020),
     ]
     assert simulation.trades[-1].exit_reason and "end" in simulation.trades[-1].exit_reason.lower()
-    assert simulation.trades[-1].exit_at.astimezone(IST).strftime("%H:%M") == "15:29"
+    assert simulation.trades[-1].exit_at == cutoff
+    assert simulation.position == 0
 
 
-def test_backtest_long_reversal_gap_uses_the_adverse_open():
+def test_backtest_long_reversal_gap_and_delayed_cutoff_use_the_available_open():
     start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
     simulation = run_backtest([
         candle(start, 25_000, 25_010, 24_990, 25_000),
         candle(start + timedelta(minutes=1), 25_000, 25_010, 24_995, 25_005),
         # Previous low 24,995 makes 24,994.75 the boundary; open is below it.
         candle(start + timedelta(minutes=2), 24_980, 24_990, 24_970, 24_985),
-        candle(start.replace(hour=15, minute=29), 24_985, 24_990, 24_975, 24_980),
+        candle(start.replace(hour=15, minute=16), 24_985, 24_990, 24_975, 24_980),
     ])
 
     assert simulation.trades[0].direction == "LONG"
     assert simulation.trades[0].entry_price == 25_000
     assert simulation.trades[0].exit_price == 24_980
     assert simulation.trades[1].direction == "SHORT"
+    assert simulation.trades[1].exit_price == 24_985
+    assert simulation.trades[1].exit_at == start.replace(hour=15, minute=16)
 
 
 def test_warmed_initial_entry_does_not_fetch_contract_metadata_on_the_trigger_path():

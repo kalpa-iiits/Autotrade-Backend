@@ -57,6 +57,15 @@ class Tick:
     received_ns: int | None = None
 
 
+@dataclass(frozen=True)
+class OptionEntryLimits:
+    """Two-sided quote requirements and last submission time for a new option entry."""
+
+    max_quote_age_ms: float
+    max_spread_pct: float
+    submit_before: datetime
+
+
 @dataclass
 class Bar:
     symbol: str

@@ -8,8 +8,8 @@ only a confirmed terminal fill may open the opposite option.
 
 The live hot path keeps candle state and the option catalogue in memory, pre-subscribes
 nearby ATM contracts, and opts into the runner's streamed-BBO pricing and monotonic
-execution telemetry. Historical option P&L is deliberately not simulated: Strategy
-Tester reports the exact spot-signal points described by the research rulebook.
+execution telemetry. Strategy Tester reports spot-signal points with the same 15:15 IST
+cutoff as live trading.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.brokers import OrderError
 from app.brokers.base import Candle, OptionContract
 from app.orders.schemas import Product
-from app.strategies.base import Strategy, Tick, before_market_open
+from app.strategies.base import OptionEntryLimits, Strategy, Tick, before_market_open
 
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -34,10 +34,8 @@ log = logging.getLogger(__name__)
 
 SESSION_OPEN = time(9, 15)
 INITIAL_ENTRY = time(9, 16)
-FINAL_MINUTE = time(15, 29)
-# The spot backtest exits at the 15:29 candle close. A live option must be sent while
-# that contract is still executable, so the execution overlay uses the last 15 seconds.
-LIVE_SQUARE_OFF = time(15, 29, 45)
+SQUARE_OFF = time(15, 15)
+SQUARE_OFF_REASON = f"End-of-day square-off at {SQUARE_OFF:%H:%M} IST"
 PENETRATION_POINTS = 0.25
 OPEN_EDGE = timedelta(seconds=2)
 EXIT_RETRY = timedelta(milliseconds=250)
@@ -257,8 +255,11 @@ class ATMOptionLegs:
             ),
             symbol=contract.symbol,
             product=Product.INTRADAY,
-            option_max_quote_age_ms=self.max_quote_age_ms,
-            option_max_spread_pct=self.max_spread_pct,
+            option_entry_limits=OptionEntryLimits(
+                submit_before=datetime.combine(today, SQUARE_OFF, IST),
+                max_quote_age_ms=self.max_quote_age_ms,
+                max_spread_pct=self.max_spread_pct,
+            ),
         )
         if (
             result is not None
@@ -323,8 +324,8 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
     low_latency_option_pricing = True
     clock_interval = 0.25
     backtest_note = (
-        "Strategy Tester reproduces the exact NIFTY spot state machine and reports spot "
-        "points x quantity. It does not claim historical ATM-option fills or net option P&L."
+        f"Strategy Tester reports NIFTY spot points x quantity and exits at the first candle "
+        f"open from {SQUARE_OFF:%H:%M} IST. It does not simulate historical ATM-option fills."
     )
 
     class Params(BaseModel):
@@ -368,8 +369,8 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 "order limits, connectivity gates, and trigger/submit/ack/fill telemetry",
             ]},
             {"kind": "exit", "title": "End-of-day liquidation", "conditions": [
-                "Spot backtests close at the 15:29 candle close",
-                "Live options begin liquidation at 15:29:45 IST and carry nothing overnight",
+                f"Live options begin liquidation at {SQUARE_OFF:%H:%M} IST; no new entries",
+                f"Spot backtests close at the {SQUARE_OFF:%H:%M} candle open",
                 "There is no profit target, fixed stop, or daily P&L target in the signal rules",
             ]},
         ]
@@ -602,13 +603,13 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 return
             self._reset_day(now.date())
 
+        if now.time() >= SQUARE_OFF:
+            await self._begin_square_off(now)
+            return
         if isinstance(self.ctx, ATMOptionLegs):
             self.ctx.schedule_preselection(float(tick.price), now.date())
             await self._drive_execution(now)
 
-        if now.time() >= time(15, 30):
-            await self._begin_square_off(now, "end of the 15:29 liquidation window")
-            return
         if self._halted or self._finished:
             await self._save_checkpoint()
             return
@@ -672,9 +673,6 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             self._current_bar.add(tick.price)
             self._last_tick_at = now
 
-        if now.time() >= LIVE_SQUARE_OFF:
-            await self._begin_square_off(now, "live end-of-day liquidation at 15:29:45")
-            return
         if not self._session_started or self._previous_bar is None:
             return
         if self._last_reversal_minute == minute:
@@ -709,28 +707,20 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
 
     async def on_clock(self, now: datetime) -> None:
         now = now.astimezone(IST)
+        if self.day == now.date() and now.time() >= SQUARE_OFF:
+            await self._begin_square_off(now)
+            return
         if isinstance(self.ctx, ATMOptionLegs):
             await self._drive_execution(now)
-        if (
-            self.day == now.date()
-            and self._session_started
-            and not self._finished
-            and now.time() >= LIVE_SQUARE_OFF
-        ):
-            await self._begin_square_off(now, "live end-of-day liquidation at 15:29:45")
         await self._save_checkpoint()
 
-    async def _begin_square_off(self, now: datetime, reason: str) -> None:
-        if self._finished and self._target_direction == 0:
-            await self._drive_execution(now)
-            return
-        self._finished = True
-        self._target_direction = 0
-        self._transition_started_at = now
-        trace = getattr(self.ctx, "start_execution_trace", None)
-        if trace is not None:
-            trace("exit")
-        await self._drive_execution(now, trace_started=True)
+    async def _begin_square_off(self, now: datetime) -> None:
+        if not self._finished:
+            self._finished = True
+            self._target_direction = 0
+            self._transition_started_at = now
+            self._last_action_at = None
+        await self._drive_execution(now)
         await self._save_checkpoint()
 
     async def _drive_execution(self, now: datetime, *, trace_started: bool = False) -> None:
@@ -749,14 +739,28 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 ):
                     cancel = getattr(self.ctx, "cancel_pending_entry", None)
                     if cancel is not None:
-                        await cancel("NIFTY state changed before the ATM entry filled")
-                        continue
+                        if self._finished:
+                            if (
+                                self._last_action_at is not None
+                                and now - self._last_action_at < EXIT_RETRY
+                            ):
+                                return
+                            self._last_action_at = now
+                        await cancel(
+                            SQUARE_OFF_REASON if self._finished else
+                            "NIFTY state changed before the ATM entry filled"
+                        )
+                        if not self.ctx.order_pending:
+                            continue
                 return
 
             if self._pending_action == "entry":
                 requested = self._pending_direction
                 self._pending_action = None
                 self._pending_direction = 0
+                if self._finished:
+                    self._last_action_at = None
+                    continue  # flatten any fills that raced the cutoff cancellation
                 if (
                     actual == requested == self._target_direction
                     and self.ctx.expected_lot is not None
@@ -817,8 +821,10 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 self._pending_direction = self._target_direction
                 self._last_action_at = now
                 await self.ctx.exit(
-                    self._halt_reason
-                    or f"close old ATM leg before {'CE' if self._target_direction > 0 else 'PE'}"
+                    SQUARE_OFF_REASON if self._finished else (
+                        self._halt_reason
+                        or f"close old ATM leg before {'CE' if self._target_direction > 0 else 'PE'}"
+                    )
                 )
                 trace_started = False
                 continue
@@ -858,7 +864,13 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             self._backtest_direction = 0
             self._backtest_disabled = False
 
-        if not (SESSION_OPEN <= start.time() <= FINAL_MINUTE):
+        if start.time() < SESSION_OPEN:
+            return
+        if start.time() >= SQUARE_OFF:
+            if self.ctx.position:
+                self.ctx.mark(float(candle.open), start)
+                await self.ctx.exit_at(float(candle.open), start, SQUARE_OFF_REASON)
+            self._backtest_direction = 0
             return
         self.ctx.mark(float(candle.open), start)
 
@@ -914,11 +926,6 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 await self.ctx.buy_at(fill, start, "reversal LONG")
             else:
                 await self.ctx.sell_at(fill, start, "reversal SHORT")
-
-        if start.time() == FINAL_MINUTE:
-            if self.ctx.position:
-                await self.ctx.exit_at(float(candle.close), start, "EOD after 15:29 close")
-            self._backtest_direction = 0
 
         self.ctx.mark(float(candle.close), start)
         self._backtest_previous = candle

@@ -47,7 +47,7 @@ from app.core.market import in_market_hours, seconds_until_market_hours
 from app.orders.models import OrderRecord
 from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Product, Side
 from app.strategies.backtest import Backtester
-from app.strategies.base import TIMEFRAMES, Strategy, Tick
+from app.strategies.base import TIMEFRAMES, OptionEntryLimits, Strategy, Tick
 from app.strategies.deployment import Deployment
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.trades.models import Fill, Position as TradePosition
@@ -355,11 +355,12 @@ class StrategyContext:
     async def buy(self, quantity: int | None = None, reason: str | None = None,
                   symbol: str | None = None,
                   product: Product | None = None,
-                  option_price_guard: float | None = None) -> StrategySignal | None:
+                  option_price_guard: float | None = None, *,
+                  option_entry_limits: OptionEntryLimits | None = None) -> StrategySignal | None:
         """Buy `symbol` (default: the instance's own symbol, whose ticks it receives)."""
         return await self._runner.request(
             self._inst, Side.BUY, quantity or self._sized(reason), reason, symbol, product,
-            option_price_guard,
+            option_price_guard, option_entry_limits=option_entry_limits,
         )
 
     async def sell(self, quantity: int | None = None, reason: str | None = None,
@@ -3267,6 +3268,7 @@ class StrategyRunner:
                       force_closing: bool = False,
                       containment_parent_order_id: str | None = None,
                       containment_parent_client_order_id: str | None = None,
+                      *, option_entry_limits: OptionEntryLimits | None = None,
                       ) -> StrategySignal | None:
         """Place an order on `symbol` (default the configured instrument) and record it.
 
@@ -3316,6 +3318,7 @@ class StrategyRunner:
                     await self._place(
                         inst, side, quantity, signal, product, option_price_guard,
                         force_closing=force_closing, closing=closing,
+                        option_entry_limits=option_entry_limits,
                     )
                 if symbol != inst.symbol and side == Side.BUY and signal.outcome == "placed":
                     inst.held_symbol = symbol
@@ -3658,6 +3661,7 @@ class StrategyRunner:
         use_cache: bool = True,
         prefer_depth: bool = False,
         closing: bool = False,
+        *, max_book_age_ms: float | None = None,
     ) -> OptionPrice | None:
         """Option limit from best ask for a buy or best bid for a sell.
 
@@ -3667,8 +3671,9 @@ class StrategyRunner:
         buffer_pct = (
             self.settings.option_limit_buffer_pct if buffer_pct is None else buffer_pct
         )
+        max_book_age = None if max_book_age_ms is None else max_book_age_ms / 1_000
         if use_cache and not prefer_depth:
-            streamed_depth = await self._stream_depth(account_id, symbol)
+            streamed_depth = await self._stream_depth(account_id, symbol, max_age=max_book_age)
             best = (streamed_depth.ask if side == Side.BUY else streamed_depth.bid) if streamed_depth else 0
             if best:
                 book_name = "ask" if side == Side.BUY else "bid"
@@ -3684,12 +3689,13 @@ class StrategyRunner:
             if cached := self._cached_option_book_price(
                 account_id, symbol, side, buffer_pct,
             ):
-                return cached
+                if max_book_age_ms is None or cached.age_ms <= max_book_age_ms:
+                    return cached
         depth = await self._depth(
             account_id,
             symbol,
             stream_max_age=(
-                self.settings.option_exit_stream_bbo_max_age if closing else None
+                self.settings.option_exit_stream_bbo_max_age if closing else max_book_age
             ),
         )
         best = (depth.ask if side == Side.BUY else depth.bid) if depth else 0
@@ -3739,7 +3745,8 @@ class StrategyRunner:
                      signal: StrategySignal, product: Product | None = None,
                      option_price_guard: float | None = None,
                      force_closing: bool = False,
-                     closing: bool | None = None) -> None:
+                     closing: bool | None = None, *,
+                     option_entry_limits: OptionEntryLimits | None = None) -> None:
         service = self.service(inst.account_id)
         signal.broker = service.name
         order_type, limit_price = OrderType.MARKET, None
@@ -3752,6 +3759,10 @@ class StrategyRunner:
             # covers clock/retry exits and every other strategy without bespoke instrumentation.
             self.start_execution_trace(inst, phase="exit")
         option = bool(OPTION_SYMBOL.search(signal.symbol))
+        limits = option_entry_limits if option and not closing else None
+        if limits is not None and utcnow() >= limits.submit_before:
+            signal.outcome, signal.message = "blocked", "Option entry cutoff reached"
+            return
         if option:
             self._mark_execution_stage(inst, "pricing_started")
             buffer_pct = (self.settings.option_exit_limit_buffer_pct if closing
@@ -3763,7 +3774,18 @@ class StrategyRunner:
                     ),
                     prefer_depth=closing,
                     closing=closing,
+                    max_book_age_ms=limits.max_quote_age_ms if limits is not None else None,
             ):
+                if limits is not None and not (
+                    priced.age_ms is not None and 0 <= priced.age_ms <= limits.max_quote_age_ms
+                    and priced.bid is not None and priced.ask is not None
+                    and 0 < priced.bid <= priced.ask
+                    and (priced.ask - priced.bid) * 200 / (priced.ask + priced.bid)
+                    <= limits.max_spread_pct
+                ):
+                    self._mark_execution_stage(inst, "pricing_failed")
+                    signal.outcome, signal.message = "rejected", "Option entry BBO missing, stale or too wide"
+                    return
                 order_type = OrderType.LIMIT
                 limit_price, basis = priced.limit_price, priced.basis
                 if option_price_guard is not None and not closing:
@@ -3831,6 +3853,7 @@ class StrategyRunner:
                 ),
                 priority=closing,
                 on_prepared=remember_prepared,
+                submit_before=limits.submit_before if limits is not None else None,
             )
         except asyncio.CancelledError:
             # BrokerService shields the physical placement so cancellation of a worker/request
