@@ -308,6 +308,10 @@ class StrategyContext:
             self._runner._remember_option_books(self._inst.account_id, rows)
         return rows
 
+    async def preselect_option_symbols(self, symbols: set[str]) -> None:
+        """Keep likely entry options subscribed so their live BBO is ready at the trigger."""
+        await self._runner.set_preselected_option_symbols(self._inst, symbols)
+
     def option_chain_warm_available(self, daily_limit: int) -> bool:
         """Whether this account has not yet observed its durable warm quota as exhausted."""
         service = self._runner.service(self._inst.account_id)
@@ -397,6 +401,9 @@ class RunningInstance:
         self.last_fill_price: float | None = None
         self.entry_fill_at: datetime | None = None
         self.held_symbol: str | None = None  # another instrument it bought (an option), if any
+        # Likely CE/PE entries selected by a warm option-chain snapshot. These are watched before
+        # entry so the broker's streamed bid/ask is already available on a boundary touch.
+        self.preselected_option_symbols: set[str] = set()
         self.strategy_state: dict = dict(config.strategy_state or {})
         self.pending_order_ids: set[str] = set()
         self.filled: dict[str, int] = {}  # order id -> filled qty already counted
@@ -486,6 +493,9 @@ class StrategyRunner:
             and inst.strategy is not None
             and inst.strategy.low_latency_option_pricing
         )
+        for inst in self.running.values():
+            if inst.account_id == account_id:
+                symbols.update(inst.preselected_option_symbols)
         return symbols
 
     async def sync(self, deployments: list[Deployment]) -> None:
@@ -638,6 +648,7 @@ class StrategyRunner:
             candidates = {inst.symbol}
             if inst.held_symbol:
                 candidates.add(inst.held_symbol)
+            candidates.update(inst.preselected_option_symbols)
             unwatched = sorted(candidates - service.watched_symbols())
             try:
                 if unwatched:
@@ -1271,6 +1282,41 @@ class StrategyRunner:
                 )
 
         task.add_done_callback(finished)
+
+    async def set_preselected_option_symbols(
+        self, inst: RunningInstance, symbols: set[str],
+    ) -> None:
+        """Rotate an instance's warm option streams without dropping a held/shared symbol."""
+        selected = {str(symbol) for symbol in symbols if symbol and symbol != inst.symbol}
+        previous = set(inst.preselected_option_symbols)
+        if selected == previous:
+            return
+        # Update watcher state first. An unsubscribe below must see the new complete ownership
+        # set, including other strategies, ticker clients, and a selected option now being held.
+        inst.preselected_option_symbols = selected
+        service = self.service(inst.account_id)
+        if service is None or not service.connected or service.broker is None:
+            return
+        added = sorted(selected - previous)
+        removed = sorted((previous - selected) - service.watched_symbols())
+        try:
+            if added:
+                await service.broker.subscribe(added)
+        except Exception:
+            log.warning(
+                "Strategy %s: could not subscribe preselected options %s",
+                inst.id, added, exc_info=True,
+            )
+        try:
+            if removed:
+                await service.broker.unsubscribe(removed)
+                for symbol in removed:
+                    self._forget_option_price(inst.account_id, symbol)
+        except Exception:
+            log.warning(
+                "Strategy %s: could not unsubscribe replaced options %s",
+                inst.id, removed, exc_info=True,
+            )
 
     async def _option_price(self, account_id: int, symbol: str, side: Side,
                             buffer_pct: float | None = None,

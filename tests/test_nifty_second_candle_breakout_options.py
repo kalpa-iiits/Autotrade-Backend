@@ -10,6 +10,7 @@ from app.strategies.builtin.nifty_second_candle_breakout_options import (
     EXIT_RETRY,
     HalfDeltaOptionLegs,
     NiftySecondCandleBreakoutOptions,
+    OPTION_SNAPSHOT_FRESH_SECONDS,
     pick_half_delta_contract,
 )
 from app.strategies.deployments import DEPLOYMENTS
@@ -157,6 +158,68 @@ def test_option_snapshot_warmup_is_single_flight_and_reused_at_entry(monkeypatch
     assert ctx.calls[0][:3] == ("BUY", 130, "NSE:NIFTY011225000CE")
 
 
+def test_thirty_second_option_snapshot_is_reused_without_broker_call(monkeypatch):
+    fixed_option_day(monkeypatch)
+
+    class CountingCtx(GreeksOptionCtx):
+        def __init__(self):
+            super().__init__()
+            self.greek_calls = 0
+
+        async def option_greeks(self, expiry):
+            self.greek_calls += 1
+            return await super().option_greeks(expiry)
+
+    async def scenario():
+        ctx = CountingCtx()
+        legs = HalfDeltaOptionLegs(ctx)
+        legs.warm_option_snapshot()
+        await legs._snapshot_task
+        snapshot = legs._option_snapshot
+        assert snapshot is not None
+        legs._option_snapshot = type(snapshot)(
+            snapshot.contracts,
+            snapshot.greeks_by_expiry,
+            snapshot.loaded_at - 29.9,
+            {
+                expiry: observed - 29.9
+                for expiry, observed in snapshot.loaded_at_by_expiry.items()
+            },
+        )
+        await legs.buy(reason="30-second cached long cross")
+        return ctx
+
+    ctx = asyncio.run(scenario())
+    assert ctx.greek_calls == 1
+    assert ctx.calls[0][:3] == ("BUY", 130, "NSE:NIFTY011225000CE")
+
+
+def test_option_snapshot_presubscribes_selected_call_and_put_and_cleans_up(monkeypatch):
+    fixed_option_day(monkeypatch)
+
+    class SubscriptionCtx(GreeksOptionCtx):
+        def __init__(self):
+            super().__init__()
+            self.preselected: list[set[str]] = []
+
+        async def preselect_option_symbols(self, symbols):
+            self.preselected.append(set(symbols))
+
+    async def scenario():
+        ctx = SubscriptionCtx()
+        legs = HalfDeltaOptionLegs(ctx)
+        legs.warm_option_snapshot()
+        await legs._snapshot_task
+        await legs.stop_option_snapshot_warmup()
+        return ctx
+
+    ctx = asyncio.run(scenario())
+    assert ctx.preselected == [
+        {"NSE:NIFTY011225000CE", "NSE:NIFTY011225000PE"},
+        set(),
+    ]
+
+
 def test_stale_option_snapshot_is_refreshed_before_entry(monkeypatch):
     fixed_option_day(monkeypatch)
 
@@ -183,7 +246,13 @@ def test_stale_option_snapshot_is_refreshed_before_entry(monkeypatch):
         snapshot = legs._option_snapshot
         assert snapshot is not None
         legs._option_snapshot = type(snapshot)(
-            snapshot.contracts, snapshot.greeks_by_expiry, snapshot.loaded_at - 10.0,
+            snapshot.contracts,
+            snapshot.greeks_by_expiry,
+            snapshot.loaded_at - OPTION_SNAPSHOT_FRESH_SECONDS - 1.0,
+            {
+                expiry: observed - OPTION_SNAPSHOT_FRESH_SECONDS - 1.0
+                for expiry, observed in snapshot.loaded_at_by_expiry.items()
+            },
         )
         legs._snapshot_refresh_started_at = None
         await legs.buy(reason="stale-cache long cross")
@@ -232,7 +301,13 @@ def test_background_option_warming_has_a_daily_budget_but_trigger_can_refresh(mo
             assert ctx.greek_calls == expected
             snapshot = legs._option_snapshot
             legs._option_snapshot = type(snapshot)(
-                snapshot.contracts, snapshot.greeks_by_expiry, snapshot.loaded_at - 10.0,
+                snapshot.contracts,
+                snapshot.greeks_by_expiry,
+                snapshot.loaded_at - OPTION_SNAPSHOT_FRESH_SECONDS - 1.0,
+                {
+                    expiry: observed - OPTION_SNAPSHOT_FRESH_SECONDS - 1.0
+                    for expiry, observed in snapshot.loaded_at_by_expiry.items()
+                },
             )
 
         legs._snapshot_refresh_started_at = None

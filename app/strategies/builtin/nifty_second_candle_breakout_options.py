@@ -40,13 +40,14 @@ EXIT_RETRY = timedelta(seconds=5)
 # when it follows a continuously observed prior minute across that edge. Anything later is an
 # unknown partial minute and is suppressed rather than mislabelled as a backtest gap.
 OPEN_EDGE = timedelta(seconds=2)
-# Warm snapshots refresh at most once per second. A trigger may use one for up to two seconds;
-# beyond that it waits for a new broker snapshot rather than trading on an old delta.
-OPTION_SNAPSHOT_REFRESH_SECONDS = 1.0
-OPTION_SNAPSHOT_FRESH_SECONDS = 2.0
+# Keep the delta/contract selection warm off the trigger path. Refresh it every 30 seconds and
+# allow a small grace period for an in-flight refresh, so a boundary touch can use the previous
+# in-memory selection instead of waiting for the broker's option-chain REST response.
+OPTION_SNAPSHOT_REFRESH_SECONDS = 30.0
+OPTION_SNAPSHOT_FRESH_SECONDS = 35.0
 OPTION_METADATA_RETRY_SECONDS = 5.0
-# Continuous one-second option-chain polling would exhaust a Standard FYERS daily data quota.
-# Warm aggressively only when NIFTY is close enough to an armed boundary to trigger soon.
+# Repeated option-chain polling can exhaust a Standard FYERS daily data quota. Warm only when
+# NIFTY is close enough to an armed boundary to trigger soon.
 OPTION_SNAPSHOT_WARM_DISTANCE = 10.0
 # Reserve most of FYERS Standard's 5,000 daily data requests for history, depth, recovery and
 # other features. A real trigger may always refresh once synchronously after this warm budget.
@@ -132,6 +133,7 @@ class HalfDeltaOptionLegs:
         self._snapshot_dispatched_expiries: set[date] = set()
         self._snapshot_expiry_tasks: dict[date, asyncio.Task] = {}
         self._snapshot_refresh_started_at: float | None = None
+        self._preselected_symbols: set[str] = set()
 
     def __getattr__(self, name):
         return getattr(self._ctx, name)
@@ -306,6 +308,7 @@ class HalfDeltaOptionLegs:
             )
             observed = loop.time()
             self._merge_option_snapshot(contracts, expiry, rows, observed)
+            await self._sync_preselected_option_subscriptions()
             return expiry, rows, observed
 
         tasks = {
@@ -359,6 +362,39 @@ class HalfDeltaOptionLegs:
             min(loaded_at_by_expiry.values()),
             loaded_at_by_expiry,
         )
+
+    async def _sync_preselected_option_subscriptions(self) -> None:
+        snapshot = self._option_snapshot
+        if snapshot is None:
+            return
+        today = datetime.now(IST).date()
+        selected: set[str] = set()
+        for kind in ("CE", "PE"):
+            expiries = sorted({
+                contract.expiry
+                for contract in snapshot.contracts
+                if contract.kind == kind
+                and contract.expiry >= today
+                and contract.expiry in snapshot.greeks_by_expiry
+            })
+            if not expiries:
+                continue
+            expiry = expiries[0]
+            _, contract = pick_half_delta_contract(
+                snapshot.contracts,
+                snapshot.greeks_by_expiry.get(expiry, ()),
+                kind,
+                expiry,
+                self.target_abs_delta,
+            )
+            if contract is not None:
+                selected.add(contract.symbol)
+        if selected == self._preselected_symbols:
+            return
+        self._preselected_symbols = selected
+        update = getattr(self._ctx, "preselect_option_symbols", None)
+        if update is not None:
+            await update(set(selected))
 
     async def _fresh_option_snapshot(self, required_expiry: date) -> _OptionSnapshot:
         loop = asyncio.get_running_loop()
@@ -436,6 +472,10 @@ class HalfDeltaOptionLegs:
                     await task
                 except asyncio.CancelledError:
                     pass
+        self._preselected_symbols = set()
+        update = getattr(self._ctx, "preselect_option_symbols", None)
+        if update is not None:
+            await update(set())
 
     @property
     def position(self) -> int:

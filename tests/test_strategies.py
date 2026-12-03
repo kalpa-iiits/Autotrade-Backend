@@ -639,6 +639,33 @@ def test_low_latency_held_option_stream_is_released_after_exit(options, monkeypa
     assert (ACCOUNT, OPT) not in runner._stream_prices
 
 
+def test_preselected_option_streams_are_rotated_and_kept_in_watcher(options, monkeypatch):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    broker = runtime(quiet).service.broker
+    replacement = "NSE:NIFTY26N0425000PE"
+    subscribed, unsubscribed = [], []
+
+    async def subscribe(symbols):
+        subscribed.extend(symbols)
+
+    async def unsubscribe(symbols):
+        unsubscribed.extend(symbols)
+
+    monkeypatch.setattr(broker, "subscribe", subscribe)
+    monkeypatch.setattr(broker, "unsubscribe", unsubscribe)
+
+    run(quiet, runner.set_preselected_option_symbols, running, {OPT})
+    assert OPT in runtime(quiet).service.watched_symbols()
+    run(quiet, runner.set_preselected_option_symbols, running, {replacement})
+
+    assert subscribed == [OPT, replacement]
+    assert unsubscribed == [OPT]
+    assert replacement in runtime(quiet).service.watched_symbols()
+    assert OPT not in runtime(quiet).service.watched_symbols()
+
+
 def test_option_entry_price_guard_clamps_order_and_chase(options):
     quiet, inst = options()
     # The book ask is 200 and the normal entry buffer would submit 201. The strategy-level
