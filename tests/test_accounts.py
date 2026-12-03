@@ -177,7 +177,8 @@ def test_strategies_are_per_user(client, monkeypatch):
     assert client.post(f"/api/strategies/{bobs['id']}/start", headers=bob).status_code == 200
 
     assert [i["id"] for i in client.get("/api/strategies", headers=bob).json()["strategies"]] == [bobs["id"]]
-    for path in [f"/api/strategies/{mine['id']}", f"/api/strategies/{mine['id']}/signals"]:
+    for path in [f"/api/strategies/{mine['id']}", f"/api/strategies/{mine['id']}/signals",
+                 f"/api/strategies/{mine['id']}/latency"]:
         assert client.get(path, headers=bob).status_code == 404
     assert client.post(f"/api/strategies/{mine['id']}/stop", headers=bob).status_code == 404
     # Bob's kill switch stops only Bob's.

@@ -66,6 +66,55 @@ class InstanceUpdate(Sizing):
     timeframe: str | None = None
 
 
+class LatencyMetric(BaseModel):
+    samples: int
+    p50_ms: float | None
+    p95_ms: float | None
+    max_ms: float | None
+
+
+class LatencySummary(BaseModel):
+    window_signals: int
+    measured_signals: int
+    submit: LatencyMetric
+    acknowledgement: LatencyMetric
+    fill: LatencyMetric
+
+
+def _percentile(values: list[float], fraction: float) -> float:
+    """Linearly interpolated percentile, matching the production latency reports."""
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * fraction
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
+
+
+def _latency_metric(values: list[float]) -> LatencyMetric:
+    if not values:
+        return LatencyMetric(samples=0, p50_ms=None, p95_ms=None, max_ms=None)
+    return LatencyMetric(
+        samples=len(values),
+        p50_ms=round(_percentile(values, 0.50), 3),
+        p95_ms=round(_percentile(values, 0.95), 3),
+        max_ms=round(max(values), 3),
+    )
+
+
+def _signal_latency(timings: dict, stage: str) -> float | None:
+    """Return trigger/exit-detection to stage latency from one monotonic execution trace."""
+    exit_trace = timings.get("phase") == "exit"
+    prefix = "decision" if exit_trace else "tick"
+    detected = "exit_detected" if exit_trace else "trigger_detected"
+    try:
+        origin = float(timings[f"{prefix}_to_{detected}_ms"])
+        reached = float(timings[f"{prefix}_to_{stage}_ms"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    value = reached - origin
+    return value if value >= 0 else None
+
+
 def _sizing(body: Sizing, current: StrategyInstance | None, limits: dict, dep: Deployment | None) -> dict:
     """The sizing columns after applying `body` to `current` (None: a new instance), checked
     against the strategy's limits."""
@@ -524,3 +573,41 @@ async def list_signals(instance_id: int, limit: int = Query(default=100, ge=1, l
             .order_by(StrategySignal.id.desc()).limit(limit)
         )
         return [signal_dict(r) for r in rows]
+
+
+@router.get("/{instance_id}/latency", response_model=LatencySummary)
+async def latency_summary(instance_id: int,
+                          limit: int = Query(default=100, ge=1, le=1000),
+                          user: User = Depends(require_user)):
+    """p50/p95 execution latency from monotonic traces; never uses broker wall clocks."""
+    await _get(instance_id, user)
+    async with db.session() as s:
+        rows = list(await s.scalars(
+            select(StrategySignal).where(
+                StrategySignal.instance_id == instance_id,
+                StrategySignal.outcome == "placed",
+            ).order_by(StrategySignal.id.desc()).limit(limit)
+        ))
+
+    stages = {
+        "submit": "submit_started",
+        "acknowledgement": "broker_response_received",
+        "fill": "fill_received",
+    }
+    values = {
+        name: [value for row in rows
+               if (value := _signal_latency(dict(row.timings or {}), stage)) is not None]
+        for name, stage in stages.items()
+    }
+    measured = sum(
+        any(_signal_latency(dict(row.timings or {}), stage) is not None
+            for stage in stages.values())
+        for row in rows
+    )
+    return LatencySummary(
+        window_signals=len(rows),
+        measured_signals=measured,
+        submit=_latency_metric(values["submit"]),
+        acknowledgement=_latency_metric(values["acknowledgement"]),
+        fill=_latency_metric(values["fill"]),
+    )

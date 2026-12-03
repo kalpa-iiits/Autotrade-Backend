@@ -117,6 +117,10 @@ def signals(client, instance_id):
     return client.get(f"/api/strategies/{instance_id}/signals", headers=AUTH).json()
 
 
+def latency(client, instance_id):
+    return client.get(f"/api/strategies/{instance_id}/latency", headers=AUTH).json()
+
+
 def instance(client, instance_id):
     return client.get(f"/api/strategies/{instance_id}", headers=AUTH).json()
 
@@ -658,6 +662,46 @@ def test_entry_execution_timings_are_persisted_after_submission(options):
     assert timing["submission_closing"] is False
     assert timing["submission_account_position_before"] == 0
     assert timing["submission_strategy_signed_fills_before"] == 0
+
+
+def test_latency_summary_uses_monotonic_trigger_to_stage_timings(options):
+    quiet, inst = options()
+
+    async def seed():
+        from app.core import db
+        from app.strategies.models import StrategySignal
+
+        traces = [
+            {"phase": "entry", "tick_to_trigger_detected_ms": 2,
+             "tick_to_submit_started_ms": 3, "tick_to_broker_response_received_ms": 12,
+             "tick_to_fill_received_ms": 102},
+            {"phase": "entry", "tick_to_trigger_detected_ms": 2,
+             "tick_to_submit_started_ms": 4, "tick_to_broker_response_received_ms": 22,
+             "tick_to_fill_received_ms": 202},
+            {"phase": "entry", "tick_to_trigger_detected_ms": 2,
+             "tick_to_submit_started_ms": 5, "tick_to_broker_response_received_ms": 32},
+        ]
+        async with db.session() as session, session.begin():
+            for trace in traces:
+                session.add(StrategySignal(
+                    instance_id=inst["id"], symbol=SYM, side="BUY", quantity=1,
+                    outcome="placed", timings=trace,
+                ))
+
+    run(quiet, seed)
+    summary = latency(quiet, inst["id"])
+
+    assert summary["window_signals"] == 3
+    assert summary["measured_signals"] == 3
+    assert summary["submit"] == {
+        "samples": 3, "p50_ms": 2.0, "p95_ms": 2.9, "max_ms": 3.0,
+    }
+    assert summary["acknowledgement"] == {
+        "samples": 3, "p50_ms": 20.0, "p95_ms": 29.0, "max_ms": 30.0,
+    }
+    assert summary["fill"] == {
+        "samples": 2, "p50_ms": 150.0, "p95_ms": 195.0, "max_ms": 200.0,
+    }
 
 
 def test_discard_execution_trace_is_phase_guarded_and_unsubmitted_only(options):
