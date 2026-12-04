@@ -1504,6 +1504,22 @@ class NiftySecondCandleBreakoutOptions(Strategy):
 
     async def _reconcile_transitions(self, now: datetime) -> None:
         actual = 1 if self.ctx.position > 0 else -1 if self.ctx.position < 0 else 0
+        incomplete_risk = any(
+            value is None
+            for value in (self.entry_price, self.stop, self.target, self.best_price)
+        )
+        if (
+            actual
+            and not self._entry_pending_direction
+            and (
+                self._direction != actual
+                or (incomplete_risk and self._exit_reason is None)
+            )
+        ):
+            await self._contain_uncheckpointed_position(
+                "live option position appeared without compatible cloud risk state; flattening"
+            )
+            return
         if self._entry_pending_direction:
             if actual == self._entry_pending_direction:
                 changed = False

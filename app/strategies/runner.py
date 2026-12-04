@@ -303,8 +303,10 @@ class StrategyContext:
 
     @property
     def order_pending(self) -> bool:
-        """Whether this strategy instance currently has a non-terminal broker order."""
-        return bool(self._inst.pending_order_ids)
+        """Whether an order is open or its broker submission outcome is still unknown."""
+        return bool(
+            self._inst.pending_order_ids or self._inst.unknown_submission_ids
+        )
 
     @property
     def entry_orders_available(self) -> bool:

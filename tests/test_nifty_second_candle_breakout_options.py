@@ -1695,6 +1695,46 @@ def test_live_history_applies_post_breakout_stop_in_entry_minute():
     assert ctx.position == 0
 
 
+def test_lost_ack_keeps_risk_state_until_late_fill_then_trailing_exit():
+    strategy, ctx = make_live()
+    strategy.day = DAY
+    strategy.reference_high = 25_631.15
+    strategy.reference_low = 25_580.0
+    strategy._last_completed_minute = at("09:44")
+    strategy._install_trade(1, 25_631.15, at("09:45"))
+    strategy._entry_pending_direction = 1
+
+    # Production incident: REST acknowledgement was lost while the broker had not yet sent
+    # OPEN/FILLED. An outcome-unknown submission must keep the logical entry and its SL alive.
+    ctx.order_pending = True
+    asyncio.run(strategy._reconcile_transitions(at("09:45").replace(second=37)))
+
+    assert strategy._direction == strategy._entry_pending_direction == 1
+    assert strategy.entry_price == 25_631.15
+    assert strategy.stop == 25_614.15
+
+    # The socket confirms the fill two seconds later. Reconcile it, then replay the exact
+    # finalized FYERS candles from 4 December 2026 that should have protected the position.
+    ctx.position = 65
+    ctx.entry_fill_at = at("09:45").replace(second=39)
+    ctx.order_pending = False
+    asyncio.run(strategy._reconcile_transitions(at("09:45").replace(second=39)))
+    ctx.history_candles = [
+        candle("09:45", 25_594.15, 25_633.25, 25_593.0, 25_626.05),
+        candle("09:46", 25_625.95, 25_639.35, 25_624.95, 25_637.0),
+        candle("09:47", 25_638.25, 25_648.75, 25_636.3, 25_644.35),
+        candle("09:48", 25_644.75, 25_645.7, 25_637.15, 25_641.9),
+    ]
+
+    assert asyncio.run(strategy._sync_completed_minutes(at("09:49").replace(second=5)))
+
+    assert len(ctx.exit_calls) == 1
+    assert ctx.exit_calls[0][0] == (
+        "trailing SL 25643.75 detected from completed 09:48 NIFTY minute"
+    )
+    assert ctx.position == 0
+
+
 def test_completed_stop_cancels_zero_fill_pending_entry():
     class CancellableCtx(LiveStrategyCtx):
         def __init__(self):
@@ -2226,6 +2266,44 @@ def test_filled_option_without_checkpoint_is_immediately_flattened_on_start():
     assert ctx.position == 0
     assert ctx.flattened[0][:2] == (65, ctx.held_symbol)
     assert "without compatible cloud risk state" in ctx.flattened[0][2]
+
+
+@pytest.mark.parametrize("risk_state", ["missing", "wrong_direction", "missing_stop"])
+def test_live_fill_with_incompatible_risk_state_is_immediately_flattened(risk_state):
+    class FilledOptionCtx(LiveStrategyCtx):
+        def __init__(self):
+            super().__init__()
+            self.flattened: list[tuple[int, str, str]] = []
+
+        async def option_contracts(self):
+            return option_chain()
+
+        async def sell(self, quantity=None, reason=None, symbol=None, product=None):
+            self.flattened.append((quantity, symbol, reason))
+            self.position -= quantity
+
+    ctx = FilledOptionCtx()
+    strategy = NiftySecondCandleBreakoutOptions(
+        NiftySecondCandleBreakoutOptions.Params(), ctx, 60,
+    )
+    asyncio.run(strategy.on_start())
+
+    if risk_state == "wrong_direction":
+        strategy._install_trade(-1, 25_631.15, at("10:00"))
+    elif risk_state == "missing_stop":
+        strategy._install_trade(1, 25_631.15, at("10:00"))
+        strategy.stop = None
+
+    # A late socket fill must never remain live without compatible logical SL state.
+    ctx.held_symbol = "NSE:NIFTY011225000CE"
+    ctx.position = 65
+    asyncio.run(strategy._reconcile_transitions(at("10:00")))
+
+    assert ctx.position == 0
+    assert ctx.flattened[0][:2] == (65, ctx.held_symbol)
+    assert "live option position appeared without compatible cloud risk state" in (
+        ctx.flattened[0][2]
+    )
 
 
 def test_filled_option_with_ambiguous_symbol_still_fails_closed_on_start():

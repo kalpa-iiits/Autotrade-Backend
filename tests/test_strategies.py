@@ -1361,6 +1361,7 @@ def test_late_socket_fill_resolves_unknown_submission_without_resending(options,
     assert first["order_id"] is None
     assert running.orders_today == 0
     assert running.unknown_submission_ids == {client_order_id}
+    assert running.strategy.ctx.order_pending
     assert client_order_id in service._unknown_outcome
 
     # A strategy retry while the outcome is unknown must not create another physical order.
@@ -1392,6 +1393,7 @@ def test_late_socket_fill_resolves_unknown_submission_without_resending(options,
     assert resolved["outcome"] == "placed"
     assert resolved["order_id"] == filled.id
     assert not running.unknown_submission_ids
+    assert not running.strategy.ctx.order_pending
     assert client_order_id not in service._unknown_outcome
     assert not runner._pending_submissions
     assert running.orders_today == 1
