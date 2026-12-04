@@ -1527,6 +1527,33 @@ def test_partial_fill_after_late_open_wakes_strategy_recovery(options, monkeypat
     assert observed[-1][1]["stop"] == 120.0
 
 
+def test_pending_entry_exposes_exact_recovery_state_before_any_fill(options):
+    from app.strategies.runner import RecoverableStrategyState
+
+    quiet, inst = options()
+    running = quiet.app.state.strategy_runner.running[inst["id"]]
+    state = {"strategy": "pending-entry", "held_symbol": OPT, "stop": 120.0}
+    running.entry_order_id = None
+    running.pending_order_ids = {"pending-entry-order"}
+    running.recoverable_strategy_state = RecoverableStrategyState(
+        state=state,
+        client_order_id="pendingentryclient",
+        symbol=OPT,
+        side=Side.BUY,
+        order_id="pending-entry-order",
+    )
+
+    assert running.strategy.ctx.entry_order_pending is True
+    exposed = running.strategy.ctx.recoverable_strategy_state
+    assert exposed == state
+    exposed["stop"] = 0.0
+    assert running.strategy.ctx.recoverable_strategy_state["stop"] == 120.0
+
+    running.pending_order_ids = {"different-order"}
+    assert running.strategy.ctx.entry_order_pending is False
+    assert running.strategy.ctx.recoverable_strategy_state is None
+
+
 def test_client_order_intent_is_durable_before_physical_send(options, monkeypatch):
     """Even cancellation/process death after dispatch must leave a restart-stable broker tag."""
     quiet, inst = options()

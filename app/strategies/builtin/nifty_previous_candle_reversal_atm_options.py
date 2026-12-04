@@ -317,6 +317,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
     reconcile_option_positions = True
     resume_pending_option_entries = False
     low_latency_option_pricing = True
+    low_latency_order_submission = True
     clock_interval = 0.25
     backtest_note = (
         f"Strategy Tester reports NIFTY spot points x quantity. It exits at the first 1-minute "
@@ -397,19 +398,35 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         self._halted = False
         self._halt_reason: str | None = None
         self._last_checkpoint: dict | None = None
+        self._checkpoint_pending: dict | None = None
+        self._checkpoint_task: asyncio.Task | None = None
+        self._checkpoint_stopping = False
 
         self._backtest_day: date | None = None
         self._backtest_previous: Candle | None = None
         self._backtest_direction = 0
         self._backtest_disabled = False
 
-        restored = self._restore_checkpoint()
-        self._last_checkpoint = self._checkpoint() if restored else None
-
         if isinstance(self.ctx, ATMOptionLegs):
-            await self.ctx.load_contracts(datetime.now(IST).date())
             actual = _direction(self.ctx.position)
             pending = bool(getattr(self.ctx, "order_pending", False))
+            entry_pending = bool(getattr(self.ctx, "entry_order_pending", False))
+            recoverable = getattr(self.ctx, "recoverable_strategy_state", None)
+            # The exact entry snapshot is newer than the ordinary checkpoint when dispatch won
+            # the race with persistence. Use it for a filled entry or its still-open remainder,
+            # but never replace an exit checkpoint while a closing order is pending.
+            if (
+                isinstance(recoverable, dict)
+                and (entry_pending or (actual and not pending))
+            ):
+                restored = self._restore_checkpoint(recoverable)
+            else:
+                restored = False
+            if not restored:
+                restored = self._restore_checkpoint()
+            actual = _direction(self.ctx.position)
+            pending = bool(getattr(self.ctx, "order_pending", False))
+            self._last_checkpoint = self._checkpoint() if restored else None
             # A restart creates an unknowable live-tick gap. Contain broker exposure instead of
             # pretending the exact always-in signal remained observable while the process was down.
             if actual or pending:
@@ -431,12 +448,30 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 )
                 self._target_direction = 0
                 await self._save_checkpoint()
+            else:
+                # Contract metadata is needed only for a future clean entry. Recovery already
+                # has the exact held symbol; never let this network call delay cancellation or
+                # flattening of live broker exposure.
+                await self.ctx.load_contracts(datetime.now(IST).date())
+        else:
+            restored = self._restore_checkpoint()
+            self._last_checkpoint = self._checkpoint() if restored else None
 
     async def on_stop(self) -> None:
-        if isinstance(self.ctx, ATMOptionLegs):
-            await self.ctx.stop()
-        else:
-            await self._backtest_close_without_cutoff()
+        try:
+            if isinstance(self.ctx, ATMOptionLegs):
+                await self.ctx.stop()
+            else:
+                await self._backtest_close_without_cutoff()
+        finally:
+            self._checkpoint_stopping = True
+            task, self._checkpoint_task = self._checkpoint_task, None
+            if task is not None and not task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=0.5)
+                except asyncio.TimeoutError:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
 
     def _bar_start(self, at: datetime) -> datetime:
         session_start = datetime.combine(at.date(), MARKET_OPEN, IST)
@@ -471,8 +506,39 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             "held_symbol": getattr(self.ctx, "held", None),
         }
 
-    def _restore_checkpoint(self) -> bool:
-        state = getattr(self.ctx, "strategy_state", None)
+    def submission_recovery_state(self) -> dict:
+        """Immutable pre-send state for the exact ATM entry being dispatched."""
+        held = getattr(self.ctx, "held", None)
+        expected_lot = getattr(self.ctx, "expected_lot", None)
+        direction = self._pending_direction
+        if (
+            direction not in (-1, 1)
+            or self._pending_action != "entry"
+            or self.logical_direction != direction
+            or self._target_direction != direction
+            or not self._session_started
+            or self._finished
+            or self._halted
+            or self.day is None
+            or self._previous_bar is None
+            or self._current_bar is None
+            or self._last_tick_at is None
+            or self._transition_started_at is None
+            or self._last_action_at is None
+            or bool(self.ctx.position)
+            or bool(getattr(self.ctx, "order_pending", False))
+            or not isinstance(expected_lot, int)
+            or expected_lot <= 0
+            or not isinstance(held, str)
+            or not held.endswith(("CE", "PE"))
+            or (-1 if held.endswith("PE") else 1) != direction
+        ):
+            raise RuntimeError("ATM entry recovery state is incomplete; refusing broker submission")
+        return self._checkpoint()
+
+    def _restore_checkpoint(self, state: dict | None = None) -> bool:
+        if state is None:
+            state = getattr(self.ctx, "strategy_state", None)
         if not isinstance(state, dict) or not state:
             return False
         expected = {
@@ -520,6 +586,9 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             held = state.get("held_symbol")
             if held is not None and not isinstance(held, str):
                 return False
+            restored_by_runner = self.ctx.held if isinstance(self.ctx, ATMOptionLegs) else None
+            if held and restored_by_runner and held != restored_by_runner:
+                return False
         except (KeyError, TypeError, ValueError):
             return False
 
@@ -538,11 +607,68 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         self._halted = state.get("halted", False)
         self._halt_reason = halt_reason
         if isinstance(self.ctx, ATMOptionLegs):
-            restored_by_runner = self.ctx.held
-            if held and restored_by_runner and held != restored_by_runner:
-                return False
             self.ctx.held = held or restored_by_runner
         return True
+
+    def _queue_checkpoint(self, checkpoint: dict | None = None) -> None:
+        """Coalesce checkpoints into a retrying writer which never blocks risk execution."""
+        if self._checkpoint_stopping:
+            return
+        save = getattr(self.ctx, "save_strategy_state", None)
+        if save is None:
+            return
+        checkpoint = checkpoint or self._checkpoint()
+        if checkpoint == self._last_checkpoint:
+            return
+        self._checkpoint_pending = checkpoint
+        if self._checkpoint_task is not None and not self._checkpoint_task.done():
+            return
+
+        async def writer() -> None:
+            attempt = 0
+            while not self._checkpoint_stopping and self._checkpoint_pending is not None:
+                current = self._checkpoint_pending
+                if current == self._last_checkpoint:
+                    if self._checkpoint_pending == current:
+                        self._checkpoint_pending = None
+                    continue
+                try:
+                    await save(current)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    attempt += 1
+                    if attempt in {1, 20, 60} or attempt % 120 == 0:
+                        log.exception(
+                            "Retrying NIFTY previous-candle ATM checkpoint (attempt %d)",
+                            attempt,
+                        )
+                        self.ctx.log(
+                            f"checkpoint persistence delayed ({type(error).__name__}); "
+                            "risk management remains active"
+                        )
+                    await asyncio.sleep(min(0.05 * 2 ** min(attempt - 1, 6), 5.0))
+                    continue
+                attempt = 0
+                self._last_checkpoint = current
+                if self._checkpoint_pending == current:
+                    self._checkpoint_pending = None
+
+        task = asyncio.create_task(
+            writer(), name="nifty-previous-candle-atm-checkpoint",
+        )
+        self._checkpoint_task = task
+
+        def finished(done: asyncio.Task) -> None:
+            if self._checkpoint_task is done:
+                self._checkpoint_task = None
+            if not done.cancelled():
+                try:
+                    done.result()
+                except Exception:
+                    log.exception("NIFTY previous-candle ATM checkpoint writer stopped")
+
+        task.add_done_callback(finished)
 
     async def _save_checkpoint(self) -> None:
         save = getattr(self.ctx, "save_strategy_state", None)
@@ -551,7 +677,29 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         checkpoint = self._checkpoint()
         if checkpoint == self._last_checkpoint:
             return
-        await save(checkpoint)
+        exposure = bool(
+            self.ctx.position
+            or getattr(self.ctx, "order_pending", False)
+            or self._pending_action is not None
+            or self._transition_started_at is not None
+        )
+        if exposure or (
+            self._checkpoint_task is not None and not self._checkpoint_task.done()
+        ):
+            self._queue_checkpoint(checkpoint)
+            return
+        try:
+            await save(checkpoint)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            log.exception("Could not persist NIFTY previous-candle ATM checkpoint; retrying")
+            self.ctx.log(
+                f"checkpoint persistence delayed ({type(error).__name__}); "
+                "risk management remains active"
+            )
+            self._queue_checkpoint(checkpoint)
+            return
         self._last_checkpoint = checkpoint
 
     def _reset_day(self, day: date) -> None:
@@ -681,6 +829,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 # Keep the trigger path free of checkpoint I/O until the crash-safe runner has
                 # prepared/submitted the order.
                 await self._save_checkpoint()
+                await asyncio.sleep(0)
         else:
             self._current_bar.add(tick.price)
             self._last_tick_at = now
@@ -716,6 +865,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         )
         await self._drive_execution(now, trace_started=True)
         await self._save_checkpoint()
+        await asyncio.sleep(0)
 
     async def on_clock(self, now: datetime) -> None:
         now = now.astimezone(IST)
@@ -734,6 +884,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             self._last_action_at = None
         await self._drive_execution(now)
         await self._save_checkpoint()
+        await asyncio.sleep(0)
 
     async def _drive_execution(self, now: datetime, *, trace_started: bool = False) -> None:
         """Advance close -> confirmed flat -> reselect ATM -> open, never concurrently."""

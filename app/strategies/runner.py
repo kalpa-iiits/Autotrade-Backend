@@ -328,10 +328,18 @@ class StrategyContext:
 
     @property
     def entry_order_pending(self) -> bool:
-        """Whether the order which opened the current position still has a live remainder."""
+        """Whether the exact entry order is still live, including before its first fill."""
+        recovery = self._inst.recoverable_strategy_state
+        recovery_order_id = recovery.order_id if recovery is not None else None
         return bool(
-            self._inst.entry_order_id
-            and self._inst.entry_order_id in self._inst.pending_order_ids
+            (
+                self._inst.entry_order_id
+                and self._inst.entry_order_id in self._inst.pending_order_ids
+            )
+            or (
+                recovery_order_id
+                and recovery_order_id in self._inst.pending_order_ids
+            )
         )
 
     @property
@@ -381,12 +389,15 @@ class StrategyContext:
 
     @property
     def recoverable_strategy_state(self) -> dict | None:
-        """Pre-send state for the exact order which opened the current position."""
+        """Pre-send state for the exact filled or still-pending entry order."""
         recovery = self._inst.recoverable_strategy_state
         if (
             recovery is None
-            or self._inst.entry_order_id is None
-            or recovery.order_id != self._inst.entry_order_id
+            or recovery.order_id is None
+            or not (
+                recovery.order_id == self._inst.entry_order_id
+                or recovery.order_id in self._inst.pending_order_ids
+            )
         ):
             return None
         return deepcopy(recovery.state)

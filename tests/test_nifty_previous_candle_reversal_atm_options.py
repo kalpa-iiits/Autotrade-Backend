@@ -1,4 +1,5 @@
 import asyncio
+from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -82,8 +83,10 @@ class LiveOptionContext:
         self.last_fill_price = None
         self.entry_fill_at = None
         self.order_pending = False
+        self.entry_order_pending = False
         self.entry_orders_available = True
         self.strategy_state = {}
+        self.recoverable_strategy_state = None
         self.defer_closes = defer_closes
         self.contract_calls = 0
         self.orders: list[dict] = []
@@ -204,6 +207,357 @@ def test_strategy_declares_the_latency_and_option_safety_capabilities():
     assert NiftyPreviousCandleReversalATMOptions.capital_sizing is False
     assert NiftyPreviousCandleReversalATMOptions.reconcile_option_positions is True
     assert NiftyPreviousCandleReversalATMOptions.low_latency_option_pricing is True
+    assert NiftyPreviousCandleReversalATMOptions.low_latency_order_submission is True
+
+
+def test_entry_submission_exposes_an_immutable_complete_recovery_snapshot():
+    class SnapshotContext(LiveOptionContext):
+        def __init__(self):
+            super().__init__()
+            self.strategy = None
+            self.snapshots = []
+
+        async def buy(self, *args, **kwargs):
+            self.snapshots.append(self.strategy.submission_recovery_state())
+            return await super().buy(*args, **kwargs)
+
+    async def scenario():
+        ctx = SnapshotContext()
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, 60)
+        ctx.strategy = strategy
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await strategy.on_start()
+        await seed_0915_candle(strategy, ctx, start)
+        await send_tick(strategy, ctx, 25_000, start + timedelta(minutes=1))
+        first = ctx.snapshots[0]
+
+        await send_tick(
+            strategy, ctx, 24_989.75,
+            start + timedelta(minutes=1, seconds=10),
+        )
+        second = ctx.snapshots[1]
+        await strategy.on_stop()
+        return first, second
+
+    first, second = asyncio.run(scenario())
+    assert first["strategy"] == NiftyPreviousCandleReversalATMOptions.name
+    assert first["day"] == DAY.isoformat()
+    assert first["logical_direction"] == first["target_direction"] == 1
+    assert first["pending_action"] == "entry"
+    assert first["pending_direction"] == 1
+    assert first["held_symbol"].endswith("CE")
+    assert first["previous_bar"] is not None and first["current_bar"] is not None
+    assert first["transition_started_at"] is not None
+    assert second["logical_direction"] == second["target_direction"] == -1
+    assert second["pending_action"] == "entry"
+    assert second["pending_direction"] == -1
+    assert second["held_symbol"].endswith("PE")
+    # A later reversal must never mutate the exact pre-send snapshot for the old CE.
+    assert first["target_direction"] == 1
+    assert first["held_symbol"].endswith("CE")
+
+
+def test_submission_recovery_state_refuses_an_incomplete_transition():
+    async def scenario():
+        ctx = LiveOptionContext()
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, 60)
+        await strategy.on_start()
+        with pytest.raises(RuntimeError, match="recovery state is incomplete"):
+            strategy.submission_recovery_state()
+        await strategy.on_stop()
+
+    asyncio.run(scenario())
+
+
+def test_restart_prefers_exact_entry_snapshot_then_flattens_without_reopening():
+    class SnapshotContext(LiveOptionContext):
+        def __init__(self):
+            super().__init__()
+            self.strategy = None
+            self.snapshot = None
+
+        async def buy(self, *args, **kwargs):
+            self.snapshot = self.strategy.submission_recovery_state()
+            return await super().buy(*args, **kwargs)
+
+    async def scenario():
+        source = SnapshotContext()
+        original = NiftyPreviousCandleReversalATMOptions(params(), source, 60)
+        source.strategy = original
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await original.on_start()
+        await seed_0915_candle(original, source, start)
+        await send_tick(original, source, 25_000, start + timedelta(minutes=1))
+        snapshot = source.snapshot
+        await original.on_stop()
+
+        restarted_ctx = LiveOptionContext()
+        restarted_ctx.position = 65
+        restarted_ctx.held_symbol = snapshot["held_symbol"]
+        restarted_ctx.entry_fill_at = start + timedelta(minutes=1)
+        restarted_ctx.recoverable_strategy_state = snapshot
+        # Deliberately stale/incompatible ordinary state: exact order-bound recovery must win.
+        restarted_ctx.strategy_state = {}
+        restarted = NiftyPreviousCandleReversalATMOptions(params(), restarted_ctx, 60)
+        await restarted.on_start()
+        restored_previous = restarted._previous_bar
+        restored_day = restarted.day
+        await restarted.on_stop()
+        return restarted_ctx, restored_previous, restored_day
+
+    ctx, previous, restored_day = asyncio.run(scenario())
+    assert restored_day == DAY
+    assert previous is not None and previous.start.time() == datetime(2026, 12, 3, 9, 15, tzinfo=IST).time()
+    assert [(order["side"], order["symbol"][-2:]) for order in ctx.orders] == [
+        ("SELL", "CE"),
+    ]
+    assert ctx.position == 0
+    assert any("recovered option exposure" in message for message in ctx.logs)
+
+
+def test_contract_metadata_failure_cannot_block_recovered_position_flattening():
+    class SnapshotContext(LiveOptionContext):
+        def __init__(self):
+            super().__init__()
+            self.strategy = None
+            self.snapshot = None
+
+        async def buy(self, *args, **kwargs):
+            self.snapshot = self.strategy.submission_recovery_state()
+            return await super().buy(*args, **kwargs)
+
+    class UnavailableContractsContext(LiveOptionContext):
+        async def option_contracts(self):
+            raise OrderError("contract metadata unavailable")
+
+    async def scenario():
+        source = SnapshotContext()
+        original = NiftyPreviousCandleReversalATMOptions(params(), source, 60)
+        source.strategy = original
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await original.on_start()
+        await seed_0915_candle(original, source, start)
+        await send_tick(original, source, 25_000, start + timedelta(minutes=1))
+        snapshot = source.snapshot
+        await original.on_stop()
+
+        restarted_ctx = UnavailableContractsContext()
+        restarted_ctx.position = 65
+        restarted_ctx.held_symbol = snapshot["held_symbol"]
+        restarted_ctx.recoverable_strategy_state = snapshot
+        restarted = NiftyPreviousCandleReversalATMOptions(params(), restarted_ctx, 60)
+        await restarted.on_start()
+        await restarted.on_stop()
+        return restarted_ctx
+
+    ctx = asyncio.run(scenario())
+    assert [(order["side"], order["symbol"][-2:]) for order in ctx.orders] == [
+        ("SELL", "CE"),
+    ]
+    assert ctx.position == 0
+
+
+def test_restart_uses_pending_reversal_pe_snapshot_instead_of_stale_ce_state():
+    class CaptureContext(LiveOptionContext):
+        def __init__(self):
+            super().__init__()
+            self.strategy = None
+            self.snapshots = []
+
+        async def buy(self, *args, **kwargs):
+            self.snapshots.append(self.strategy.submission_recovery_state())
+            return await super().buy(*args, **kwargs)
+
+    class PendingRestartContext(LiveOptionContext):
+        def __init__(self):
+            super().__init__()
+            self.strategy = None
+            self.cancelled_symbols = []
+
+        async def cancel_pending_entry(self, _reason):
+            self.cancelled_symbols.append(self.strategy.ctx.held)
+            self.order_pending = False
+            self.entry_order_pending = False
+
+    async def scenario():
+        source = CaptureContext()
+        original = NiftyPreviousCandleReversalATMOptions(params(), source, 60)
+        source.strategy = original
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await original.on_start()
+        await seed_0915_candle(original, source, start)
+        await send_tick(original, source, 25_000, start + timedelta(minutes=1))
+        await send_tick(
+            original, source, 24_989.75,
+            start + timedelta(minutes=1, seconds=10),
+        )
+        stale_ce, exact_pe = source.snapshots
+        await original.on_stop()
+
+        restarted_ctx = PendingRestartContext()
+        restarted_ctx.held_symbol = exact_pe["held_symbol"]
+        restarted_ctx.order_pending = True
+        restarted_ctx.entry_order_pending = True
+        restarted_ctx.strategy_state = stale_ce
+        restarted_ctx.recoverable_strategy_state = exact_pe
+        restarted = NiftyPreviousCandleReversalATMOptions(params(), restarted_ctx, 60)
+        restarted_ctx.strategy = restarted
+        await restarted.on_start()
+        restored_direction = restarted.logical_direction
+        await restarted.on_stop()
+        return restarted_ctx, restored_direction
+
+    ctx, restored_direction = asyncio.run(scenario())
+    assert restored_direction == -1
+    assert [symbol[-2:] for symbol in ctx.cancelled_symbols] == ["PE"]
+    assert ctx.orders == []
+    assert ctx.position == 0
+
+
+def test_pending_exit_keeps_durable_exit_state_instead_of_entry_snapshot():
+    class CaptureContext(LiveOptionContext):
+        def __init__(self):
+            super().__init__()
+            self.strategy = None
+            self.snapshot = None
+
+        async def buy(self, *args, **kwargs):
+            self.snapshot = self.strategy.submission_recovery_state()
+            return await super().buy(*args, **kwargs)
+
+    class PendingExitContext(LiveOptionContext):
+        async def cancel_pending_entry(self, _reason):
+            # The runner scopes this helper to the exact entry order. An open exit is untouched.
+            return None
+
+    async def scenario():
+        source = CaptureContext()
+        original = NiftyPreviousCandleReversalATMOptions(params(), source, 60)
+        source.strategy = original
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await original.on_start()
+        await seed_0915_candle(original, source, start)
+        await send_tick(original, source, 25_000, start + timedelta(minutes=1))
+        entry_snapshot = source.snapshot
+        await original.on_stop()
+
+        durable_exit = deepcopy(entry_snapshot)
+        durable_exit.update({
+            "target_direction": 0,
+            "pending_action": "exit",
+            "pending_direction": 0,
+            "finished": True,
+        })
+        restarted_ctx = PendingExitContext()
+        restarted_ctx.position = 65
+        restarted_ctx.held_symbol = entry_snapshot["held_symbol"]
+        restarted_ctx.order_pending = True
+        restarted_ctx.entry_order_pending = False
+        restarted_ctx.strategy_state = durable_exit
+        restarted_ctx.recoverable_strategy_state = entry_snapshot
+        restarted = NiftyPreviousCandleReversalATMOptions(params(), restarted_ctx, 60)
+        await restarted.on_start()
+        pending_action = restarted._pending_action
+        await restarted.on_stop()
+        return restarted_ctx, pending_action
+
+    ctx, pending_action = asyncio.run(scenario())
+    assert pending_action == "exit"
+    assert ctx.orders == []
+    assert ctx.position == 65  # the already-open exit remains owned by its resumed chaser
+
+
+def test_held_symbol_mismatch_rejects_checkpoint_without_partial_mutation():
+    class CaptureContext(LiveOptionContext):
+        def __init__(self):
+            super().__init__()
+            self.strategy = None
+            self.snapshot = None
+
+        async def buy(self, *args, **kwargs):
+            self.snapshot = self.strategy.submission_recovery_state()
+            return await super().buy(*args, **kwargs)
+
+    async def scenario():
+        source = CaptureContext()
+        original = NiftyPreviousCandleReversalATMOptions(params(), source, 60)
+        source.strategy = original
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await original.on_start()
+        await seed_0915_candle(original, source, start)
+        await send_tick(original, source, 25_000, start + timedelta(minutes=1))
+        snapshot = source.snapshot
+        await original.on_stop()
+
+        target_ctx = LiveOptionContext()
+        target_ctx.held_symbol = snapshot["held_symbol"].replace("CE", "PE")
+        target = NiftyPreviousCandleReversalATMOptions(params(), target_ctx, 60)
+        await target.on_start()
+        before = (
+            target.day, target.logical_direction, target._target_direction,
+            target._previous_bar, target._current_bar, target.ctx.held,
+        )
+        restored = target._restore_checkpoint(snapshot)
+        after = (
+            target.day, target.logical_direction, target._target_direction,
+            target._previous_bar, target._current_bar, target.ctx.held,
+        )
+        await target.on_stop()
+        return restored, before, after
+
+    restored, before, after = asyncio.run(scenario())
+    assert restored is False
+    assert after == before
+
+
+def test_blocked_checkpoint_persistence_does_not_delay_reversal_execution():
+    class SlowCheckpointContext(LiveOptionContext):
+        def __init__(self):
+            super().__init__()
+            self.writer_started = asyncio.Event()
+            self.release_writer = asyncio.Event()
+            self.saved = []
+
+        async def save_strategy_state(self, state):
+            self.writer_started.set()
+            await self.release_writer.wait()
+            self.strategy_state = dict(state)
+            self.saved.append(dict(state))
+
+    async def scenario():
+        ctx = SlowCheckpointContext()
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, 60)
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await strategy.on_start()
+        await seed_0915_candle(strategy, ctx, start)
+        await asyncio.wait_for(
+            send_tick(strategy, ctx, 25_000, start + timedelta(minutes=1)),
+            timeout=1,
+        )
+        await asyncio.wait_for(ctx.writer_started.wait(), timeout=1)
+
+        # The database writer is still blocked, but the old CE must close and the new PE must
+        # open immediately on the next reversal signal.
+        await asyncio.wait_for(
+            send_tick(
+                strategy, ctx, 24_989.75,
+                start + timedelta(minutes=1, seconds=10),
+            ),
+            timeout=1,
+        )
+        assert [(order["side"], order["symbol"][-2:]) for order in ctx.orders] == [
+            ("BUY", "CE"), ("SELL", "CE"), ("BUY", "PE"),
+        ]
+
+        ctx.release_writer.set()
+        await asyncio.wait_for(strategy._checkpoint_task, timeout=1)
+        await strategy.on_stop()
+        return ctx
+
+    ctx = asyncio.run(scenario())
+    assert ctx.saved
+    assert ctx.saved[-1]["target_direction"] == -1
+    assert ctx.saved[-1]["held_symbol"].endswith("PE")
 
 
 def test_live_enters_the_initial_atm_call_at_the_0916_open():
