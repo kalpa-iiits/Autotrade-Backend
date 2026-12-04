@@ -118,7 +118,8 @@ class ShortWeeklyOptionLegs:
     fair_value_tolerance_pct = 2.0
     fair_value_tolerance_floor = 15.0
 
-    def __init__(self, ctx, itm_points: float, hedge_points: float | None = None) -> None:
+    def __init__(self, ctx, itm_points: float, hedge_points: float | None = None,
+                 *, strategy_state: dict | None = None) -> None:
         self._ctx = ctx
         self.itm_points = itm_points
         configured = self.default_hedge_points if hedge_points is None else float(hedge_points)
@@ -139,7 +140,7 @@ class ShortWeeklyOptionLegs:
         self.roll_expiry_after: date | None = None
         self.pending_audit: dict | None = None
         self.contracts_by_symbol: dict[str, OptionContract] = {}
-        self._restore()
+        self._restore(strategy_state)
 
     def __getattr__(self, name):
         return getattr(self._ctx, name)
@@ -215,8 +216,11 @@ class ShortWeeklyOptionLegs:
             max_dte=self.max_reset_dte,
         )
 
-    def _restore(self) -> None:
-        state = getattr(self._ctx, "strategy_state", {}).get(self.state_key, {})
+    def _restore(self, strategy_state: dict | None = None) -> None:
+        root = strategy_state if isinstance(strategy_state, dict) else getattr(
+            self._ctx, "strategy_state", {},
+        )
+        state = root.get(self.state_key, {})
         if not isinstance(state, dict):
             return
         self.frozen = FrozenReset.restore(state.get("frozen"))

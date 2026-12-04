@@ -64,6 +64,8 @@ class OptionEntryLimits:
     max_quote_age_ms: float
     max_spread_pct: float
     submit_before: datetime
+    max_spread_points: float = 0.0
+    stream_only: bool = False
 
 
 @dataclass

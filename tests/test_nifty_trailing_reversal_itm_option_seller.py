@@ -184,6 +184,51 @@ def test_13l_uses_basket_for_atm_entry_but_closes_short_then_atm_long_then_hedge
     assert ctx.positions == {}
 
 
+def test_13l_blocked_live_basket_falls_back_to_ordered_crash_safe_legs():
+    class BlockedBasketContext(OptionSellerContext):
+        def __init__(self):
+            super().__init__()
+            self.basket_attempts = 0
+
+        async def basket(self, legs, reason=None):
+            self.basket_attempts += 1
+            return [
+                SimpleNamespace(
+                    outcome="blocked",
+                    message=(
+                        "Live basket disabled: per-leg asynchronous broker ownership is not "
+                        "yet crash-safe"
+                    ),
+                )
+                for _ in legs
+            ]
+
+    ctx = BlockedBasketContext()
+    ctx.quotes.update({
+        "NSE:NIFTY26N2425000CE": 210,
+        "NSE:NIFTY26N2425000PE": 205,
+        "NSE:NIFTY26N2424200PE": 20,
+    })
+    legs = SyntheticWeeklyOptionLegs(ctx)
+    legs.set_desired(1)
+
+    async def enter():
+        await legs.advance(AT, "initial LONG")  # hedge
+        await legs.advance(AT, "initial LONG")  # blocked basket -> ATM long fallback
+        await legs.advance(AT, "initial LONG")  # ATM short through owned single order
+
+    asyncio.run(enter())
+
+    assert ctx.basket_attempts == 1
+    assert ctx.orders == [
+        ("BUY", 65, "NSE:NIFTY26N2424200PE", Product.DELIVERY),
+        ("BUY", 65, "NSE:NIFTY26N2425000CE", Product.DELIVERY),
+        ("SELL", 65, "NSE:NIFTY26N2425000PE", Product.DELIVERY),
+    ]
+    assert legs.position == 65
+    assert any("using ordered 13L legs" in message for message in ctx.logs)
+
+
 def test_13l_quote_failures_back_off_instead_of_blocking_the_tick_worker():
     class DepthContext(OptionSellerContext):
         def __init__(self):

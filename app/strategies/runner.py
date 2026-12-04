@@ -212,6 +212,14 @@ class RecoverableStrategyState:
     order_id: str | None = None
 
 
+def _recovery_has_live_exposure(
+    positions: dict[str, int], recovery: RecoverableStrategyState,
+) -> bool:
+    """Whether this non-closing submission still contributes signed exposure."""
+    quantity = positions.get(recovery.symbol, 0)
+    return quantity > 0 if recovery.side == Side.BUY else quantity < 0
+
+
 class StrategyError(ValueError):
     """A request about strategy instances that can't be done (bad params, not stopped, ...)."""
 
@@ -393,10 +401,16 @@ class StrategyContext:
         recovery = self._inst.recoverable_strategy_state
         if (
             recovery is None
-            or recovery.order_id is None
             or not (
-                recovery.order_id == self._inst.entry_order_id
-                or recovery.order_id in self._inst.pending_order_ids
+                (
+                    recovery.order_id is not None
+                    and (
+                        recovery.order_id == self._inst.entry_order_id
+                        or recovery.order_id in self._inst.pending_order_ids
+                    )
+                )
+                or recovery.client_order_id in self._inst.unknown_submission_ids
+                or _recovery_has_live_exposure(self._inst.positions, recovery)
             )
         ):
             return None
@@ -437,15 +451,24 @@ class StrategyContext:
     async def sell(self, quantity: int | None = None, reason: str | None = None,
                    symbol: str | None = None,
                    product: Product | None = None,
-                   option_price_guard: float | None = None) -> StrategySignal | None:
+                   option_price_guard: float | None = None, *,
+                   option_entry_limits: OptionEntryLimits | None = None) -> StrategySignal | None:
         return await self._runner.request(
             self._inst, Side.SELL, quantity or self._sized(reason), reason, symbol, product,
-            option_price_guard,
+            option_price_guard, option_entry_limits=option_entry_limits,
         )
 
     async def basket(self, legs: list[dict], reason: str | None = None) -> list[StrategySignal]:
         """Place related strategy legs in one broker request when that broker supports it."""
         return await self._runner.request_basket(self._inst, legs, reason)
+
+    @property
+    def crash_safe_basket_available(self) -> bool:
+        """Whether basket placement has the same per-leg ownership guarantees as single orders."""
+        service = self._runner.service(self._inst.account_id)
+        # Paper fills are atomic inside this process. Live baskets stay disabled until their
+        # broker API exposes independently reconcilable client ids for every leg.
+        return bool(service is not None and service.name == "paper")
 
     async def option_contracts(self) -> list[OptionContract]:
         """Options listed on the instance's symbol, from its broker."""
@@ -488,9 +511,9 @@ class StrategyContext:
             self._runner._remember_option_books(self._inst.account_id, rows)
         return rows
 
-    async def preselect_option_symbols(self, symbols: set[str]) -> None:
+    async def preselect_option_symbols(self, symbols: set[str]) -> bool:
         """Keep likely entry options subscribed so their live BBO is ready at the trigger."""
-        await self._runner.set_preselected_option_symbols(self._inst, symbols)
+        return await self._runner.set_preselected_option_symbols(self._inst, symbols)
 
     def option_chain_warm_available(self, daily_limit: int) -> bool:
         """Whether this account has not yet observed its durable warm quota as exhausted."""
@@ -511,6 +534,21 @@ class StrategyContext:
         from app.strategies.builtin.nifty_trailing_reversal_itm_option_seller import QuoteSnapshot
         return QuoteSnapshot(
             float(price), utcnow(), "depth", bid=float(depth.bid), ask=float(depth.ask),
+        )
+
+    async def stream_executable_quote(self, symbol: str, side: str,
+                                      max_age_seconds: float):
+        """Fresh WebSocket BBO only; never fall back to REST on a latency-sensitive trigger."""
+        depth = await self._runner._stream_depth(
+            self._inst.account_id, symbol, max_age=max_age_seconds,
+        )
+        price = (depth.bid if side == "SELL" else depth.ask) if depth is not None else None
+        if not price or price <= 0:
+            return None
+        from app.strategies.builtin.nifty_trailing_reversal_itm_option_seller import QuoteSnapshot
+        return QuoteSnapshot(
+            float(price), utcnow(), depth.source or "stream",
+            bid=float(depth.bid), ask=float(depth.ask),
         )
 
     async def latest_option_fill(self, symbol: str, after: datetime) -> float | None:
@@ -2459,24 +2497,31 @@ class StrategyRunner:
             if config.size_mode == "capital":
                 inst.lot_size = await service.broker.get_lot_size(config.symbol) or 1
         (inst.position, inst.positions, inst.filled, inst.pending_order_ids,
-         inst.last_fill_price, inst.entry_fill_at, inst.entry_order_id) = await self._load_position(
+         inst.last_fill_price, inst.entry_fill_at, inst.entry_order_id,
+         auxiliary_recovery_order_ids) = await self._load_position(
             config, primary_symbol_only=dep.strategy.primary_symbol_only,
         )
         inst.orders_today = await self._orders_today(instance_id)
         if inst.position or inst.pending_order_ids:
             inst.held_symbol = await self._held_symbol(config)
-        recovery_order_ids = [
+        recovery_order_ids = {
             order_id
             for order_id in [inst.entry_order_id, *sorted(inst.pending_order_ids)]
             if order_id is not None
-        ]
-        for recovery_order_id in recovery_order_ids:
-            recovery = await self._load_recoverable_strategy_state(
-                config, recovery_order_id,
-            )
-            if recovery is not None:
-                inst.recoverable_strategy_state = recovery
-                break
+        }
+        auxiliary_positions = (
+            {
+                symbol: quantity for symbol, quantity in inst.positions.items()
+                if symbol != inst.symbol and quantity
+            }
+            if dep.strategy.primary_symbol_only else {}
+        )
+        inst.recoverable_strategy_state = await self._load_latest_recoverable_strategy_state(
+            config,
+            recovery_order_ids,
+            auxiliary_recovery_order_ids,
+            auxiliary_positions,
+        )
         inst.strategy = dep.strategy(dep.params, StrategyContext(self, inst), TIMEFRAMES[config.timeframe])
         try:
             await inst.strategy.on_start()
@@ -3190,14 +3235,13 @@ class StrategyRunner:
             self._order_closing.pop((inst.account_id, order.id), None)
             recovery = inst.recoverable_strategy_state
             if (
-                not inst.position
-                and recovery is not None
-                and (
-                    recovery.order_id == order.id
-                    or recovery.client_order_id == order.client_order_id
-                )
+                recovery is not None
+                and recovery.order_id not in inst.pending_order_ids
+                and recovery.client_order_id not in inst.unknown_submission_ids
+                and not _recovery_has_live_exposure(inst.positions, recovery)
             ):
-                inst.entry_order_id = None
+                if recovery.order_id == inst.entry_order_id:
+                    inst.entry_order_id = None
                 inst.recoverable_strategy_state = None
         if trace is not None and order.status in TERMINAL:
             if "terminal_received_at" not in trace.values:
@@ -3943,28 +3987,33 @@ class StrategyRunner:
 
     async def set_preselected_option_symbols(
         self, inst: RunningInstance, symbols: set[str],
-    ) -> None:
+    ) -> bool:
         """Rotate an instance's warm option streams without dropping a held/shared symbol."""
         selected = {str(symbol) for symbol in symbols if symbol and symbol != inst.symbol}
         previous = set(inst.preselected_option_symbols)
         if selected == previous:
-            return
+            return True
         # Update watcher state first. An unsubscribe below must see the new complete ownership
         # set, including other strategies, ticker clients, and a selected option now being held.
         inst.preselected_option_symbols = selected
         service = self.service(inst.account_id)
         if service is None or not service.connected or service.broker is None:
-            return
+            return True
         added = sorted(selected - previous)
         removed = sorted((previous - selected) - service.watched_symbols())
         try:
             if added:
                 await service.broker.subscribe(added)
         except Exception:
+            # Keep the previously proven subscription set so the strategy can retry. Treating
+            # the desired set as subscribed here would make a transient WebSocket failure
+            # permanent for stream-only entry pricing.
+            inst.preselected_option_symbols = previous
             log.warning(
                 "Strategy %s: could not subscribe preselected options %s",
                 inst.id, added, exc_info=True,
             )
+            return False
         try:
             if removed:
                 await service.broker.unsubscribe(removed)
@@ -3975,6 +4024,7 @@ class StrategyRunner:
                 "Strategy %s: could not unsubscribe replaced options %s",
                 inst.id, removed, exc_info=True,
             )
+        return True
 
     async def _option_price(
         self,
@@ -3986,6 +4036,7 @@ class StrategyRunner:
         prefer_depth: bool = False,
         closing: bool = False,
         *, max_book_age_ms: float | None = None,
+        stream_only: bool = False,
     ) -> OptionPrice | None:
         """Option limit from best ask for a buy or best bid for a sell.
 
@@ -3996,6 +4047,25 @@ class StrategyRunner:
             self.settings.option_limit_buffer_pct if buffer_pct is None else buffer_pct
         )
         max_book_age = None if max_book_age_ms is None else max_book_age_ms / 1_000
+        if stream_only:
+            streamed_depth = await self._stream_depth(
+                account_id, symbol, max_age=max_book_age,
+            )
+            best = (
+                streamed_depth.ask if side == Side.BUY else streamed_depth.bid
+            ) if streamed_depth else 0
+            if not best:
+                return None
+            book_name = "ask" if side == Side.BUY else "bid"
+            return OptionPrice(
+                limit_price=option_limit_price(best, side, buffer_pct),
+                basis=f"stream {book_name} {best:g}",
+                source=streamed_depth.source or "stream", buffer_pct=buffer_pct,
+                bid=streamed_depth.bid or None, ask=streamed_depth.ask or None,
+                age_ms=streamed_depth.age_ms,
+                bid_quantity=streamed_depth.bid_quantity,
+                ask_quantity=streamed_depth.ask_quantity,
+            )
         if use_cache and not prefer_depth:
             streamed_depth = await self._stream_depth(account_id, symbol, max_age=max_book_age)
             best = (streamed_depth.ask if side == Side.BUY else streamed_depth.bid) if streamed_depth else 0
@@ -4265,13 +4335,16 @@ class StrategyRunner:
                     prefer_depth=closing,
                     closing=closing,
                     max_book_age_ms=limits.max_quote_age_ms if limits is not None else None,
+                    stream_only=bool(limits is not None and limits.stream_only),
             ):
                 if limits is not None and not (
                     priced.age_ms is not None and 0 <= priced.age_ms <= limits.max_quote_age_ms
                     and priced.bid is not None and priced.ask is not None
                     and 0 < priced.bid <= priced.ask
-                    and (priced.ask - priced.bid) * 200 / (priced.ask + priced.bid)
-                    <= limits.max_spread_pct
+                    and priced.ask - priced.bid <= max(
+                        limits.max_spread_points,
+                        (priced.ask + priced.bid) / 2 * limits.max_spread_pct / 100,
+                    )
                 ):
                     self._mark_execution_stage(inst, "pricing_failed")
                     signal.outcome, signal.message = "rejected", "Option entry BBO missing, stale or too wide"
@@ -5346,6 +5419,55 @@ class StrategyRunner:
             order_id=entry_order_id,
         )
 
+    async def _load_latest_recoverable_strategy_state(
+        self,
+        config: StrategyInstance,
+        order_ids: set[str],
+        auxiliary_order_ids: set[str],
+        auxiliary_positions: dict[str, int],
+    ) -> RecoverableStrategyState | None:
+        """Load the newest valid entry snapshot still relevant to live exposure.
+
+        ``primary_symbol_only`` strategies keep auxiliary fills out of ``entry_order_id`` so
+        they cannot change the configured instrument's signal position. Their exact recovery
+        state is nevertheless needed while the auxiliary symbol remains open. Discover those
+        candidates from reconciled per-symbol positions, then retain the newest matching
+        risk-increasing snapshot.
+        """
+        candidate_order_ids = order_ids | auxiliary_order_ids
+        if not candidate_order_ids:
+            return None
+        async with db.session() as s:
+            candidates = (await s.execute(
+                select(
+                    StrategySignal.order_id,
+                    StrategySignal.symbol,
+                    StrategySignal.side,
+                )
+                .where(
+                    StrategySignal.instance_id == config.id,
+                    StrategySignal.order_id.is_not(None),
+                    StrategySignal.order_id.in_(candidate_order_ids),
+                )
+                .order_by(StrategySignal.id.desc())
+            )).all()
+        checked: set[str] = set()
+        for order_id, symbol, side in candidates:
+            if order_id in checked:
+                continue
+            checked.add(order_id)
+            if order_id in auxiliary_order_ids and order_id not in order_ids:
+                quantity = auxiliary_positions.get(symbol, 0)
+                if not (
+                    (side == Side.BUY.value and quantity > 0)
+                    or (side == Side.SELL.value and quantity < 0)
+                ):
+                    continue
+            recovery = await self._load_recoverable_strategy_state(config, order_id)
+            if recovery is not None:
+                return recovery
+        return None
+
     async def _load_position(
         self, config: StrategyInstance, primary_symbol_only: bool = False,
     ) -> tuple[
@@ -5356,6 +5478,7 @@ class StrategyRunner:
         float | None,
         datetime | None,
         str | None,
+        set[str],
     ]:
         """Rebuild positions, pending orders and latest actual fill after a restart."""
         first_fill_at = (
@@ -5377,11 +5500,21 @@ class StrategyRunner:
                 .order_by(StrategySignal.id)
             )).all()
         position, positions, filled, pending = 0, {}, {}, set()
+        auxiliary_entry_order_ids: dict[str, list[str]] = {}
         last_fill, entry_fill_at, entry_order_id = None, None, None
         for order_id, symbol, side, qty, status, fill_price, first_fill in rows:
             filled[order_id] = qty or 0
             delta = (qty or 0) if side == Side.BUY.value else -(qty or 0)
-            positions[symbol] = positions.get(symbol, 0) + delta
+            previous_symbol = positions.get(symbol, 0)
+            updated_symbol = previous_symbol + delta
+            positions[symbol] = updated_symbol
+            if primary_symbol_only and symbol != config.symbol and delta:
+                if updated_symbol == 0:
+                    auxiliary_entry_order_ids.pop(symbol, None)
+                elif previous_symbol == 0 or previous_symbol * updated_symbol < 0:
+                    auxiliary_entry_order_ids[symbol] = [order_id]
+                elif abs(updated_symbol) > abs(previous_symbol):
+                    auxiliary_entry_order_ids.setdefault(symbol, []).append(order_id)
             if not primary_symbol_only or symbol == config.symbol:
                 previous = position
                 position += delta
@@ -5406,6 +5539,11 @@ class StrategyRunner:
             last_fill,
             entry_fill_at,
             entry_order_id,
+            {
+                order_id
+                for order_ids in auxiliary_entry_order_ids.values()
+                for order_id in order_ids
+            },
         )
 
     async def _orders_today(self, instance_id: int) -> int:

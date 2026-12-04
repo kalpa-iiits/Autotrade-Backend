@@ -217,7 +217,10 @@ class ATMOptionLegs:
     async def _sync_preselection(self) -> None:
         while self._preselected != self._desired_preselected:
             selected = set(self._desired_preselected)
-            await self._ctx.preselect_option_symbols(selected)
+            subscribed = await self._ctx.preselect_option_symbols(selected)
+            if subscribed is False:
+                await asyncio.sleep(1)
+                continue
             self._preselected = selected
 
     async def open_direction(

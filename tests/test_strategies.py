@@ -45,6 +45,13 @@ class Scripted(Strategy):
         await getattr(self.ctx, cmd)(*args)
 
 
+class AuxiliaryRecoveryScripted(Scripted):
+    """Keep option fills auxiliary while opting into exact dispatch-first recovery state."""
+
+    primary_symbol_only = True
+    low_latency_order_submission = True
+
+
 def dep(key="test", **overrides):
     fields = {"key": key, "strategy": Scripted, "symbol": SYM, "quantity": 1,
               "max_position": 2, "max_orders_per_day": 5} | overrides
@@ -641,6 +648,30 @@ def test_low_latency_entry_prefers_websocket_bbo_over_option_chain(options, monk
     assert signals(quiet, inst["id"])[0]["message"] == "Limit 150.75 (stream ask 150)"
 
 
+def test_failed_option_preselection_remains_retryable(options, monkeypatch):
+    client, inst = options()
+    running = client.app.state.strategy_runner.running[inst["id"]]
+    broker = runtime(client).service.broker
+    attempts = 0
+
+    async def subscribe(symbols):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("temporary stream subscription failure")
+
+    monkeypatch.setattr(broker, "subscribe", subscribe)
+
+    first = run(client, running.strategy.ctx.preselect_option_symbols, {OPT})
+    assert first is False
+    assert running.preselected_option_symbols == set()
+
+    second = run(client, running.strategy.ctx.preselect_option_symbols, {OPT})
+    assert second is True
+    assert running.preselected_option_symbols == {OPT}
+    assert attempts == 2
+
+
 @pytest.mark.parametrize("bid,age_ms,expected", [
     (199, 250, "placed"),
     (199, 251, "rejected"),
@@ -673,6 +704,89 @@ def test_option_entry_limits_are_enforced_by_the_runner(options, monkeypatch, bi
     signal = run(client, enter)
     assert signal.outcome == expected
     assert len(option_orders(client)) == (1 if expected == "placed" else 0)
+
+
+@pytest.mark.parametrize(("side", "expected_price"), [
+    ("buy", 201.0),
+    ("sell", 199.0),
+])
+def test_stream_only_option_entry_prices_buy_and_sell_without_rest(
+    options, monkeypatch, side, expected_price,
+):
+    from app.brokers.base import Depth
+    from app.strategies.base import OptionEntryLimits
+
+    client, inst = options()
+    running = client.app.state.strategy_runner.running[inst["id"]]
+    broker = runtime(client).service.broker
+
+    async def stream_depth(symbol, *, max_age=None):
+        assert symbol == OPT
+        assert max_age == 2.0
+        return Depth(bid=200, ask=200, source="stream", age_ms=0)
+
+    async def unexpected_depth(symbol, *, stream_max_age=None):
+        raise AssertionError("stream-only entry must not request REST depth")
+
+    monkeypatch.setattr(broker, "get_stream_depth", stream_depth)
+    monkeypatch.setattr(broker, "get_depth", unexpected_depth)
+
+    async def enter():
+        return await getattr(running.strategy.ctx, side)(
+            1, symbol=OPT, option_entry_limits=OptionEntryLimits(
+                max_quote_age_ms=2_000,
+                max_spread_pct=1.5,
+                max_spread_points=10,
+                submit_before=datetime.now(timezone.utc) + timedelta(seconds=2),
+                stream_only=True,
+            ),
+        )
+
+    signal = run(client, enter)
+    assert signal.outcome == "placed"
+    assert option_orders(client) == [(side.upper(), expected_price, "FILLED")]
+
+
+@pytest.mark.parametrize(("side", "streamed"), [
+    ("buy", None),
+    ("sell", "stale"),
+])
+def test_stream_only_option_entry_fails_fast_without_fresh_bbo(
+    options, monkeypatch, side, streamed,
+):
+    from app.brokers.base import Depth
+    from app.strategies.base import OptionEntryLimits
+
+    client, inst = options()
+    running = client.app.state.strategy_runner.running[inst["id"]]
+    broker = runtime(client).service.broker
+
+    async def stream_depth(symbol, *, max_age=None):
+        assert symbol == OPT
+        if streamed == "stale":
+            return Depth(bid=199, ask=200, source="stream", age_ms=2_001)
+        return None
+
+    async def unexpected_depth(symbol, *, stream_max_age=None):
+        raise AssertionError("missing stream BBO must fail instead of falling back to REST")
+
+    monkeypatch.setattr(broker, "get_stream_depth", stream_depth)
+    monkeypatch.setattr(broker, "get_depth", unexpected_depth)
+
+    async def enter():
+        return await getattr(running.strategy.ctx, side)(
+            1, symbol=OPT, option_entry_limits=OptionEntryLimits(
+                max_quote_age_ms=2_000,
+                max_spread_pct=1.5,
+                max_spread_points=10,
+                submit_before=datetime.now(timezone.utc) + timedelta(seconds=2),
+                stream_only=True,
+            ),
+        )
+
+    signal = run(client, enter)
+    assert signal.outcome == "rejected"
+    assert option_orders(client) == []
 
 
 def test_option_entry_is_rejected_if_order_rate_limit_wait_reaches_cutoff(options, monkeypatch):
@@ -1374,6 +1488,7 @@ def test_late_socket_fill_resolves_unknown_submission_without_resending(options,
     assert first["timings"]["submission_dispatch_first"] is True
     assert running.recoverable_strategy_state is not None
     assert running.recoverable_strategy_state.client_order_id == client_order_id
+    assert running.strategy.ctx.recoverable_strategy_state["stop"] == 120.0
     recovery_state["stop"] = 0.0
     assert first["timings"]["submission_strategy_state"]["stop"] == 120.0
 
@@ -1552,6 +1667,176 @@ def test_pending_entry_exposes_exact_recovery_state_before_any_fill(options):
     running.pending_order_ids = {"different-order"}
     assert running.strategy.ctx.entry_order_pending is False
     assert running.strategy.ctx.recoverable_strategy_state is None
+
+
+@pytest.mark.parametrize(
+    ("open_command", "close_command", "signed_quantity"),
+    [("buy", "sell", 1), ("sell", "buy", -1)],
+)
+def test_auxiliary_entry_recovery_survives_fill_until_its_position_is_flat(
+    options, monkeypatch, open_command, close_command, signed_quantity,
+):
+    quiet, inst = options(
+        strategy=AuxiliaryRecoveryScripted,
+        max_order_qty=1,
+        max_position=1,
+    )
+    running = quiet.app.state.strategy_runner.running[inst["id"]]
+    state = {"strategy": "auxiliary-recovery", "phase": open_command, "stop": 120.0}
+    monkeypatch.setattr(
+        running.strategy,
+        "submission_recovery_state",
+        lambda: state,
+    )
+
+    SCRIPT.append((open_command, 1, "open auxiliary", OPT))
+    tick(quiet)
+
+    assert running.position == 0
+    assert running.entry_order_id is None
+    assert running.positions == {OPT: signed_quantity}
+    assert running.recoverable_strategy_state is not None
+    assert running.recoverable_strategy_state.symbol == OPT
+    assert running.recoverable_strategy_state.side == Side(open_command.upper())
+    exposed = running.strategy.ctx.recoverable_strategy_state
+    assert exposed == state
+    exposed["stop"] = 0.0
+    assert running.strategy.ctx.recoverable_strategy_state["stop"] == 120.0
+
+    SCRIPT.append((close_command, 1, "close auxiliary", OPT))
+    tick(quiet)
+
+    assert running.position == 0
+    assert running.positions == {}
+    assert running.recoverable_strategy_state is None
+    assert running.strategy.ctx.recoverable_strategy_state is None
+
+
+def test_restart_loads_newest_recovery_for_live_auxiliary_positions(options, monkeypatch):
+    other = "NSE:NIFTY26N0425000PE"
+    quiet, inst = options(
+        strategy=AuxiliaryRecoveryScripted,
+        max_order_qty=1,
+        max_position=1,
+        max_orders_per_day=5,
+    )
+    runtime(quiet).service.broker.prices[other] = 200.0
+    running = quiet.app.state.strategy_runner.running[inst["id"]]
+    snapshot = {"phase": "bought-atm"}
+    monkeypatch.setattr(
+        running.strategy,
+        "submission_recovery_state",
+        lambda: dict(snapshot),
+    )
+
+    SCRIPT.append(("buy", 1, "open bought ATM", OPT))
+    tick(quiet)
+    snapshot["phase"] = "short-atm"
+    SCRIPT.append(("sell", 1, "open short ATM", other))
+    tick(quiet)
+    assert running.position == 0
+    assert running.entry_order_id is None
+    assert running.positions == {OPT: 1, other: -1}
+
+    restarted, restarted_inst = options(
+        strategy=AuxiliaryRecoveryScripted,
+        max_order_qty=1,
+        max_position=1,
+        max_orders_per_day=5,
+    )
+    restored = restarted.app.state.strategy_runner.running[restarted_inst["id"]]
+
+    assert restored.position == 0
+    assert restored.entry_order_id is None
+    assert restored.positions == {OPT: 1, other: -1}
+    assert restored.recoverable_strategy_state is not None
+    assert restored.recoverable_strategy_state.symbol == other
+    assert restored.recoverable_strategy_state.side == Side.SELL
+    assert restored.strategy.ctx.recoverable_strategy_state == {"phase": "short-atm"}
+
+
+def test_restart_ignores_newer_auxiliary_recovery_after_that_leg_is_flat(
+    options, monkeypatch,
+):
+    other = "NSE:NIFTY26N0425000PE"
+    quiet, inst = options(
+        strategy=AuxiliaryRecoveryScripted,
+        max_order_qty=1,
+        max_position=1,
+        max_orders_per_day=5,
+    )
+    runtime(quiet).service.broker.prices[other] = 200.0
+    running = quiet.app.state.strategy_runner.running[inst["id"]]
+    snapshot = {"phase": "older-live-leg"}
+    monkeypatch.setattr(
+        running.strategy,
+        "submission_recovery_state",
+        lambda: dict(snapshot),
+    )
+
+    SCRIPT.append(("buy", 1, "open older auxiliary", OPT))
+    tick(quiet)
+    snapshot["phase"] = "newer-closed-leg"
+    SCRIPT.append(("sell", 1, "open newer auxiliary", other))
+    tick(quiet)
+    SCRIPT.append(("buy", 1, "close newer auxiliary", other))
+    tick(quiet)
+    assert running.positions == {OPT: 1}
+
+    restarted, restarted_inst = options(
+        strategy=AuxiliaryRecoveryScripted,
+        max_order_qty=1,
+        max_position=1,
+        max_orders_per_day=5,
+    )
+    restored = restarted.app.state.strategy_runner.running[restarted_inst["id"]]
+
+    assert restored.position == 0
+    assert restored.positions == {OPT: 1}
+    assert restored.recoverable_strategy_state is not None
+    assert restored.recoverable_strategy_state.symbol == OPT
+    assert restored.strategy.ctx.recoverable_strategy_state == {"phase": "older-live-leg"}
+
+
+def test_restart_does_not_reuse_auxiliary_recovery_from_an_earlier_flat_epoch(
+    options, monkeypatch,
+):
+    quiet, inst = options(
+        strategy=AuxiliaryRecoveryScripted,
+        max_order_qty=1,
+        max_position=1,
+        max_orders_per_day=5,
+    )
+    running = quiet.app.state.strategy_runner.running[inst["id"]]
+    monkeypatch.setattr(
+        running.strategy,
+        "submission_recovery_state",
+        lambda: {"phase": "old-position"},
+    )
+
+    SCRIPT.append(("buy", 1, "open old auxiliary", OPT))
+    tick(quiet)
+    SCRIPT.append(("sell", 1, "flatten old auxiliary", OPT))
+    tick(quiet)
+    wait(quiet, 0.1)
+    monkeypatch.setattr(running.strategy, "submission_recovery_state", lambda: None)
+    SCRIPT.append(("buy", 1, "reopen without recovery", OPT))
+    tick(quiet)
+    assert running.positions == {OPT: 1}
+    assert running.recoverable_strategy_state is None
+
+    restarted, restarted_inst = options(
+        strategy=AuxiliaryRecoveryScripted,
+        max_order_qty=1,
+        max_position=1,
+        max_orders_per_day=5,
+    )
+    restored = restarted.app.state.strategy_runner.running[restarted_inst["id"]]
+
+    assert restored.position == 0
+    assert restored.positions == {OPT: 1}
+    assert restored.recoverable_strategy_state is None
+    assert restored.strategy.ctx.recoverable_strategy_state is None
 
 
 def test_client_order_intent_is_durable_before_physical_send(options, monkeypatch):

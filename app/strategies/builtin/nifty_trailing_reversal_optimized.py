@@ -81,9 +81,10 @@ class NiftyTrailingReversalOptimized(Strategy):
         self._trail_retry_at: datetime | None = None
         self._checkpoint_restored = self._restore_checkpoint()
 
-    def _restore_checkpoint(self) -> bool:
+    def _restore_checkpoint(self, state: dict | None = None) -> bool:
         """Restore exact live decision state; incompatible checkpoints are ignored safely."""
-        state = getattr(self.ctx, "strategy_state", None)
+        if state is None:
+            state = getattr(self.ctx, "strategy_state", None)
         if not isinstance(state, dict) or not state:
             return False
         expected = {
