@@ -168,3 +168,12 @@ class Strategy(ABC):
 
     async def on_stop(self) -> None:
         """Called when the instance stops."""
+
+    def submission_recovery_state(self) -> dict | None:
+        """Structured strategy state to persist with a risk-increasing order intent.
+
+        The runner commits this snapshot with the exact broker client id before sending the
+        order. Strategies with cloud-managed protection can override it so a late fill can
+        restore risk state without parsing human-readable reasons or guessing from fill prices.
+        """
+        return None

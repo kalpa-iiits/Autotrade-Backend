@@ -28,6 +28,7 @@ import asyncio
 import logging
 import re
 from collections import OrderedDict
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
@@ -68,6 +69,7 @@ OPTION_TICK = Decimal("0.05")
 OPTION_CHAIN_BOOK_MAX_AGE = 2.0
 OPTION_STREAM_PRICE_MAX_AGE = 1.0
 MAX_REPRICE_TELEMETRY = 64
+SUBMISSION_STRATEGY_STATE = "submission_strategy_state"
 
 
 def option_limit_price(price: float, side: Side, buffer_pct: float) -> float:
@@ -194,6 +196,17 @@ class PendingSubmission:
     stopped: bool = False
 
 
+@dataclass
+class RecoverableStrategyState:
+    """Immutable strategy checkpoint bound to one exact risk-increasing submission."""
+
+    state: dict
+    client_order_id: str
+    symbol: str
+    side: Side
+    order_id: str | None = None
+
+
 class StrategyError(ValueError):
     """A request about strategy instances that can't be done (bad params, not stopped, ...)."""
 
@@ -309,6 +322,14 @@ class StrategyContext:
         )
 
     @property
+    def entry_order_pending(self) -> bool:
+        """Whether the order which opened the current position still has a live remainder."""
+        return bool(
+            self._inst.entry_order_id
+            and self._inst.entry_order_id in self._inst.pending_order_ids
+        )
+
+    @property
     def entry_orders_available(self) -> bool:
         """Whether another risk-increasing order may be opened today.
 
@@ -325,13 +346,45 @@ class StrategyContext:
         A terminal update may race this request; `_cancel_unfilled` safely treats that as done.
         Strategies call this only while their own entry transition is pending.
         """
-        for order_id in list(self._inst.pending_order_ids):
+        recovery = self._inst.recoverable_strategy_state
+        known_entry_order_id = self._inst.entry_order_id or (
+            recovery.order_id if recovery is not None else None
+        )
+        if recovery is not None and recovery.order_id is not None:
+            order_ids = (
+                [recovery.order_id]
+                if recovery.order_id in self._inst.pending_order_ids
+                else []
+            )
+        elif known_entry_order_id is not None:
+            order_ids = (
+                [known_entry_order_id]
+                if known_entry_order_id in self._inst.pending_order_ids
+                else []
+            )
+        else:
+            # Legacy strategies/orders have no immutable entry identity. Preserve their
+            # historical one-order-per-instance behavior.
+            order_ids = list(self._inst.pending_order_ids)
+        for order_id in order_ids:
             await self._runner._cancel_unfilled(self._inst, order_id, reason)
 
     @property
     def strategy_state(self) -> dict:
         """Last durable strategy checkpoint loaded when this instance started."""
         return dict(self._inst.strategy_state)
+
+    @property
+    def recoverable_strategy_state(self) -> dict | None:
+        """Pre-send state for the exact order which opened the current position."""
+        recovery = self._inst.recoverable_strategy_state
+        if (
+            recovery is None
+            or self._inst.entry_order_id is None
+            or recovery.order_id != self._inst.entry_order_id
+        ):
+            return None
+        return deepcopy(recovery.state)
 
     async def save_strategy_state(self, state: dict) -> None:
         """Persist a decision-state checkpoint. This is for transitions, not market ticks."""
@@ -511,6 +564,8 @@ class RunningInstance:
         self.tick_size: float | None = None
         self.last_fill_price: float | None = None
         self.entry_fill_at: datetime | None = None
+        self.entry_order_id: str | None = None
+        self.recoverable_strategy_state: RecoverableStrategyState | None = None
         self.held_symbol: str | None = None  # another instrument it bought (an option), if any
         # Likely CE/PE entries selected by a warm option-chain snapshot. These are watched before
         # entry so the broker's streamed bid/ask is already available on a boundary touch.
@@ -2227,12 +2282,24 @@ class StrategyRunner:
             if config.size_mode == "capital":
                 inst.lot_size = await service.broker.get_lot_size(config.symbol) or 1
         (inst.position, inst.positions, inst.filled, inst.pending_order_ids,
-         inst.last_fill_price, inst.entry_fill_at) = await self._load_position(
+         inst.last_fill_price, inst.entry_fill_at, inst.entry_order_id) = await self._load_position(
             config, primary_symbol_only=dep.strategy.primary_symbol_only,
         )
         inst.orders_today = await self._orders_today(instance_id)
         if inst.position or inst.pending_order_ids:
             inst.held_symbol = await self._held_symbol(config)
+        recovery_order_ids = [
+            order_id
+            for order_id in [inst.entry_order_id, *sorted(inst.pending_order_ids)]
+            if order_id is not None
+        ]
+        for recovery_order_id in recovery_order_ids:
+            recovery = await self._load_recoverable_strategy_state(
+                config, recovery_order_id,
+            )
+            if recovery is not None:
+                inst.recoverable_strategy_state = recovery
+                break
         inst.strategy = dep.strategy(dep.params, StrategyContext(self, inst), TIMEFRAMES[config.timeframe])
         try:
             await inst.strategy.on_start()
@@ -2776,6 +2843,14 @@ class StrategyRunner:
                     )
                 elif inst is not None:
                     pending.order_id, pending.latest_order = order.id, order
+                    recovery = inst.recoverable_strategy_state
+                    if (
+                        recovery is not None
+                        and recovery.client_order_id == order.client_order_id
+                        and recovery.symbol == order.symbol
+                        and recovery.side == order.side
+                    ):
+                        recovery.order_id = order.id
                     inst.unknown_submission_ids.discard(order.client_order_id)
                     service = self.service(account_id)
                     if service is not None:
@@ -2879,15 +2954,28 @@ class StrategyRunner:
                 inst.position += delta
                 if inst.position == 0:
                     inst.entry_fill_at = None
+                    inst.entry_order_id = None
+                    inst.recoverable_strategy_state = None
                 elif previous_primary == 0 or previous_primary * inst.position < 0:
                     inst.entry_fill_at = order.updated_at
+                    inst.entry_order_id = order.id
             if order.filled_price is not None and (tracks_primary or order.symbol == inst.symbol):
                 inst.last_fill_price = float(order.filled_price)
+            if inst.worker is not None and not inst.worker.done():
+                # Partial fills remain non-terminal and may arrive after an earlier OPEN already
+                # resolved a lost acknowledgement. Wake the serialized strategy worker on every
+                # newly applied fill so protection never waits for the next market tick/clock.
+                inst.enqueue(Clock(utcnow()))
         if pending_finished:
             inst.pending_order_ids.discard(order.id)
             # Keep strategy callbacks single-threaded: enqueue the wake-up instead of calling
             # the strategy concurrently from the broker's order-update callback.
-            if not inst.pending_order_ids and inst.worker is not None and not inst.worker.done():
+            if (
+                new <= 0
+                and not inst.pending_order_ids
+                and inst.worker is not None
+                and not inst.worker.done()
+            ):
                 inst.enqueue(Clock(utcnow()))
         if order.status in TERMINAL:
             if (
@@ -2900,6 +2988,17 @@ class StrategyRunner:
             self._order_instances.pop((inst.account_id, order.id), None)
             self._order_symbols.pop((inst.account_id, order.id), None)
             self._order_closing.pop((inst.account_id, order.id), None)
+            recovery = inst.recoverable_strategy_state
+            if (
+                not inst.position
+                and recovery is not None
+                and (
+                    recovery.order_id == order.id
+                    or recovery.client_order_id == order.client_order_id
+                )
+            ):
+                inst.entry_order_id = None
+                inst.recoverable_strategy_state = None
         if trace is not None and order.status in TERMINAL:
             if "terminal_received_at" not in trace.values:
                 trace.mark(
@@ -3813,25 +3912,43 @@ class StrategyRunner:
             if not prepared.client_order_id:
                 return
             prepared_key = (inst.account_id, prepared.client_order_id)
-            pending = PendingSubmission(
-                instance_id=inst.id,
-                instance=inst,
-                symbol=prepared.symbol,
-                side=prepared.side,
-                quantity=prepared.quantity,
-                order_type=prepared.order_type,
-                limit_price=prepared.limit_price,
-                closing=closing,
-                option_price_guard=option_price_guard,
-                trace=inst.execution_trace,
-                request=prepared,
-                signal=signal,
-            )
-            self._pending_submissions[prepared_key] = pending
-            self._pending_submissions.move_to_end(prepared_key)
-            # Never evict unresolved ownership. Losing this client-id link can turn a late broker
-            # acceptance into an unowned order and allow a reversing duplicate after restart.
+            prepared_recovery: RecoverableStrategyState | None = None
             try:
+                if not closing and inst.strategy is not None:
+                    state = inst.strategy.submission_recovery_state()
+                    if state is not None:
+                        if not isinstance(state, dict):
+                            raise TypeError("submission recovery state must be a dictionary")
+                        snapshot = deepcopy(state)
+                        signal.timings = dict(signal.timings or {}) | {
+                            SUBMISSION_STRATEGY_STATE: snapshot,
+                        }
+                        prepared_recovery = RecoverableStrategyState(
+                            state=snapshot,
+                            client_order_id=prepared.client_order_id,
+                            symbol=prepared.symbol,
+                            side=prepared.side,
+                        )
+                        inst.recoverable_strategy_state = prepared_recovery
+                pending = PendingSubmission(
+                    instance_id=inst.id,
+                    instance=inst,
+                    symbol=prepared.symbol,
+                    side=prepared.side,
+                    quantity=prepared.quantity,
+                    order_type=prepared.order_type,
+                    limit_price=prepared.limit_price,
+                    closing=closing,
+                    option_price_guard=option_price_guard,
+                    trace=inst.execution_trace,
+                    request=prepared,
+                    signal=signal,
+                )
+                self._pending_submissions[prepared_key] = pending
+                self._pending_submissions.move_to_end(prepared_key)
+                # Never evict unresolved ownership. Losing this client-id link can turn a late
+                # broker acceptance into an unowned order and allow a reversing duplicate after
+                # restart.
                 await self._persist_submission_intent(
                     signal, prepared.client_order_id, inst.execution_trace,
                     closing=closing, account_id=inst.account_id,
@@ -3841,6 +3958,8 @@ class StrategyRunner:
                 # If durability fails, remove the in-memory reservation and fail closed: no
                 # request has reached the broker, so this is a definite rejection, not unknown.
                 self._pending_submissions.pop(prepared_key, None)
+                if inst.recoverable_strategy_state is prepared_recovery:
+                    inst.recoverable_strategy_state = None
                 raise OrderError(
                     f"Could not durably record order intent; order was not sent ({exc})",
                 ) from exc
@@ -3881,6 +4000,12 @@ class StrategyRunner:
         except OrderError as e:
             if prepared_key is not None:
                 self._pending_submissions.pop(prepared_key, None)
+                recovery = inst.recoverable_strategy_state
+                if (
+                    recovery is not None
+                    and recovery.client_order_id == prepared_key[1]
+                ):
+                    inst.recoverable_strategy_state = None
             self._mark_execution_stage(inst, "submission_failed")
             if inst.execution_trace is not None:
                 signal.timings = inst.execution_trace.snapshot()
@@ -3943,11 +4068,21 @@ class StrategyRunner:
             )
         inst.orders_today += 1
         signal.order_id = order.id
+        recovery = inst.recoverable_strategy_state
+        if (
+            recovery is not None
+            and recovery.client_order_id == order.client_order_id
+            and recovery.symbol == order.symbol
+            and recovery.side == order.side
+        ):
+            recovery.order_id = order.id
         if inst.execution_trace is not None:
             inst.execution_traces_by_order.setdefault(order.id, inst.execution_trace)
             signal.timings = inst.execution_trace.snapshot()
         if order.status == OrderStatus.REJECTED:
             signal.outcome, signal.message = "rejected", order.reason
+            if inst.recoverable_strategy_state is recovery:
+                inst.recoverable_strategy_state = None
             return
         signal.outcome = "placed"
         self._order_owner[(inst.account_id, order.id)] = inst.id
@@ -4397,9 +4532,71 @@ class StrategyRunner:
             )
         return symbol if symbol and symbol != config.symbol else None
 
+    async def _load_recoverable_strategy_state(
+        self, config: StrategyInstance, entry_order_id: str,
+    ) -> RecoverableStrategyState | None:
+        """Load the immutable pre-send state bound to the order behind this position."""
+        async with db.session() as s:
+            row = (await s.execute(
+                select(
+                    StrategySignal.symbol,
+                    StrategySignal.side,
+                    StrategySignal.timings,
+                    OrderRecord.client_order_id,
+                    OrderRecord.symbol,
+                    OrderRecord.side,
+                )
+                .join(
+                    OrderRecord,
+                    (OrderRecord.account_id == config.account_id)
+                    & (OrderRecord.id == StrategySignal.order_id),
+                )
+                .where(
+                    StrategySignal.instance_id == config.id,
+                    StrategySignal.order_id == entry_order_id,
+                )
+                .order_by(StrategySignal.id.desc())
+                .limit(1)
+            )).first()
+        if row is None:
+            return None
+        symbol, side, timings, broker_client_id, broker_symbol, broker_side = row
+        timings = timings or {}
+        state = timings.get(SUBMISSION_STRATEGY_STATE)
+        client_order_id = timings.get("unknown_client_order_id")
+        if (
+            not isinstance(state, dict)
+            or not isinstance(client_order_id, str)
+            or not client_order_id
+            or client_order_id != broker_client_id
+            or symbol != broker_symbol
+            or side != broker_side
+            or timings.get("submission_closing") is not False
+        ):
+            return None
+        try:
+            parsed_side = Side(side)
+        except ValueError:
+            return None
+        return RecoverableStrategyState(
+            state=deepcopy(state),
+            client_order_id=client_order_id,
+            symbol=symbol,
+            side=parsed_side,
+            order_id=entry_order_id,
+        )
+
     async def _load_position(
         self, config: StrategyInstance, primary_symbol_only: bool = False,
-    ) -> tuple[int, dict[str, int], dict[str, int], set[str], float | None, datetime | None]:
+    ) -> tuple[
+        int,
+        dict[str, int],
+        dict[str, int],
+        set[str],
+        float | None,
+        datetime | None,
+        str | None,
+    ]:
         """Rebuild positions, pending orders and latest actual fill after a restart."""
         first_fill_at = (
             select(func.min(Fill.filled_at))
@@ -4420,7 +4617,7 @@ class StrategyRunner:
                 .order_by(StrategySignal.id)
             )).all()
         position, positions, filled, pending = 0, {}, {}, set()
-        last_fill, entry_fill_at = None, None
+        last_fill, entry_fill_at, entry_order_id = None, None, None
         for order_id, symbol, side, qty, status, fill_price, first_fill in rows:
             filled[order_id] = qty or 0
             delta = (qty or 0) if side == Side.BUY.value else -(qty or 0)
@@ -4430,8 +4627,10 @@ class StrategyRunner:
                 position += delta
                 if position == 0:
                     entry_fill_at = None
+                    entry_order_id = None
                 elif previous == 0 or previous * position < 0:
                     entry_fill_at = first_fill
+                    entry_order_id = order_id
             if qty and fill_price is not None and (not primary_symbol_only or symbol == config.symbol):
                 last_fill = float(fill_price)
             if status not in {s.value for s in TERMINAL}:
@@ -4439,7 +4638,15 @@ class StrategyRunner:
                 self._order_symbols[(config.account_id, order_id)] = symbol
                 pending.add(order_id)
         positions = {symbol: quantity for symbol, quantity in positions.items() if quantity}
-        return position, positions, filled, pending, last_fill, entry_fill_at
+        return (
+            position,
+            positions,
+            filled,
+            pending,
+            last_fill,
+            entry_fill_at,
+            entry_order_id,
+        )
 
     async def _orders_today(self, instance_id: int) -> int:
         async with db.session() as s:

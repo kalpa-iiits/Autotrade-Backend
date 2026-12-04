@@ -1346,6 +1346,12 @@ def test_late_socket_fill_resolves_unknown_submission_without_resending(options,
     service = runtime(quiet).service
     broker = service.broker
     placements = []
+    recovery_state = {"strategy": "test", "entry": 123.45, "stop": 120.0}
+    monkeypatch.setattr(
+        running.strategy,
+        "submission_recovery_state",
+        lambda: recovery_state,
+    )
 
     async def lose_reply_before_socket(req):
         placements.append(req.client_order_id)
@@ -1363,6 +1369,11 @@ def test_late_socket_fill_resolves_unknown_submission_without_resending(options,
     assert running.unknown_submission_ids == {client_order_id}
     assert running.strategy.ctx.order_pending
     assert client_order_id in service._unknown_outcome
+    assert first["timings"]["submission_strategy_state"] == recovery_state
+    assert running.recoverable_strategy_state is not None
+    assert running.recoverable_strategy_state.client_order_id == client_order_id
+    recovery_state["stop"] = 0.0
+    assert first["timings"]["submission_strategy_state"]["stop"] == 120.0
 
     # A strategy retry while the outcome is unknown must not create another physical order.
     SCRIPT.append(("buy", None, "retry unknown entry", OPT))
@@ -1399,9 +1410,119 @@ def test_late_socket_fill_resolves_unknown_submission_without_resending(options,
     assert running.orders_today == 1
     assert runner._order_owner[(ACCOUNT, filled.id)] == inst["id"]
     assert running.position == 1
+    assert running.entry_order_id == filled.id
+    assert running.strategy.ctx.recoverable_strategy_state["stop"] == 120.0
     assert running.positions == {OPT: 1}
     assert running.filled == {filled.id: 1}
     assert placements == [client_order_id]
+    run(quiet, runtime(quiet).ledger.on_order, filled)
+    durable = run(
+        quiet,
+        runner._load_recoverable_strategy_state,
+        running.config,
+        filled.id,
+    )
+    assert durable is not None
+    assert durable.order_id == filled.id
+    assert durable.state["stop"] == 120.0
+
+
+@pytest.mark.parametrize("as_exception", [False, True])
+def test_rejected_entry_clears_recoverable_strategy_state(
+    options, monkeypatch, as_exception,
+):
+    from app.brokers import OrderError
+
+    quiet, inst = options()
+    running = quiet.app.state.strategy_runner.running[inst["id"]]
+    broker = runtime(quiet).service.broker
+    monkeypatch.setattr(
+        running.strategy,
+        "submission_recovery_state",
+        lambda: {"strategy": "test", "entry": 123.45, "stop": 120.0},
+    )
+
+    async def reject(req):
+        if as_exception:
+            raise OrderError("definite pre-acceptance rejection")
+        return Order(
+            id="rejected-entry-with-risk-state",
+            client_order_id=req.client_order_id,
+            symbol=req.symbol,
+            side=req.side,
+            quantity=req.quantity,
+            order_type=req.order_type,
+            limit_price=req.limit_price,
+            status=OrderStatus.REJECTED,
+            reason="test rejection",
+        )
+
+    monkeypatch.setattr(broker, "place_order", reject)
+    SCRIPT.append(("buy", None, "rejected entry", OPT))
+    tick(quiet)
+
+    assert signals(quiet, inst["id"])[0]["outcome"] == "rejected"
+    assert running.position == 0
+    assert running.entry_order_id is None
+    assert running.recoverable_strategy_state is None
+
+
+def test_partial_fill_after_late_open_wakes_strategy_recovery(options, monkeypatch):
+    quiet, inst = options(max_order_qty=2, max_position=2)
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    broker = runtime(quiet).service.broker
+    placements = []
+    observed = []
+    monkeypatch.setattr(
+        running.strategy,
+        "submission_recovery_state",
+        lambda: {"strategy": "test", "entry": 123.45, "stop": 120.0},
+    )
+
+    async def observe_recovery(_now):
+        observed.append((
+            running.position,
+            running.strategy.ctx.recoverable_strategy_state,
+        ))
+
+    monkeypatch.setattr(running.strategy, "on_clock", observe_recovery)
+
+    async def lose_reply(req):
+        placements.append(req.client_order_id)
+        raise ConnectionError("REST reply lost")
+
+    monkeypatch.setattr(broker, "place_order", lose_reply)
+    SCRIPT.append(("buy", 2, "unknown partial entry", OPT))
+    tick(quiet)
+    client_order_id = placements[0]
+    opened = Order(
+        id="late-open-before-partial-fill",
+        client_order_id=client_order_id,
+        symbol=OPT,
+        side=Side.BUY,
+        quantity=2,
+        order_type=OrderType.LIMIT,
+        limit_price=201.0,
+        status=OrderStatus.OPEN,
+        filled_quantity=0,
+    )
+    run(quiet, runner.on_order, ACCOUNT, opened)
+    wait(quiet, 0.05)
+    assert observed == []
+
+    partial = opened.model_copy(update={
+        "filled_quantity": 1,
+        "filled_price": 200.0,
+    })
+    run(quiet, runner.on_order, ACCOUNT, partial)
+    wait(quiet, 0.1)
+
+    assert running.position == 1
+    assert running.entry_order_id == opened.id
+    assert observed
+    assert observed[-1][0] == 1
+    assert observed[-1][1]["stop"] == 120.0
 
 
 def test_client_order_intent_is_durable_before_physical_send(options, monkeypatch):

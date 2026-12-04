@@ -725,6 +725,12 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self._last_checkpoint = self._checkpoint() if restored else None
         actual = 1 if self.ctx.position > 0 else -1 if self.ctx.position < 0 else 0
         pending_order = bool(getattr(self.ctx, "order_pending", False))
+        if actual and (not restored or self._risk_state_incompatible(actual)):
+            restored = await self._try_recover_entry_risk_state(
+                actual, datetime.now(IST),
+            )
+            actual = 1 if self.ctx.position > 0 else -1 if self.ctx.position < 0 else 0
+            pending_order = bool(getattr(self.ctx, "order_pending", False))
         if restored and self._cancel_only:
             self._exit_sent_at = None
             await self._request_exit(
@@ -751,17 +757,10 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                     "option position recovered without compatible cloud risk state; flattening"
                 )
                 return
-            unsafe = self._direction != actual or (
-                (
-                    self.stop is None
-                    or self.target is None
-                    or self.best_price is None
-                )
-                and self._exit_reason is None
-            )
-            if unsafe:
+            if self._risk_state_incompatible(actual):
                 await self._contain_uncheckpointed_position(
-                    "recovered option position has incompatible cloud risk state; flattening"
+                    "recovered option position has incompatible cloud risk state after "
+                    "recovery; flattening"
                 )
                 return
             if self._exit_reason is not None:
@@ -856,8 +855,31 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             "held_symbol": getattr(self.ctx, "held", None),
         }
 
-    def _restore_checkpoint(self) -> bool:
-        state = getattr(self.ctx, "strategy_state", None)
+    def submission_recovery_state(self) -> dict:
+        """Immutable pre-send state used to recover protection for this exact entry."""
+        risk = (self.entry_price, self.stop, self.target, self.best_price)
+        held = getattr(self.ctx, "held", None)
+        if (
+            self._direction not in (-1, 1)
+            or self._entry_pending_direction != self._direction
+            or any(value is None for value in risk)
+            or self._entry_minute is None
+            or self._last_completed_minute is None
+            or self.day is None
+            or self.reference_high is None
+            or self.reference_low is None
+            or self._exit_reason is not None
+            or self._cancel_only
+            or not isinstance(held, str)
+            or not held.endswith(("CE", "PE"))
+            or (-1 if held.endswith("PE") else 1) != self._direction
+        ):
+            raise RuntimeError("entry risk state is incomplete; refusing broker submission")
+        return self._checkpoint()
+
+    def _restore_checkpoint(self, state: dict | None = None) -> bool:
+        if state is None:
+            state = getattr(self.ctx, "strategy_state", None)
         if not isinstance(state, dict) or not state:
             return False
         expected = {
@@ -994,6 +1016,95 @@ class NiftySecondCandleBreakoutOptions(Strategy):
     @staticmethod
     def _optional_datetime(value) -> datetime | None:
         return datetime.fromisoformat(value) if value else None
+
+    def _risk_state_incompatible(self, actual: int) -> bool:
+        if self._exit_reason is not None or self._cancel_only:
+            return False  # an existing protective/containment exit owns the position now
+        incomplete = any(
+            value is None
+            for value in (self.entry_price, self.stop, self.target, self.best_price)
+        )
+        return self._direction != actual or (
+            incomplete and self._exit_reason is None
+        )
+
+    async def _recover_entry_risk_state(self, actual: int, now: datetime) -> bool:
+        """Restore and catch up the exact pre-send checkpoint for a late entry fill."""
+        if self._exit_reason is not None or self._cancel_only:
+            return False
+        state = getattr(self.ctx, "recoverable_strategy_state", None)
+        if not isinstance(state, dict):
+            return False
+        entry_order_pending = bool(
+            getattr(
+                self.ctx,
+                "entry_order_pending",
+                getattr(self.ctx, "order_pending", False),
+            )
+        )
+        try:
+            direction = int(state.get("direction", 0))
+            pending = int(state.get("entry_pending_direction", 0))
+            restored_day = date.fromisoformat(state["day"])
+            entry_minute = self._optional_datetime(state.get("entry_minute"))
+            last_completed = self._optional_datetime(
+                state.get("last_completed_minute")
+            )
+        except (KeyError, TypeError, ValueError):
+            return False
+        current_minute = _minute_start(now)
+        if (
+            actual not in (-1, 1)
+            or direction != actual
+            or pending != actual
+            or restored_day != now.date()
+            or entry_minute is None
+            or entry_minute.utcoffset() is None
+            or entry_minute.date() != restored_day
+            or entry_minute > current_minute
+            or last_completed is None
+            or last_completed.utcoffset() is None
+            or last_completed.date() != restored_day
+            or last_completed >= entry_minute
+            or last_completed >= current_minute
+            or state.get("reference_high") is None
+            or state.get("reference_low") is None
+            or state.get("exit_reason")
+            or bool(state.get("cancel_only", False))
+        ):
+            return False
+        if not self._restore_checkpoint(state):
+            return False
+        filled_at = getattr(self.ctx, "entry_fill_at", None) or now
+        self._entry_filled_minute = _minute_start(filled_at)
+        if not entry_order_pending:
+            # Capture this before replay: a stop found below may submit an OPEN protective exit,
+            # and that new pending order must never be mistaken for the original entry remainder.
+            self._entry_pending_direction = 0
+        self._history_retry_at = None
+        await self._save_checkpoint()
+        if not await self._sync_completed_minutes(now):
+            self.ctx.log(
+                "could not prove completed NIFTY history after restoring entry risk state"
+            )
+            return False
+        self.ctx.log(
+            f"restored entry risk state at {now:%H:%M:%S}; current stop {self.stop:.2f}"
+        )
+        return True
+
+    async def _try_recover_entry_risk_state(self, actual: int, now: datetime) -> bool:
+        """Turn every non-cancellation recovery failure into fail-closed containment."""
+        try:
+            return await self._recover_entry_risk_state(actual, now)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            log.exception("Entry risk-state recovery failed")
+            self.ctx.log(
+                f"entry risk-state recovery failed ({type(error).__name__}); flattening"
+            )
+            return False
 
     async def _save_checkpoint(self) -> None:
         save = getattr(self.ctx, "save_strategy_state", None)
@@ -1504,21 +1615,13 @@ class NiftySecondCandleBreakoutOptions(Strategy):
 
     async def _reconcile_transitions(self, now: datetime) -> None:
         actual = 1 if self.ctx.position > 0 else -1 if self.ctx.position < 0 else 0
-        incomplete_risk = any(
-            value is None
-            for value in (self.entry_price, self.stop, self.target, self.best_price)
-        )
-        if (
-            actual
-            and (
-                self._direction != actual
-                or (incomplete_risk and self._exit_reason is None)
-            )
-        ):
-            await self._contain_uncheckpointed_position(
-                "live option position appeared without compatible cloud risk state; flattening"
-            )
-            return
+        if actual and self._risk_state_incompatible(actual):
+            if not await self._try_recover_entry_risk_state(actual, now):
+                await self._contain_uncheckpointed_position(
+                    "live option position appeared without compatible cloud risk state; flattening"
+                )
+                return
+            actual = 1 if self.ctx.position > 0 else -1 if self.ctx.position < 0 else 0
         if self._entry_pending_direction:
             if actual == self._entry_pending_direction:
                 changed = False

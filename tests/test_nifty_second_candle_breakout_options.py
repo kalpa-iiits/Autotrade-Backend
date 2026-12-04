@@ -61,6 +61,7 @@ class OptionCtx:
         self.last_price = 25_000.0
         self.held_symbol = None
         self.order_pending = False
+        self.entry_order_pending = False
         self.entry_orders_available = True
         self.calls: list[tuple[str, int, str, str | None]] = []
         self.logs: list[str] = []
@@ -1181,6 +1182,8 @@ class LiveStrategyCtx:
         self.order_pending = False
         self.entry_orders_available = True
         self.strategy_state = {}
+        self.recoverable_strategy_state = None
+        self.entry_fill_at = None
         self.history_candles: list[Candle] = []
         self.buy_calls: list[tuple[str | None, object]] = []
         self.sell_calls: list[tuple[str | None, object]] = []
@@ -2266,6 +2269,212 @@ def test_filled_option_without_checkpoint_is_immediately_flattened_on_start():
     assert ctx.position == 0
     assert ctx.flattened[0][:2] == (65, ctx.held_symbol)
     assert "without compatible cloud risk state" in ctx.flattened[0][2]
+
+
+class RecoverableFilledOptionCtx(LiveStrategyCtx):
+    def __init__(self):
+        super().__init__()
+        self.flattened: list[tuple[int, str, str]] = []
+
+    async def option_contracts(self):
+        return option_chain()
+
+    async def sell(self, quantity=None, reason=None, symbol=None, product=None):
+        self.flattened.append((quantity, symbol, reason))
+        self.position -= quantity
+
+
+def recoverable_late_fill(history=None, ctx=None):
+    ctx = ctx or RecoverableFilledOptionCtx()
+    strategy = NiftySecondCandleBreakoutOptions(
+        NiftySecondCandleBreakoutOptions.Params(), ctx, 60,
+    )
+    asyncio.run(strategy.on_start())
+    strategy.day = DAY
+    strategy.reference_high = 25_631.15
+    strategy.reference_low = 25_580.0
+    strategy._last_completed_minute = at("09:44")
+    strategy._install_trade(1, 25_631.15, at("09:45"))
+    strategy._entry_pending_direction = 1
+    strategy.ctx.held = "NSE:NIFTY011225000CE"
+    snapshot = strategy.submission_recovery_state()
+
+    # Reproduce the old failure after the immutable pre-send snapshot has been captured.
+    strategy._clear_trade()
+    ctx.recoverable_strategy_state = snapshot
+    ctx.held_symbol = "NSE:NIFTY011225000CE"
+    ctx.position = 65
+    ctx.entry_fill_at = at("09:45").replace(second=39)
+    ctx.history_candles = list(history or [])
+    return strategy, ctx
+
+
+def test_late_fill_recovers_risk_state_before_flattening():
+    strategy, ctx = recoverable_late_fill()
+
+    asyncio.run(strategy._reconcile_transitions(at("09:45").replace(second=39)))
+
+    assert ctx.position == 65
+    assert ctx.flattened == []
+    assert strategy._direction == 1
+    assert strategy.entry_price == 25_631.15
+    assert strategy.stop == 25_614.15
+    assert strategy.target == 25_831.15
+    assert strategy.best_price == 25_631.15
+    assert strategy._entry_pending_direction == 0
+    assert any("restored entry risk state" in message for message in ctx.logs)
+    assert ctx.strategy_state["stop"] == 25_614.15
+
+
+def test_recovered_late_fill_replays_safe_candles_and_keeps_position():
+    strategy, ctx = recoverable_late_fill([
+        candle("09:45", 25_594.15, 25_633.25, 25_593.0, 25_626.05),
+        candle("09:46", 25_625.95, 25_639.35, 25_624.95, 25_637.0),
+    ])
+
+    asyncio.run(strategy._reconcile_transitions(at("09:47").replace(second=5)))
+
+    assert ctx.position == 65
+    assert ctx.flattened == []
+    assert strategy.best_price == 25_639.35
+    assert strategy.stop == 25_634.35
+    assert strategy.trail_active is True
+
+
+def test_recovered_late_fill_replays_incident_and_exits_at_trailing_stop():
+    strategy, ctx = recoverable_late_fill([
+        candle("09:45", 25_594.15, 25_633.25, 25_593.0, 25_626.05),
+        candle("09:46", 25_625.95, 25_639.35, 25_624.95, 25_637.0),
+        candle("09:47", 25_638.25, 25_648.75, 25_636.3, 25_644.35),
+        candle("09:48", 25_644.75, 25_645.7, 25_637.15, 25_641.9),
+    ])
+
+    asyncio.run(strategy._reconcile_transitions(at("09:49").replace(second=5)))
+
+    assert ctx.position == 0
+    assert len(ctx.flattened) == 1
+    assert ctx.flattened[0][2] == (
+        "trailing SL 25643.75 detected from completed 09:48 NIFTY minute"
+    )
+
+
+def test_recovered_terminal_entry_never_cancels_pending_protective_exit():
+    class OpenExitCtx(RecoverableFilledOptionCtx):
+        def __init__(self):
+            super().__init__()
+            self.cancel_calls = 0
+
+        async def sell(self, quantity=None, reason=None, symbol=None, product=None):
+            self.flattened.append((quantity, symbol, reason))
+            self.order_pending = True  # protective exit accepted but not filled yet
+
+        async def cancel_pending_entry(self, reason):
+            self.cancel_calls += 1
+
+    ctx = OpenExitCtx()
+    strategy, ctx = recoverable_late_fill([
+        candle("09:45", 25_594.15, 25_633.25, 25_593.0, 25_626.05),
+        candle("09:46", 25_625.95, 25_639.35, 25_624.95, 25_637.0),
+        candle("09:47", 25_638.25, 25_648.75, 25_636.3, 25_644.35),
+        candle("09:48", 25_644.75, 25_645.7, 25_637.15, 25_641.9),
+    ], ctx=ctx)
+    now = at("09:49").replace(second=5)
+
+    asyncio.run(strategy._reconcile_transitions(now))
+    asyncio.run(strategy._retry_exit(now + EXIT_RETRY))
+
+    assert ctx.position == 65
+    assert strategy._entry_pending_direction == 0
+    assert len(ctx.flattened) == 1
+    assert ctx.order_pending is True
+    assert ctx.cancel_calls == 0
+
+
+def test_recovery_never_overwrites_an_existing_protective_exit_intent():
+    strategy, ctx = recoverable_late_fill()
+    strategy._exit_reason = "protective exit already submitted"
+    ctx.order_pending = True
+    ctx.entry_order_pending = False
+
+    asyncio.run(strategy._reconcile_transitions(at("09:45").replace(second=39)))
+
+    assert ctx.position == 65
+    assert strategy._direction == 0
+    assert strategy.stop is None
+    assert strategy._exit_reason == "protective exit already submitted"
+    assert ctx.flattened == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("version", -1),
+        ("direction", -1),
+        ("held_symbol", "NSE:NIFTY011225000PE"),
+    ],
+)
+def test_incompatible_recovery_snapshot_falls_back_to_flatten(field, value):
+    strategy, ctx = recoverable_late_fill()
+    ctx.recoverable_strategy_state = dict(ctx.recoverable_strategy_state)
+    ctx.recoverable_strategy_state[field] = value
+
+    asyncio.run(strategy._reconcile_transitions(at("09:45").replace(second=39)))
+
+    assert ctx.position == 0
+    assert len(ctx.flattened) == 1
+    assert "without compatible cloud risk state" in ctx.flattened[0][2]
+
+
+def test_startup_recovers_durable_entry_snapshot_before_flattening(monkeypatch):
+    import app.strategies.builtin.nifty_second_candle_breakout_options as module
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 2, 9, 45, 39, tzinfo=tz)
+
+    monkeypatch.setattr(module, "datetime", FixedDatetime)
+    _, source = recoverable_late_fill()
+    restarted = RecoverableFilledOptionCtx()
+    restarted.recoverable_strategy_state = source.recoverable_strategy_state
+    restarted.held_symbol = "NSE:NIFTY011225000CE"
+    restarted.position = 65
+    restarted.entry_fill_at = at("09:45").replace(second=39)
+    strategy = NiftySecondCandleBreakoutOptions(
+        NiftySecondCandleBreakoutOptions.Params(), restarted, 60,
+    )
+
+    asyncio.run(strategy.on_start())
+
+    assert restarted.position == 65
+    assert restarted.flattened == []
+    assert strategy._direction == 1
+    assert strategy.stop == 25_614.15
+    assert strategy._entry_pending_direction == 0
+
+
+def test_recovered_late_fill_flattens_when_candle_replay_is_incomplete():
+    strategy, ctx = recoverable_late_fill()
+
+    asyncio.run(strategy._reconcile_transitions(at("09:46").replace(second=5)))
+
+    assert ctx.position == 0
+    assert len(ctx.flattened) == 1
+    assert "without compatible cloud risk state" in ctx.flattened[0][2]
+
+
+def test_recovery_exception_still_falls_back_to_flatten():
+    class BrokenHistoryCtx(RecoverableFilledOptionCtx):
+        async def history(self, resolution="1", days=1):
+            raise RuntimeError("history transport broke unexpectedly")
+
+    strategy, ctx = recoverable_late_fill(ctx=BrokenHistoryCtx())
+
+    asyncio.run(strategy._reconcile_transitions(at("09:46").replace(second=5)))
+
+    assert ctx.position == 0
+    assert len(ctx.flattened) == 1
+    assert "entry risk-state recovery failed" in " ".join(ctx.logs)
 
 
 @pytest.mark.parametrize(
