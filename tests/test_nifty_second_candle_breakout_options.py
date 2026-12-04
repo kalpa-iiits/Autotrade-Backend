@@ -2268,7 +2268,16 @@ def test_filled_option_without_checkpoint_is_immediately_flattened_on_start():
     assert "without compatible cloud risk state" in ctx.flattened[0][2]
 
 
-@pytest.mark.parametrize("risk_state", ["missing", "wrong_direction", "missing_stop"])
+@pytest.mark.parametrize(
+    "risk_state",
+    [
+        "missing",
+        "wrong_direction",
+        "missing_stop",
+        "pending_wrong_direction",
+        "pending_missing_stop",
+    ],
+)
 def test_live_fill_with_incompatible_risk_state_is_immediately_flattened(risk_state):
     class FilledOptionCtx(LiveStrategyCtx):
         def __init__(self):
@@ -2288,11 +2297,15 @@ def test_live_fill_with_incompatible_risk_state_is_immediately_flattened(risk_st
     )
     asyncio.run(strategy.on_start())
 
-    if risk_state == "wrong_direction":
+    if risk_state in {"wrong_direction", "pending_wrong_direction"}:
         strategy._install_trade(-1, 25_631.15, at("10:00"))
-    elif risk_state == "missing_stop":
+        if risk_state == "pending_wrong_direction":
+            strategy._entry_pending_direction = -1
+    elif risk_state in {"missing_stop", "pending_missing_stop"}:
         strategy._install_trade(1, 25_631.15, at("10:00"))
         strategy.stop = None
+        if risk_state == "pending_missing_stop":
+            strategy._entry_pending_direction = 1
 
     # A late socket fill must never remain live without compatible logical SL state.
     ctx.held_symbol = "NSE:NIFTY011225000CE"

@@ -1510,7 +1510,6 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         )
         if (
             actual
-            and not self._entry_pending_direction
             and (
                 self._direction != actual
                 or (incomplete_risk and self._exit_reason is None)
