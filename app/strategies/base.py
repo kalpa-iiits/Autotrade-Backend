@@ -137,6 +137,10 @@ class Strategy(ABC):
     # Opt in only when a strategy deliberately maintains fresh option-chain/stream snapshots.
     # Other option strategies retain the default fresh-depth REST pricing behavior.
     low_latency_option_pricing: ClassVar[bool] = False
+    # Opt in only when order latency is more important than eliminating the tiny crash window
+    # between broker dispatch and durable intent persistence. The runner still binds the exact
+    # client id and recovery state in memory before dispatch; only database I/O moves behind it.
+    low_latency_order_submission: ClassVar[bool] = False
     # A strategy with a hard local deadline may request a faster idle clock without increasing
     # polling frequency for every other deployment.
     clock_interval: ClassVar[float | None] = None
@@ -170,10 +174,11 @@ class Strategy(ABC):
         """Called when the instance stops."""
 
     def submission_recovery_state(self) -> dict | None:
-        """Structured strategy state to persist with a risk-increasing order intent.
+        """Structured strategy state to bind to a risk-increasing order intent.
 
-        The runner commits this snapshot with the exact broker client id before sending the
-        order. Strategies with cloud-managed protection can override it so a late fill can
-        restore risk state without parsing human-readable reasons or guessing from fill prices.
+        The runner captures it in memory with the exact broker client id before sending the
+        order, then persists it according to ``low_latency_order_submission``. Strategies with
+        cloud-managed protection can override it so a late fill can restore risk state without
+        parsing human-readable reasons or guessing from fill prices.
         """
         return None

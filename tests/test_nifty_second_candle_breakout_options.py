@@ -1168,6 +1168,7 @@ def test_rules_and_deployment_describe_exact_option_execution():
     assert deployment.quantity == deployment.backtest_fixed_quantity == 65
     assert deployment.max_order_qty == deployment.max_position == 1_800
     assert deployment.strategy.capital_sizing is False
+    assert deployment.strategy.low_latency_order_submission is True
 
 
 class LiveStrategyCtx:
@@ -1804,7 +1805,7 @@ def test_stop_intent_latches_during_partial_entry_and_exits_when_pending_clears(
     assert ctx.position == 0
 
 
-def test_normal_exit_persists_complete_intent_in_one_pre_submit_checkpoint():
+def test_normal_exit_persists_complete_intent_after_submission():
     strategy, ctx = make_live()
     prime_live_trade(strategy, ctx, minute="09:59")
     strategy._entry_filled_minute = at("09:59")
@@ -1821,7 +1822,7 @@ def test_normal_exit_persists_complete_intent_in_one_pre_submit_checkpoint():
     assert len(ctx.exit_calls) == 1
 
 
-def test_new_live_exit_starts_trace_before_checkpoint_and_submission():
+def test_new_live_exit_starts_trace_then_submits_before_checkpoint():
     class OrderedExitCtx(LiveStrategyCtx):
         def __init__(self):
             super().__init__()
@@ -1854,7 +1855,57 @@ def test_new_live_exit_starts_trace_before_checkpoint_and_submission():
 
     ctx = asyncio.run(scenario())
 
-    assert ctx.events[:3] == ["trigger:exit", "checkpoint", "submit"]
+    assert ctx.events[:3] == ["trigger:exit", "submit", "checkpoint"]
+
+
+def test_live_protective_exit_is_not_blocked_by_checkpoint_database_io():
+    async def scenario():
+        release_checkpoint = asyncio.Event()
+        checkpoint_started = asyncio.Event()
+
+        class BlockedCheckpointCtx(LiveStrategyCtx):
+            def __init__(self):
+                super().__init__()
+                self.events = []
+                self.block_checkpoint = False
+
+            async def save_strategy_state(self, state):
+                self.events.append("checkpoint")
+                checkpoint_started.set()
+                if self.block_checkpoint:
+                    await release_checkpoint.wait()
+                await super().save_strategy_state(state)
+
+            async def exit(self, reason=None, product=None):
+                self.events.append("submit")
+                await super().exit(reason, product)
+
+        ctx = BlockedCheckpointCtx()
+        strategy = NiftySecondCandleBreakoutOptions(
+            NiftySecondCandleBreakoutOptions.Params(), ctx, 60,
+        )
+        await strategy.on_start()
+        prime_live_trade(strategy, ctx, minute="09:59")
+        strategy._entry_filled_minute = at("09:59")
+        ctx.events.clear()
+        ctx.block_checkpoint = True
+
+        exiting = asyncio.create_task(
+            strategy._request_exit(
+                at("10:01").replace(second=5), "protective trailing stop",
+            )
+        )
+        await asyncio.wait_for(checkpoint_started.wait(), 1)
+        await asyncio.wait_for(exiting, 1)
+        assert ctx.events[:2] == ["submit", "checkpoint"]
+        assert len(ctx.exit_calls) == 1
+        assert ctx.position == 0
+
+        release_checkpoint.set()
+        await asyncio.sleep(0)
+        await strategy.on_stop()
+
+    asyncio.run(scenario())
 
 
 def test_combined_exit_checkpoint_retries_exit_immediately_after_restart():

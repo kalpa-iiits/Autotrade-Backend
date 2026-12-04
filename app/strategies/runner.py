@@ -36,7 +36,7 @@ from time import monotonic, monotonic_ns
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import case, func, or_, select, update
+from sqlalchemy import case, func, literal, or_, select, update
 
 from app.brokers import OrderError
 from app.brokers.base import Depth, OptionContract, OptionGreeks
@@ -194,6 +194,11 @@ class PendingSubmission:
     submission_unknown: bool = False
     rest_error: str | None = None
     stopped: bool = False
+    intent_persisted: asyncio.Future[None] | None = None
+    intent_persistence_task: asyncio.Task | None = None
+    prior_durability: asyncio.Future[None] | None = None
+    durability_complete: asyncio.Future[None] | None = None
+    durability_key: tuple[int, str] | None = None
 
 
 @dataclass
@@ -678,6 +683,24 @@ class StrategyRunner:
         self._execution_timing_tasks: set[asyncio.Task] = set()
         self._execution_timing_by_order: dict[tuple[int, str], asyncio.Task] = {}
         self._submission_reconcile_tasks: set[asyncio.Task] = set()
+        # Latency-first strategies never wait on PostgreSQL before dispatch or before handling
+        # the broker result. These tasks durably insert/finalize their signal in the background.
+        self._submission_persistence_tasks: set[asyncio.Task] = set()
+        self._signal_record_tasks: set[asyncio.Task] = set()
+        self._intent_persistence_by_signal: dict[int, asyncio.Future[None]] = {}
+        self._durability_by_signal: dict[int, asyncio.Future[None]] = {}
+        # Baseline snapshots for the same account/symbol must follow submission order even
+        # though every broker request dispatches immediately. The tail resolves only after the
+        # previous signal row is linked to its broker order/fills.
+        self._intent_persistence_tails: dict[
+            tuple[int, str], asyncio.Future[None]
+        ] = {}
+        self._unbound_submission_ids: dict[
+            tuple[int, str], OrderedDict[str, None]
+        ] = {}
+        self._durability_proof_by_order: dict[
+            tuple[int, str], asyncio.Task
+        ] = {}
         self._stopped_recovery_lock = asyncio.Lock()
         self._stopped_recovery_retry_needed = False
         self._stopped_recovery_retry_task: asyncio.Task | None = None
@@ -832,8 +855,19 @@ class StrategyRunner:
             signal.timings = pending.trace.snapshot()
 
         async def persist() -> None:
-            # The socket can resolve the submission just before _record inserts the signal.
-            for attempt in range(120):
+            # A dispatch-first intent is inserted independently from broker handling. Serialize
+            # this final update behind that insert instead of racing the same signal identity.
+            if pending.intent_persisted is not None:
+                try:
+                    await pending.intent_persisted
+                except asyncio.CancelledError:
+                    return
+            self._intent_persistence_by_signal.pop(id(signal), None)
+            # The socket can resolve the submission just before the intent row is committed.
+            # Keep retrying: giving up would leave the per-symbol durability tail permanently
+            # closed and could prevent every later same-symbol intent from being recorded.
+            attempt = 0
+            while True:
                 try:
                     updated = None
                     if signal.id is not None:
@@ -850,23 +884,39 @@ class StrategyRunner:
                                 .returning(StrategySignal.id)
                             )
                 except Exception:
-                    if attempt in {0, 19, 59, 119}:
+                    attempt += 1
+                    if attempt in {1, 20, 60} or attempt % 120 == 0:
                         log.warning(
                             "Strategy %s: retrying late submission reconciliation for order %s",
                             inst.id,
                             order.id,
                             exc_info=True,
                         )
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(min(0.05 * 2 ** min(attempt - 1, 6), 5.0))
                     continue
                 if updated is not None:
+                    self._durability_by_signal.pop(id(signal), None)
+                    if pending.durability_key is not None:
+                        self._register_submission_durability_proof(
+                            account_id=inst.account_id,
+                            order_id=order.id,
+                            client_order_id=str(
+                                pending.request.client_order_id
+                                or order.client_order_id
+                                or ""
+                            ),
+                            durability_key=pending.durability_key,
+                            durability_complete=pending.durability_complete,
+                            instance_id=inst.id,
+                        )
                     await self.accounts.publish(
                         inst.account_id,
                         {"type": "strategy_signal", "signal": signal_dict(signal)},
                     )
                     await self._refresh_durable_unknown_symbols()
                     return
-                await asyncio.sleep(0.05)
+                attempt += 1
+                await asyncio.sleep(min(0.05 * 2 ** min(attempt - 1, 6), 5.0))
 
         task = asyncio.create_task(
             persist(), name=f"submission-reconcile-{inst.id}-{order.id}",
@@ -886,6 +936,122 @@ class StrategyRunner:
                     )
 
         task.add_done_callback(reconciled)
+
+    def _register_submission_durability_proof(
+        self,
+        *,
+        account_id: int,
+        order_id: str,
+        client_order_id: str,
+        durability_key: tuple[int, str],
+        durability_complete: asyncio.Future[None] | None,
+        instance_id: int,
+    ) -> None:
+        """Release a dispatch-first baseline tail only after TradeLedger is complete.
+
+        StrategyRunner is the broker's immediate listener, while TradeLedger intentionally runs
+        on the deferred listener chain. A socket fill can therefore link the StrategySignal
+        before ``orders``/``fills`` commit. Keeping the client id in the unbound set until this
+        proof succeeds makes a later same-symbol intent subtract that fill exactly once.
+        """
+        if durability_complete is None or durability_complete.done():
+            return
+        if not order_id or not client_order_id:
+            log.error(
+                "Strategy %s: cannot prove dispatch-first durability without order/client id",
+                instance_id,
+            )
+            return
+        proof_key = (account_id, order_id)
+        existing = self._durability_proof_by_order.get(proof_key)
+        if existing is not None and not existing.done():
+            return
+
+        terminal_values = {status.value for status in TERMINAL}
+
+        async def prove() -> None:
+            attempt = 0
+            while True:
+                attempt += 1
+                try:
+                    async with db.session() as s:
+                        recorded = (await s.execute(
+                            select(
+                                OrderRecord.client_order_id,
+                                OrderRecord.status,
+                                OrderRecord.filled_quantity,
+                            ).where(
+                                OrderRecord.account_id == account_id,
+                                OrderRecord.id == order_id,
+                            )
+                        )).one_or_none()
+                        durable = False
+                        if (
+                            recorded is not None
+                            and str(recorded.client_order_id or "") == client_order_id
+                            and recorded.status in terminal_values
+                        ):
+                            expected_fills = int(recorded.filled_quantity or 0)
+                            recorded_fills = 0
+                            if expected_fills:
+                                recorded_fills = int(await s.scalar(
+                                    select(func.coalesce(func.sum(Fill.quantity), 0)).where(
+                                        Fill.account_id == account_id,
+                                        Fill.order_id == order_id,
+                                    )
+                                ) or 0)
+                            durable = recorded_fills >= expected_fills
+                    if durable:
+                        unbound = self._unbound_submission_ids.get(durability_key)
+                        if unbound is not None:
+                            unbound.pop(client_order_id, None)
+                            if not unbound:
+                                self._unbound_submission_ids.pop(durability_key, None)
+                        if not durability_complete.done():
+                            durability_complete.set_result(None)
+                        if (
+                            self._intent_persistence_tails.get(durability_key)
+                            is durability_complete
+                        ):
+                            self._intent_persistence_tails.pop(durability_key, None)
+                        return
+                except asyncio.CancelledError:
+                    if not durability_complete.done():
+                        durability_complete.cancel()
+                    raise
+                except Exception:
+                    if attempt in {1, 20, 60} or attempt % 120 == 0:
+                        log.warning(
+                            "Strategy %s: waiting for durable ledger proof for order %s "
+                            "(attempt %d)",
+                            instance_id,
+                            order_id,
+                            attempt,
+                            exc_info=True,
+                        )
+                await asyncio.sleep(min(0.01 * 2 ** min(attempt - 1, 8), 1.0))
+
+        task = asyncio.create_task(
+            prove(), name=f"submission-durability-{instance_id}-{order_id}",
+        )
+        self._durability_proof_by_order[proof_key] = task
+        self._submission_reconcile_tasks.add(task)
+
+        def proved(done: asyncio.Task) -> None:
+            self._submission_reconcile_tasks.discard(done)
+            if self._durability_proof_by_order.get(proof_key) is done:
+                self._durability_proof_by_order.pop(proof_key, None)
+            if not done.cancelled():
+                try:
+                    done.result()
+                except Exception:
+                    log.exception(
+                        "Strategy %s: ledger durability proof failed for order %s",
+                        instance_id,
+                        order_id,
+                    )
+
+        task.add_done_callback(proved)
 
     # ---------- lifecycle ----------
 
@@ -2561,6 +2727,8 @@ class StrategyRunner:
             self._subscription_tasks,
             self._execution_timing_tasks,
             self._submission_reconcile_tasks,
+            self._submission_persistence_tasks,
+            self._signal_record_tasks,
         )
         deadline = asyncio.get_running_loop().time() + 5
         while True:
@@ -2595,6 +2763,11 @@ class StrategyRunner:
         self._active_recovery_locks.clear()
         self._manual_reconciliation_symbols.clear()
         self._pending_submissions.clear()
+        self._intent_persistence_by_signal.clear()
+        self._durability_by_signal.clear()
+        self._intent_persistence_tails.clear()
+        self._unbound_submission_ids.clear()
+        self._durability_proof_by_order.clear()
 
     async def _reconciliation_loop(self) -> None:
         """Periodically prove that every real-broker strategy still matches broker truth."""
@@ -2770,8 +2943,8 @@ class StrategyRunner:
             clock.cancel()
         worker, inst.worker = inst.worker, None
         if worker is not None and worker is not asyncio.current_task():
-            # request() holds the lock from placing an order until its signal is saved: wait
-            # for that, so stopping never leaves a placed order unrecorded.
+            # Wait for request() to finish binding the broker result and hand any latency-first
+            # persistence to its independently tracked retry task.
             async with inst.lock:
                 worker.cancel()
             try:
@@ -2792,12 +2965,28 @@ class StrategyRunner:
         # emptied the queue, so this returns at once.)
         for inst in list(self._stopping.values()):
             await inst.ticks.join()
+        # Tests/admin drains normally expect freshly emitted signals to be queryable. Keep this
+        # bounded: a database outage must not stall strategy protection or operational drains.
+        background = {
+            task for task in (
+                self._submission_persistence_tasks | self._signal_record_tasks
+            )
+            if not task.done()
+        }
+        if background:
+            await asyncio.wait(background, timeout=1.0)
 
     def health(self) -> dict:
         return {
             "running": len(self.running),
             "dropped_ticks": sum(i.dropped_ticks for i in self.running.values()),
             "queued_ticks": sum(i.ticks.qsize() for i in self.running.values()),
+            "pending_submission_persistence": sum(
+                not task.done() for task in self._submission_persistence_tasks
+            ),
+            "pending_signal_records": sum(
+                not task.done() for task in self._signal_record_tasks
+            ),
         }
 
     # ---------- broker events ----------
@@ -3327,15 +3516,6 @@ class StrategyRunner:
             # compensation may bypass the original durable client-id row while its socket-driven
             # final update is still being committed.
             return None
-        if (inst.account_id, symbol) in self._durable_unknown_symbols or any(
-            account_id == inst.account_id
-            and pending.symbol == symbol
-            and pending.submission_unknown
-            for (account_id, _), pending in self._pending_submissions.items()
-        ):
-            return (
-                f"Another {symbol} submission on this account is still being reconciled"
-            )
         closing = self._is_closing_order(inst, symbol, side, quantity)
         if closing:
             return None
@@ -3352,6 +3532,20 @@ class StrategyRunner:
         )
         if reduces_only:
             return None  # persistence/risk limits must never stop a protective exit
+        durability_key = (inst.account_id, symbol)
+        if (
+            durability_key in self._durable_unknown_symbols
+            or durability_key in self._unbound_submission_ids
+            or any(
+                account_id == inst.account_id
+                and pending.symbol == symbol
+                and pending.submission_unknown
+                for (account_id, _), pending in self._pending_submissions.items()
+            )
+        ):
+            return (
+                f"Another {symbol} submission on this account is still being reconciled"
+            )
         if not service.records_reliable():
             return "Trade ledger has queued or unsaved order updates (see /health); entries paused"
         if quantity > cfg.max_order_qty:
@@ -3427,7 +3621,25 @@ class StrategyRunner:
                         self._subscribe_option(inst, symbol)
                 if inst.execution_trace is not None:
                     signal.timings = inst.execution_trace.snapshot()
-                await self._record(signal, inst.account_id)
+                intent_persisted = self._intent_persistence_by_signal.pop(
+                    id(signal), None,
+                )
+                durability_complete = self._durability_by_signal.pop(
+                    id(signal), None,
+                )
+                if intent_persisted is not None:
+                    # Broker handling and the strategy worker must not wait for PostgreSQL after
+                    # a latency-first send. Serialize the final row behind its intent insert in a
+                    # background retry task instead.
+                    self._schedule_signal_record(
+                        signal,
+                        inst.account_id,
+                        intent_persisted,
+                        durability_complete,
+                        (inst.account_id, signal.symbol),
+                    )
+                else:
+                    await self._record(signal, inst.account_id)
                 inst.execution_trace = None
                 return signal
 
@@ -3842,6 +4054,172 @@ class StrategyRunner:
         updated = position + (quantity if side == Side.BUY else -quantity)
         return abs(updated) < abs(position) and updated * position >= 0
 
+    def _release_no_send_submission(
+        self,
+        inst: RunningInstance,
+        pending: PendingSubmission,
+        signal: StrategySignal,
+        prepared_key: tuple[int, str],
+    ) -> None:
+        """Remove a dispatch-first reservation proven not to have reached the broker."""
+        intent = self._intent_persistence_by_signal.pop(id(signal), None)
+        if intent is None:
+            intent = pending.intent_persisted
+        if intent is not None and not intent.done():
+            intent.cancel()
+        durability = self._durability_by_signal.pop(id(signal), None)
+        if durability is None:
+            durability = pending.durability_complete
+        if durability is not None and not durability.done():
+            durability.cancel()
+        if (
+            pending.durability_key is not None
+            and self._intent_persistence_tails.get(pending.durability_key) is durability
+        ):
+            self._intent_persistence_tails.pop(pending.durability_key, None)
+        if pending.durability_key is not None:
+            unbound = self._unbound_submission_ids.get(pending.durability_key)
+            if unbound is not None:
+                unbound.pop(prepared_key[1], None)
+                if not unbound:
+                    self._unbound_submission_ids.pop(pending.durability_key, None)
+        if self._pending_submissions.get(prepared_key) is pending:
+            self._pending_submissions.pop(prepared_key, None)
+        pending.submission_unknown = False
+        inst.unknown_submission_ids.discard(prepared_key[1])
+        service = self.service(inst.account_id)
+        if service is not None:
+            service.confirm_client_order_id(prepared_key[1])
+        recovery = inst.recoverable_strategy_state
+        if recovery is not None and recovery.client_order_id == prepared_key[1]:
+            inst.recoverable_strategy_state = None
+        for key in (
+            "unknown_client_order_id",
+            "submission_intent_at",
+            "submission_closing",
+            "submission_dispatch_first",
+            "submission_baseline_rebased_after_dispatch",
+        ):
+            (signal.timings or {}).pop(key, None)
+            if pending.trace is not None:
+                pending.trace.values.pop(key, None)
+
+    def _watch_cancelled_placement_result(
+        self,
+        result: asyncio.Future[Order],
+        inst: RunningInstance,
+        signal: StrategySignal,
+        prepared_key: tuple[int, str] | None,
+    ) -> None:
+        """Retain the shielded broker result after its strategy caller is cancelled."""
+
+        async def settle() -> None:
+            try:
+                order = result.result()
+            except asyncio.CancelledError:
+                return
+            except OrderError as error:
+                if prepared_key is None:
+                    return
+                pending = self._pending_submissions.get(prepared_key)
+                if pending is None or pending.signal is not signal:
+                    return
+                pending.submission_unknown = False
+                pending.rest_error = f"{type(error).__name__}: {error}"
+                inst.unknown_submission_ids.discard(prepared_key[1])
+                service = self.service(inst.account_id)
+                if service is not None:
+                    service.confirm_client_order_id(prepared_key[1])
+                signal.outcome, signal.message = "rejected", str(error)
+                if pending.trace is not None:
+                    pending.trace.values["rest_ack_error"] = pending.rest_error
+                    signal.timings = pending.trace.snapshot()
+
+                if pending.intent_persistence_task is None and signal.id is None:
+                    # Rate/cutoff rejection before physical dispatch: the cold persistence
+                    # coroutine was discarded, so no durable row or broker order exists.
+                    self._release_no_send_submission(
+                        inst, pending, signal, prepared_key,
+                    )
+                    return
+
+                if self._pending_submissions.get(prepared_key) is pending:
+                    self._pending_submissions.pop(prepared_key, None)
+                recovery = inst.recoverable_strategy_state
+                if recovery is not None and recovery.client_order_id == prepared_key[1]:
+                    inst.recoverable_strategy_state = None
+
+                if pending.intent_persisted is not None:
+                    intent = self._intent_persistence_by_signal.pop(
+                        id(signal), None,
+                    )
+                    if intent is None:
+                        intent = pending.intent_persisted
+                    durability = self._durability_by_signal.pop(id(signal), None)
+                    if durability is None:
+                        durability = pending.durability_complete
+                    self._schedule_signal_record(
+                        signal,
+                        inst.account_id,
+                        intent,
+                        durability,
+                        pending.durability_key or (inst.account_id, signal.symbol),
+                    )
+                    return
+
+                # Durability-first strategies already inserted their blocked intent before the
+                # send. Finalize that row here; caller cancellation must not leave a false gate.
+                attempt = 0
+                while True:
+                    try:
+                        await self._record(signal, inst.account_id)
+                        return
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        attempt += 1
+                        if attempt in {1, 20, 60} or attempt % 120 == 0:
+                            log.exception(
+                                "Strategy %s: retrying cancelled-placement rejection record",
+                                inst.id,
+                            )
+                        await asyncio.sleep(
+                            min(0.05 * 2 ** min(attempt - 1, 6), 5.0)
+                        )
+            except Exception:
+                # Transport/system failures remain genuinely ambiguous. The client id, pending
+                # owner and durable blocked intent stay in place for socket/resync recovery.
+                return
+
+            if prepared_key is None:
+                return
+            # A socket OPEN may already have finalized/popped the pending identity while the
+            # retained REST task subsequently returns a newer FILLED state. Always replay the
+            # successful result through the idempotent owner path; on_order itself avoids a
+            # second signal finalization when the pending identity is already gone.
+            await self.on_order(inst.account_id, order)
+
+        task = asyncio.create_task(
+            settle(),
+            name=(
+                f"cancelled-placement-result-{inst.id}-"
+                f"{prepared_key[1] if prepared_key is not None else 'unknown'}"
+            ),
+        )
+        self._submission_reconcile_tasks.add(task)
+
+        def settled(done: asyncio.Task) -> None:
+            self._submission_reconcile_tasks.discard(done)
+            if not done.cancelled():
+                try:
+                    done.result()
+                except Exception:
+                    log.exception(
+                        "Strategy %s: cancelled placement result handler failed", inst.id,
+                    )
+
+        task.add_done_callback(settled)
+
     async def _place(self, inst: RunningInstance, side: Side, quantity: int,
                      signal: StrategySignal, product: Product | None = None,
                      option_price_guard: float | None = None,
@@ -3906,14 +4284,26 @@ class StrategyRunner:
                 return
 
         prepared_key: tuple[int, str] | None = None
+        dispatch_first = bool(
+            inst.strategy is not None
+            and inst.strategy.low_latency_order_submission
+        )
 
-        async def remember_prepared(prepared: PlaceOrder) -> None:
+        def remember_prepared(prepared: PlaceOrder):
+            """Reserve ownership synchronously; return the database work separately.
+
+            BrokerService invokes the synchronous part before any physical send. For an opted-in
+            latency-first order it dispatches the broker coroutine before starting the returned
+            persistence coroutine, so PostgreSQL cannot add order latency.
+            """
             nonlocal prepared_key
             if not prepared.client_order_id:
-                return
+                return None
             prepared_key = (inst.account_id, prepared.client_order_id)
             prepared_recovery: RecoverableStrategyState | None = None
             try:
+                if signal.at is None:
+                    signal.at = utcnow()
                 if not closing and inst.strategy is not None:
                     state = inst.strategy.submission_recovery_state()
                     if state is not None:
@@ -3930,6 +4320,26 @@ class StrategyRunner:
                             side=prepared.side,
                         )
                         inst.recoverable_strategy_state = prepared_recovery
+                if dispatch_first:
+                    # These are pure in-memory assignments. Keep the complete recovery identity
+                    # on the signal/trace before dispatch so the later final _record can still
+                    # make it durable if the dedicated intent insert has a transient failure.
+                    latency_timings = dict(signal.timings or {}) | {
+                        "unknown_client_order_id": prepared.client_order_id,
+                        "submission_intent_at": utcnow().isoformat(),
+                        "submission_closing": closing,
+                        "submission_dispatch_first": True,
+                        "submission_baseline_rebased_after_dispatch": True,
+                    }
+                    signal.timings = latency_timings
+                    if inst.execution_trace is not None:
+                        inst.execution_trace.values.update({
+                            key: value for key, value in latency_timings.items()
+                            if (
+                                key.startswith("submission_")
+                                or key == "unknown_client_order_id"
+                            )
+                        })
                 pending = PendingSubmission(
                     instance_id=inst.id,
                     instance=inst,
@@ -3946,26 +4356,125 @@ class StrategyRunner:
                 )
                 self._pending_submissions[prepared_key] = pending
                 self._pending_submissions.move_to_end(prepared_key)
-                # Never evict unresolved ownership. Losing this client-id link can turn a late
-                # broker acceptance into an unowned order and allow a reversing duplicate after
-                # restart.
-                await self._persist_submission_intent(
-                    signal, prepared.client_order_id, inst.execution_trace,
-                    closing=closing, account_id=inst.account_id,
+                pending.durability_key = (inst.account_id, prepared.symbol)
+                pending.prior_durability = self._intent_persistence_tails.get(
+                    pending.durability_key
                 )
+                if dispatch_first:
+                    pending.intent_persisted = (
+                        asyncio.get_running_loop().create_future()
+                    )
+                    pending.durability_complete = (
+                        asyncio.get_running_loop().create_future()
+                    )
+                    self._intent_persistence_tails[pending.durability_key] = (
+                        pending.durability_complete
+                    )
+                    self._unbound_submission_ids.setdefault(
+                        pending.durability_key, OrderedDict(),
+                    )[prepared.client_order_id] = None
+                    self._intent_persistence_by_signal[id(signal)] = (
+                        pending.intent_persisted
+                    )
+                    self._durability_by_signal[id(signal)] = (
+                        pending.durability_complete
+                    )
             except Exception as exc:
-                # The callback runs before BrokerService creates the physical placement task.
-                # If durability fails, remove the in-memory reservation and fail closed: no
-                # request has reached the broker, so this is a definite rejection, not unknown.
+                # Snapshot validation and in-memory reservation always run before dispatch. A
+                # failure here is therefore a definite rejection and safe to clean up.
                 self._pending_submissions.pop(prepared_key, None)
                 if inst.recoverable_strategy_state is prepared_recovery:
                     inst.recoverable_strategy_state = None
                 raise OrderError(
-                    f"Could not durably record order intent; order was not sent ({exc})",
+                    f"Could not prepare order ownership; order was not sent ({exc})",
                 ) from exc
+
+            async def persist_intent() -> None:
+                current = asyncio.current_task()
+                if dispatch_first and current is not None:
+                    pending.intent_persistence_task = current
+                    self._submission_persistence_tasks.add(current)
+                attempt = 0
+                try:
+                    if pending.prior_durability is not None:
+                        try:
+                            await asyncio.shield(pending.prior_durability)
+                        except asyncio.CancelledError:
+                            if current is not None and current.cancelling():
+                                raise
+                            # A predecessor that definitively never dispatched (cutoff) cancels
+                            # its gate. It contributes no fill/baseline and can be skipped.
+                            pass
+                    while True:
+                        try:
+                            await self._persist_submission_intent(
+                                signal,
+                                prepared.client_order_id,
+                                pending.trace,
+                                closing=closing,
+                                account_id=inst.account_id,
+                                after_dispatch=dispatch_first,
+                                unbound_client_order_ids=tuple(
+                                    self._unbound_submission_ids.get(
+                                        pending.durability_key, {}
+                                    )
+                                ),
+                            )
+                        except asyncio.CancelledError:
+                            if (
+                                pending.intent_persisted is not None
+                                and not pending.intent_persisted.done()
+                            ):
+                                pending.intent_persisted.cancel()
+                            raise
+                        except Exception as exc:
+                            if not dispatch_first:
+                                # Durability-first strategies have not dispatched yet, so failure
+                                # is a definite no-send and the reservation can be released.
+                                self._pending_submissions.pop(prepared_key, None)
+                                if inst.recoverable_strategy_state is prepared_recovery:
+                                    inst.recoverable_strategy_state = None
+                                raise OrderError(
+                                    "Could not durably record order intent; order was not sent "
+                                    f"({exc})",
+                                ) from exc
+                            # The request is already live. Retain ownership and keep retrying in
+                            # the background; database health must never stop SL management.
+                            attempt += 1
+                            pending.rest_error = (
+                                "intent persistence failed after dispatch: "
+                                f"{type(exc).__name__}: {exc}"
+                            )
+                            if attempt in {1, 20, 60} or attempt % 120 == 0:
+                                log.exception(
+                                    "Strategy %s: retrying intent persistence for dispatched "
+                                    "order %s (attempt %d)",
+                                    inst.id,
+                                    prepared.client_order_id,
+                                    attempt,
+                                )
+                            await asyncio.sleep(min(0.05 * 2 ** min(attempt - 1, 6), 5.0))
+                            continue
+                        if (
+                            pending.intent_persisted is not None
+                            and not pending.intent_persisted.done()
+                        ):
+                            pending.intent_persisted.set_result(None)
+                        return
+                finally:
+                    if current is not None:
+                        self._submission_persistence_tasks.discard(current)
+
+            return persist_intent()
 
         self._mark_execution_stage(inst, "submit_started")
         reconciled_from_socket = False
+
+        def retain_cancelled_result(result: asyncio.Future[Order]) -> None:
+            self._watch_cancelled_placement_result(
+                result, inst, signal, prepared_key,
+            )
+
         try:
             order = await service.place_order(
                 PlaceOrder(
@@ -3975,11 +4484,14 @@ class StrategyRunner:
                 priority=closing,
                 on_prepared=remember_prepared,
                 submit_before=limits.submit_before if limits is not None else None,
+                dispatch_first=dispatch_first,
+                on_cancelled_result=retain_cancelled_result,
             )
         except asyncio.CancelledError:
             # BrokerService shields the physical placement so cancellation of a worker/request
             # cannot abandon a half-sent order. Preserve ownership for the result that can still
-            # arrive after this caller is gone; the pre-send signal row already holds the id.
+            # arrive after this caller is gone. Latency-first entries may still be committing
+            # their signal row, but their client id and stop snapshot are already bound in memory.
             pending = (
                 self._pending_submissions.get(prepared_key)
                 if prepared_key is not None else None
@@ -3998,6 +4510,20 @@ class StrategyRunner:
                     self._pending_submissions.pop(prepared_key, None)
             raise
         except OrderError as e:
+            pending = (
+                self._pending_submissions.get(prepared_key)
+                if prepared_key is not None else None
+            )
+            if (
+                dispatch_first
+                and pending is not None
+                and pending.intent_persistence_task is None
+            ):
+                # Rate/cutoff/pre-dispatch failure: BrokerService deliberately never started the
+                # deferred coroutine. Release its completion gate and remove send-only markers.
+                self._release_no_send_submission(
+                    inst, pending, signal, prepared_key,
+                )
             if prepared_key is not None:
                 self._pending_submissions.pop(prepared_key, None)
                 recovery = inst.recoverable_strategy_state
@@ -4312,85 +4838,185 @@ class StrategyRunner:
         *,
         closing: bool | None = None,
         account_id: int,
+        after_dispatch: bool = False,
+        unbound_client_order_ids: tuple[str, ...] = (),
     ) -> None:
-        """Commit the generated broker tag before the physical order request starts.
+        """Insert an immutable blocked intent without mutating the live signal outcome.
 
-        The signal row is a small outbox/ownership record. If the process dies after FYERS sees
-        the request but before Python receives its acknowledgement, startup can still reconcile
-        this exact client id and must never submit a duplicate. The temporary blocked state is
-        replaced on the same row once the broker outcome is known.
+        A latency-first write can race its fill and later same-symbol orders. Its account baseline
+        is reconstructed by subtracting every not-yet-linked submission fill from the same database
+        snapshot. This retains containment proof without putting PostgreSQL ahead of dispatch.
         """
-        previous_outcome, previous_message = signal.outcome, signal.message
         intent_timings = dict(signal.timings or {})
         if trace is not None:
             intent_timings.update(trace.snapshot())
         intent_timings["unknown_client_order_id"] = client_order_id
-        intent_timings["submission_intent_at"] = utcnow().isoformat()
+        intent_timings.setdefault("submission_intent_at", utcnow().isoformat())
         if closing is not None:
             intent_timings["submission_closing"] = closing
-        signal.outcome = "blocked"
-        signal.message = "Order submission prepared; broker outcome pending"
-        signal.timings = intent_timings
-        try:
-            async with db.session() as s, s.begin():
-                if "submission_account_position_before" not in intent_timings:
-                    signed_position = (
-                        select(case(
-                            (TradePosition.direction == "LONG", TradePosition.quantity),
-                            else_=-TradePosition.quantity,
-                        ))
-                        .where(
-                            TradePosition.account_id == account_id,
-                            TradePosition.symbol == signal.symbol,
-                            TradePosition.status == "OPEN",
-                        )
-                        .scalar_subquery()
+        if after_dispatch:
+            intent_timings["submission_dispatch_first"] = True
+            intent_timings["submission_baseline_rebased_after_dispatch"] = True
+
+        signal_at = signal.at or utcnow()
+        signal.at = signal_at
+        if after_dispatch:
+            # A connection can report an ambiguous COMMIT failure even though PostgreSQL made
+            # the row durable. Dispatch-first retries are therefore idempotent by the exact
+            # generated client id instead of blindly inserting a second ownership root.
+            async with db.session() as lookup:
+                existing = (await lookup.execute(
+                    select(
+                        StrategySignal.id,
+                        StrategySignal.symbol,
+                        StrategySignal.side,
+                        StrategySignal.quantity,
+                        StrategySignal.timings,
                     )
-                    signed_strategy_fills = (
+                    .where(
+                        StrategySignal.instance_id == signal.instance_id,
+                        StrategySignal.timings[
+                            "unknown_client_order_id"
+                        ].as_string() == client_order_id,
+                    )
+                    .order_by(StrategySignal.id.desc())
+                    .limit(1)
+                )).first()
+            if existing is not None:
+                existing_id, symbol, side, quantity, existing_timings = existing
+                if (
+                    symbol != signal.symbol
+                    or side != signal.side
+                    or quantity != signal.quantity
+                ):
+                    raise RuntimeError(
+                        f"Client order id {client_order_id} is bound to a different signal"
+                    )
+                durable_timings = {
+                    key: value for key, value in (existing_timings or {}).items()
+                    if (
+                        key.startswith("submission_")
+                        or key.startswith("containment_")
+                        or key == "unknown_client_order_id"
+                    )
+                }
+                if trace is not None:
+                    trace.values.update(durable_timings)
+                signal.id = existing_id
+                signal.timings = dict(signal.timings or {}) | durable_timings
+                return
+
+        async with db.session() as s, s.begin():
+            if "submission_account_position_before" not in intent_timings:
+                signed_position = (
+                    select(case(
+                        (TradePosition.direction == "LONG", TradePosition.quantity),
+                        else_=-TradePosition.quantity,
+                    ))
+                    .where(
+                        TradePosition.account_id == account_id,
+                        TradePosition.symbol == signal.symbol,
+                        TradePosition.status == "OPEN",
+                    )
+                    .scalar_subquery()
+                )
+                signed_strategy_fills = (
+                    select(func.coalesce(func.sum(case(
+                        (Fill.side == Side.BUY.value, Fill.quantity),
+                        else_=-Fill.quantity,
+                    )), 0))
+                    .select_from(Fill)
+                    .join(StrategySignal, StrategySignal.order_id == Fill.order_id)
+                    .join(
+                        StrategyInstance,
+                        StrategyInstance.id == StrategySignal.instance_id,
+                    )
+                    .where(
+                        Fill.account_id == account_id,
+                        StrategyInstance.account_id == account_id,
+                        Fill.symbol == signal.symbol,
+                    )
+                    .scalar_subquery()
+                )
+                while True:
+                    # A later same-symbol order can dispatch while the query yields. Repeat if
+                    # the unlinked set changed, so every fill visible to the account-position
+                    # snapshot is either subtracted here or already linked in the fill marker.
+                    snapshot_ids = (
+                        tuple(self._unbound_submission_ids.get(
+                            (account_id, signal.symbol), {}
+                        )) or unbound_client_order_ids or (client_order_id,)
+                    )
+                    this_submission_fills = (
                         select(func.coalesce(func.sum(case(
                             (Fill.side == Side.BUY.value, Fill.quantity),
                             else_=-Fill.quantity,
                         )), 0))
                         .select_from(Fill)
-                        .join(StrategySignal, StrategySignal.order_id == Fill.order_id)
                         .join(
-                            StrategyInstance,
-                            StrategyInstance.id == StrategySignal.instance_id,
+                            OrderRecord,
+                            (OrderRecord.account_id == Fill.account_id)
+                            & (OrderRecord.id == Fill.order_id),
                         )
                         .where(
                             Fill.account_id == account_id,
-                            StrategyInstance.account_id == account_id,
                             Fill.symbol == signal.symbol,
+                            OrderRecord.client_order_id.in_(snapshot_ids),
                         )
                         .scalar_subquery()
+                        if after_dispatch else literal(0)
                     )
-                    baseline, fill_marker = (await s.execute(select(
+                    baseline, fill_marker, submission_fills = (await s.execute(select(
                         func.coalesce(signed_position, 0),
                         signed_strategy_fills,
+                        this_submission_fills,
                     ))).one()
-                    intent_timings["submission_account_position_before"] = int(baseline)
-                    intent_timings[
-                        "submission_strategy_signed_fills_before"
-                    ] = int(fill_marker)
-                    signal.timings = intent_timings
-                if trace is not None:
-                    # Later hot-path snapshots replace ``signal.timings``. Keep the durable
-                    # ownership/recovery fields inside the trace itself so those snapshots merge
-                    # rather than erase the exact client id, side classification and baselines.
-                    trace.values.update({
-                        key: value for key, value in intent_timings.items()
-                        if (
-                            key.startswith("submission_")
-                            or key.startswith("containment_")
-                            or key == "unknown_client_order_id"
+                    if not after_dispatch or snapshot_ids == tuple(
+                        self._unbound_submission_ids.get(
+                            (account_id, signal.symbol), {}
                         )
-                    })
-                s.add(signal)
-        finally:
-            # Keep the in-flight object ready for its definitive outcome. The committed row
-            # intentionally retains the blocked state until _record updates this same identity.
-            signal.outcome = previous_outcome
-            signal.message = previous_message
+                    ):
+                        break
+                if after_dispatch:
+                    baseline = int(baseline) - int(submission_fills)
+                intent_timings["submission_account_position_before"] = int(baseline)
+                intent_timings[
+                    "submission_strategy_signed_fills_before"
+                ] = int(fill_marker)
+
+            durable_timings = {
+                key: value for key, value in intent_timings.items()
+                if (
+                    key.startswith("submission_")
+                    or key.startswith("containment_")
+                    or key == "unknown_client_order_id"
+                )
+            }
+            if trace is not None:
+                # Fill/open timing can be added concurrently. Merge only durable ownership fields
+                # into the live trace; never replace its newer execution timestamps.
+                trace.values.update(durable_timings)
+            intent = StrategySignal(
+                instance_id=signal.instance_id,
+                at=signal_at,
+                symbol=signal.symbol,
+                side=signal.side,
+                quantity=signal.quantity,
+                price=signal.price,
+                reason=signal.reason,
+                outcome="blocked",
+                message="Order submission prepared; broker outcome pending",
+                broker=signal.broker,
+                timings=intent_timings,
+            )
+            s.add(intent)
+            await s.flush()
+            intent_id = intent.id
+
+        # Only identity and merge-only recovery fields cross back to the live object. Outcome,
+        # message and order id are owned by the broker path and cannot be clobbered by this task.
+        signal.id = intent_id
+        signal.timings = dict(signal.timings or {}) | durable_timings
 
     async def _reconcile_broker_state(
         self, config: StrategyInstance, service: BrokerService,
@@ -4503,10 +5129,133 @@ class StrategyRunner:
         inst.strategy_state = checkpoint
         inst.config.strategy_state = checkpoint
 
+    def _schedule_signal_record(
+        self,
+        signal: StrategySignal,
+        account_id: int,
+        intent_persisted: asyncio.Future[None],
+        durability_complete: asyncio.Future[None] | None,
+        durability_key: tuple[int, str],
+    ) -> None:
+        """Finalize a dispatch-first signal without blocking its strategy worker."""
+
+        async def persist() -> None:
+            await intent_persisted
+            attempt = 0
+            while True:
+                try:
+                    await self._record(signal, account_id)
+                    if signal.outcome == "rejected" and signal.order_id is None:
+                        # OrderError is a definite broker refusal. In dispatch-first mode its
+                        # deferred intent task may already have started, but there is no order or
+                        # fill to prove. Release only this no-send tail after the rejection itself
+                        # is durable; an ambiguous/blocked no-id outcome remains fail-closed.
+                        client_id = str(
+                            (signal.timings or {}).get("unknown_client_order_id") or ""
+                        )
+                        unbound = self._unbound_submission_ids.get(durability_key)
+                        if unbound is not None:
+                            unbound.pop(client_id, None)
+                            if not unbound:
+                                self._unbound_submission_ids.pop(durability_key, None)
+                        if (
+                            durability_complete is not None
+                            and not durability_complete.done()
+                        ):
+                            durability_complete.set_result(None)
+                        if (
+                            durability_complete is not None
+                            and self._intent_persistence_tails.get(durability_key)
+                            is durability_complete
+                        ):
+                            self._intent_persistence_tails.pop(durability_key, None)
+                        return
+                    if signal.outcome == "blocked" and signal.order_id is None:
+                        # A lost acknowledgement has a durable client-id root but is not yet
+                        # linked to its broker order/fills. Keep the per-symbol tail closed until
+                        # _finalize_unknown_submission supplies that proof.
+                        return
+                    client_id = str(
+                        (signal.timings or {}).get("unknown_client_order_id") or ""
+                    )
+                    if signal.order_id is not None:
+                        self._register_submission_durability_proof(
+                            account_id=account_id,
+                            order_id=signal.order_id,
+                            client_order_id=client_id,
+                            durability_key=durability_key,
+                            durability_complete=durability_complete,
+                            instance_id=signal.instance_id,
+                        )
+                    return
+                except asyncio.CancelledError:
+                    if (
+                        durability_complete is not None
+                        and not durability_complete.done()
+                    ):
+                        durability_complete.cancel()
+                    raise
+                except Exception:
+                    attempt += 1
+                    if attempt in {1, 20, 60} or attempt % 120 == 0:
+                        log.exception(
+                            "Retrying final signal persistence for dispatched client id %s "
+                            "(attempt %d)",
+                            (signal.timings or {}).get("unknown_client_order_id"),
+                            attempt,
+                        )
+                    await asyncio.sleep(min(0.05 * 2 ** min(attempt - 1, 6), 5.0))
+
+        task = asyncio.create_task(
+            persist(),
+            name=(
+                f"strategy-signal-{signal.instance_id}-"
+                f"{(signal.timings or {}).get('unknown_client_order_id', 'pending')}"
+            ),
+        )
+        self._signal_record_tasks.add(task)
+
+        def finished(done: asyncio.Task) -> None:
+            self._signal_record_tasks.discard(done)
+            if not done.cancelled():
+                try:
+                    done.result()
+                except Exception:
+                    log.exception(
+                        "Background strategy signal persistence stopped unexpectedly",
+                    )
+
+        task.add_done_callback(finished)
+
     async def _record(self, signal: StrategySignal, account_id: int) -> None:
         pre_persisted = signal.id is not None
         async with db.session() as s, s.begin():
-            s.add(signal)
+            if signal.id is None:
+                s.add(signal)
+            else:
+                updated = await s.scalar(
+                    update(StrategySignal)
+                    .where(StrategySignal.id == signal.id)
+                    .values(
+                        instance_id=signal.instance_id,
+                        at=signal.at,
+                        symbol=signal.symbol,
+                        side=signal.side,
+                        quantity=signal.quantity,
+                        price=signal.price,
+                        reason=signal.reason,
+                        outcome=signal.outcome,
+                        message=signal.message,
+                        broker=signal.broker,
+                        order_id=signal.order_id,
+                        timings=signal.timings,
+                    )
+                    .returning(StrategySignal.id)
+                )
+                if updated is None:
+                    raise RuntimeError(
+                        f"Prepared strategy signal {signal.id} disappeared before finalization"
+                    )
         if pre_persisted or (signal.timings or {}).get("unknown_client_order_id"):
             await self._refresh_durable_unknown_symbols()
         await self.accounts.publish(account_id, {"type": "strategy_signal", "signal": signal_dict(signal)})

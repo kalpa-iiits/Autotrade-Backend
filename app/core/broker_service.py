@@ -81,6 +81,10 @@ class BrokerService:
         self._watchers: list[Callable[[], set[str]]] = []
         # client order id -> the placement in progress, so a concurrent retry joins it.
         self._placing: dict[str, asyncio.Future[Order]] = {}
+        # Dispatch-first persistence is deliberately not on the broker-response critical path.
+        # Retain and observe every task so caller cancellation cannot abandon it and a later
+        # exception is never reported merely as an un-retrieved background-task failure.
+        self._deferred_prepared_tasks: set[asyncio.Future[None]] = set()
         # Client order ids whose placement failed without an answer: it may have gone through.
         self._unknown_outcome: set[str] = set()
         self._orders_limit = RateLimiter(
@@ -275,43 +279,138 @@ class BrokerService:
         priority: bool = False,
         on_prepared: Callable[[PlaceOrder], Awaitable[None] | None] | None = None,
         submit_before: datetime | None = None,
+        dispatch_first: bool = False,
+        on_cancelled_result: Callable[[asyncio.Future[Order]], None] | None = None,
     ) -> Order:
         """Place an order at most once per client order id (one is made up if missing).
         Placing again with the same id, also while the first call is still running, returns
         that order instead of sending a second one. Every order placement goes through here.
         If ``submit_before`` is set, reject an expired request after waiting for rate capacity.
 
-        ``on_prepared`` runs for a new, generated client order id before the physical request
-        starts. It may be async so StrategyRunner can durably record the id/intent before any
-        bytes are sent, while also registering in-memory ownership for a WebSocket update that
-        beats the HTTP acknowledgement. Explicit ids are recovery calls and keep their existing
-        ownership record instead of invoking this callback again.
+        ``on_prepared`` runs synchronously for a new, generated client order id before the
+        physical request starts, so StrategyRunner can register in-memory ownership for a
+        WebSocket update that beats the HTTP acknowledgement. By default an awaitable returned
+        by that callback is completed before the request starts, preserving durable-before-send
+        behavior. With ``dispatch_first=True``, the cold awaitable is instead started only after
+        rate limiting/cutoff checks and after the broker coroutine has reached its first
+        suspension point. This gives the physical request execution priority without losing the
+        callback's synchronous ownership registration. Its completion does not delay the broker
+        result, but it remains retained and observed in the background. Explicit ids are recovery
+        calls and keep their existing ownership record instead of invoking this callback again.
         """
         broker = self.require()
         generated = req.client_order_id is None
         if generated:
             req = req.model_copy(update={"client_order_id": new_client_order_id()})
         cid = req.client_order_id
+        deferred_prepared: Awaitable[None] | None = None
         # Only a brand-new generated id represents a physical first submission.  Explicit ids
         # are retries/recovery calls; invoking the hot-path callback for those could replace the
         # runner's original ownership record while it is reconciling an uncertain outcome.
         if generated and on_prepared is not None:
             prepared = on_prepared(req)
             if inspect.isawaitable(prepared):
-                await prepared
+                if dispatch_first:
+                    deferred_prepared = prepared
+                else:
+                    await prepared
         task = self._placing.get(cid)
         if task is None:
             # A locally generated id cannot already be in the ledger. Avoid a database round
             # trip on the latency-critical first attempt; explicit ids still take the durable
             # de-duplication path because callers may be retrying an earlier request.
-            task = asyncio.ensure_future(self._place_once(
-                broker, req, check_history=not generated, priority=priority,
-                submit_before=submit_before,
-            ))
+            if deferred_prepared is None:
+                task = asyncio.ensure_future(self._place_once(
+                    broker, req, check_history=not generated, priority=priority,
+                    submit_before=submit_before,
+                ))
+            else:
+                dispatch_started = asyncio.get_running_loop().create_future()
+                placement = asyncio.ensure_future(self._place_once(
+                    broker, req, check_history=not generated, priority=priority,
+                    submit_before=submit_before, dispatch_started=dispatch_started,
+                ))
+                placement.add_done_callback(
+                    lambda _: (
+                        dispatch_started.set_result(False)
+                        if not dispatch_started.done() else None
+                    )
+                )
+                task = asyncio.ensure_future(self._complete_dispatch_first(
+                    placement, dispatch_started, deferred_prepared,
+                ))
             self._placing[cid] = task
-            task.add_done_callback(lambda _: self._placing.pop(cid, None))
+
+            def placement_finished(done: asyncio.Future[Order]) -> None:
+                self._placing.pop(cid, None)
+                # A shielded placement can outlive its caller. Observe every final exception;
+                # StrategyRunner may additionally attach a result handler when its caller was
+                # cancelled, but retrieving it here is harmless and avoids orphan-task warnings.
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(placement_finished)
+        elif deferred_prepared is not None:
+            # Generated ids are unique in normal operation. If an injected/custom generator
+            # collides with an in-flight id, the existing placement owns it and this callback
+            # must not be leaked or run against the wrong request.
+            self._discard_deferred_prepared(deferred_prepared)
         # Shielded: a caller that goes away (closed request) doesn't abandon a half-sent order.
-        return await asyncio.shield(task)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if on_cancelled_result is not None:
+                # Preserve the exact task, even if it completed in the same loop turn. Its final
+                # success/definite rejection must reach the in-memory owner after the caller is
+                # gone; only ambiguous transport failures remain unknown.
+                task.add_done_callback(on_cancelled_result)
+            raise
+
+    @staticmethod
+    def _discard_deferred_prepared(prepared: Awaitable[None]) -> None:
+        """Dispose of a cold deferred callback which will never be started."""
+        if inspect.iscoroutine(prepared):
+            prepared.close()
+        elif isinstance(prepared, asyncio.Future) and not prepared.done():
+            prepared.cancel()
+
+    async def _complete_dispatch_first(
+        self,
+        placement: asyncio.Future[Order],
+        dispatch_started: asyncio.Future[bool],
+        prepared: Awaitable[None],
+    ) -> Order:
+        """Run deferred preparation only after a physical broker attempt has begun.
+
+        ``_place_once`` resolves the signal immediately before directly awaiting the broker
+        coroutine. That direct await advances the broker coroutine to its first suspension before
+        this coordinator can resume, so persistence cannot take execution priority over the
+        request. The deferred work is retained and observed independently: it cannot delay the
+        broker result, and cancelling the caller cannot abandon either operation.
+        """
+        dispatched = await dispatch_started
+        if not dispatched:
+            self._discard_deferred_prepared(prepared)
+            return await asyncio.shield(placement)
+
+        prepared_task = asyncio.ensure_future(prepared)
+        self._deferred_prepared_tasks.add(prepared_task)
+
+        def prepared_finished(done: asyncio.Future[None]) -> None:
+            self._deferred_prepared_tasks.discard(done)
+            try:
+                done.result()
+            except asyncio.CancelledError:
+                log.warning("Post-dispatch preparation was cancelled")
+            except Exception:
+                log.exception("Post-dispatch preparation failed")
+
+        prepared_task.add_done_callback(prepared_finished)
+        # A broker implementation may return or reject without ever yielding. Give the newly
+        # scheduled persistence coroutine one turn so ownership work has actually begun before
+        # exposing that immediate result to the caller; do not wait for the work to finish.
+        await asyncio.sleep(0)
+        return await asyncio.shield(placement)
 
     async def place_orders(self, requests: list[PlaceOrder]) -> list[Order]:
         """Place a related basket with per-leg idempotency and rate accounting."""
@@ -360,6 +459,7 @@ class BrokerService:
     async def _place_once(
         self, broker: Broker, req: PlaceOrder, *, check_history: bool = True,
         priority: bool = False, submit_before: datetime | None = None,
+        dispatch_started: asyncio.Future[bool] | None = None,
     ) -> Order:
         cid = req.client_order_id
         # Already placed: the trade ledger recorded it when the broker reported it.
@@ -373,7 +473,14 @@ class BrokerService:
                 return found
         await self._orders_limit.acquire(priority=priority)
         if submit_before is not None and utcnow() >= submit_before:
+            if dispatch_started is not None and not dispatch_started.done():
+                dispatch_started.set_result(False)
             raise OrderError("Order submission cutoff reached")
+        if dispatch_started is not None and not dispatch_started.done():
+            # No await occurs between this signal and the direct broker await below. The broker
+            # coroutine therefore runs until its first suspension before the coordinator starts
+            # the deferred persistence callback.
+            dispatch_started.set_result(True)
         try:
             order = await broker.place_order(req)
         except OrderError:

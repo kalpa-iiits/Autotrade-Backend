@@ -1343,6 +1343,7 @@ def test_late_socket_fill_resolves_unknown_submission_without_resending(options,
     quiet, inst = options()
     runner = quiet.app.state.strategy_runner
     running = runner.running[inst["id"]]
+    running.strategy.low_latency_order_submission = True
     service = runtime(quiet).service
     broker = service.broker
     placements = []
@@ -1370,6 +1371,7 @@ def test_late_socket_fill_resolves_unknown_submission_without_resending(options,
     assert running.strategy.ctx.order_pending
     assert client_order_id in service._unknown_outcome
     assert first["timings"]["submission_strategy_state"] == recovery_state
+    assert first["timings"]["submission_dispatch_first"] is True
     assert running.recoverable_strategy_state is not None
     assert running.recoverable_strategy_state.client_order_id == client_order_id
     recovery_state["stop"] = 0.0
@@ -1570,10 +1572,480 @@ def test_client_order_intent_is_durable_before_physical_send(options, monkeypatc
     ))
 
 
+def test_low_latency_entry_dispatches_before_intent_persistence_and_owns_fast_fill(
+    options, monkeypatch,
+):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    broker = runtime(quiet).service.broker
+    running.strategy.low_latency_order_submission = True
+    recovery_state = {"strategy": "latency-test", "entry": 123.45, "stop": 120.0}
+    monkeypatch.setattr(
+        running.strategy,
+        "submission_recovery_state",
+        lambda: recovery_state,
+    )
+
+    broker_started = asyncio.Event()
+    persistence_started = asyncio.Event()
+    release_persistence = asyncio.Event()
+    release_broker = asyncio.Event()
+    risk_processed = asyncio.Event()
+    events = []
+    original_persist = runner._persist_submission_intent
+
+    async def observe_recovered_risk(now):
+        assert running.position == 1
+        assert running.strategy.ctx.recoverable_strategy_state["stop"] == 120.0
+        risk_processed.set()
+
+    monkeypatch.setattr(running.strategy, "on_clock", observe_recovered_risk)
+
+    async def delayed_persist(*args, **kwargs):
+        events.append("persistence")
+        assert broker_started.is_set(), "database work ran before broker dispatch"
+        assert kwargs["after_dispatch"] is True
+        persistence_started.set()
+        await release_persistence.wait()
+        await original_persist(*args, **kwargs)
+
+    async def fill_before_rest_ack(req):
+        events.append("broker")
+        broker_started.set()
+        key = (ACCOUNT, req.client_order_id)
+        assert key in runner._pending_submissions
+        assert running.recoverable_strategy_state is not None
+        assert running.recoverable_strategy_state.client_order_id == req.client_order_id
+        assert running.recoverable_strategy_state.state["stop"] == 120.0
+        filled = Order(
+            id="dispatch-first-fast-fill",
+            client_order_id=req.client_order_id,
+            symbol=OPT,
+            side=Side.BUY,
+            quantity=1,
+            order_type=OrderType.LIMIT,
+            limit_price=201.0,
+            status=OrderStatus.FILLED,
+            filled_quantity=1,
+            filled_price=200.0,
+        )
+        await runner.on_order(ACCOUNT, filled)
+        # Match production listener ordering: the strategy owns the fill first, then the ledger
+        # records it. Persistence must subtract this exact client-id fill from its later snapshot.
+        await runtime(quiet).ledger.on_order(filled)
+        assert running.position == 1
+        assert running.entry_order_id == filled.id
+        assert running.strategy.ctx.recoverable_strategy_state["stop"] == 120.0
+        await release_broker.wait()
+        # Exercise the real FYERS race where the older REST OPEN follows the socket fill.
+        return filled.model_copy(update={
+            "status": OrderStatus.OPEN,
+            "filled_quantity": 0,
+            "filled_price": None,
+        })
+
+    monkeypatch.setattr(runner, "_persist_submission_intent", delayed_persist)
+    monkeypatch.setattr(broker, "place_order", fill_before_rest_ack)
+
+    async def place():
+        task = asyncio.create_task(
+            runner.request(
+                running, Side.BUY, 1, "latency-first entry", symbol=OPT,
+            )
+        )
+        await asyncio.wait_for(broker_started.wait(), 1)
+        await asyncio.wait_for(persistence_started.wait(), 1)
+        assert events[:2] == ["broker", "persistence"]
+        assert not task.done()
+        release_broker.set()
+        signal = await asyncio.wait_for(task, 1)
+        await asyncio.wait_for(risk_processed.wait(), 1)
+        assert not release_persistence.is_set()
+        release_persistence.set()
+        await runner.drain()
+        return signal
+
+    signal = run(quiet, place)
+
+    assert signal.outcome == "placed"
+    assert signal.order_id == "dispatch-first-fast-fill"
+    assert running.position == 1
+    assert not running.pending_order_ids
+    assert signal.timings["submission_strategy_state"]["stop"] == 120.0
+    assert signal.timings["submission_dispatch_first"] is True
+    assert signal.timings["submission_baseline_rebased_after_dispatch"] is True
+    assert signal.timings["submission_account_position_before"] == 0
+    assert signal.timings["submission_strategy_signed_fills_before"] == 0
+
+
+def test_low_latency_post_dispatch_persistence_failure_keeps_fill_owned(
+    options, monkeypatch,
+):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    broker = runtime(quiet).service.broker
+    running.strategy.low_latency_order_submission = True
+    monkeypatch.setattr(
+        running.strategy,
+        "submission_recovery_state",
+        lambda: {"strategy": "latency-test", "entry": 123.45, "stop": 120.0},
+    )
+    placements = []
+    attempts = 0
+    original_persist = runner._persist_submission_intent
+
+    async def unavailable_database(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("temporary intent database failure")
+        await original_persist(*args, **kwargs)
+
+    async def fill(req):
+        placements.append(req.client_order_id)
+        filled = Order(
+            id="dispatch-first-persistence-failure",
+            client_order_id=req.client_order_id,
+            symbol=OPT,
+            side=Side.BUY,
+            quantity=1,
+            order_type=OrderType.LIMIT,
+            limit_price=201.0,
+            status=OrderStatus.FILLED,
+            filled_quantity=1,
+            filled_price=200.0,
+        )
+        await runner.on_order(ACCOUNT, filled)
+        await runtime(quiet).ledger.on_order(filled)
+        return filled
+
+    monkeypatch.setattr(runner, "_persist_submission_intent", unavailable_database)
+    monkeypatch.setattr(broker, "place_order", fill)
+
+    signal = run(
+        quiet,
+        runner.request,
+        running,
+        Side.BUY,
+        1,
+        "latency-first persistence failure",
+        OPT,
+    )
+    run(quiet, runner.drain)
+
+    assert placements == [signal.timings["unknown_client_order_id"]]
+    assert attempts == 2
+    assert signal.outcome == "placed"
+    assert signal.order_id == "dispatch-first-persistence-failure"
+    assert running.position == 1
+    assert running.recoverable_strategy_state is not None
+    assert running.recoverable_strategy_state.state["stop"] == 120.0
+    assert signal.timings["submission_strategy_state"]["stop"] == 120.0
+    assert signal.timings["submission_dispatch_first"] is True
+    assert not runner._pending_submissions
+
+
+def test_low_latency_intent_retry_reuses_ambiguously_committed_row(options, monkeypatch):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    broker = runtime(quiet).service.broker
+    running.strategy.low_latency_order_submission = True
+    monkeypatch.setattr(
+        running.strategy,
+        "submission_recovery_state",
+        lambda: {"strategy": "latency-test", "entry": 123.45, "stop": 120.0},
+    )
+    original_persist = runner._persist_submission_intent
+    attempts = 0
+
+    async def commit_then_lose_ack(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        await original_persist(*args, **kwargs)
+        if attempts == 1:
+            # Model an ambiguous COMMIT acknowledgement: the row exists, but the caller does
+            # not know that and retries without the assigned in-process identity.
+            args[0].id = None
+            raise ConnectionError("database COMMIT acknowledgement lost")
+
+    async def fill(req):
+        filled = Order(
+            id="dispatch-first-ambiguous-commit",
+            client_order_id=req.client_order_id,
+            symbol=OPT,
+            side=Side.BUY,
+            quantity=1,
+            order_type=OrderType.LIMIT,
+            limit_price=201.0,
+            status=OrderStatus.FILLED,
+            filled_quantity=1,
+            filled_price=200.0,
+        )
+        await runner.on_order(ACCOUNT, filled)
+        await runtime(quiet).ledger.on_order(filled)
+        return filled
+
+    monkeypatch.setattr(runner, "_persist_submission_intent", commit_then_lose_ack)
+    monkeypatch.setattr(broker, "place_order", fill)
+
+    signal = run(
+        quiet,
+        runner.request,
+        running,
+        Side.BUY,
+        1,
+        "ambiguous intent commit",
+        OPT,
+    )
+    run(quiet, runner.drain)
+
+    client_id = signal.timings["unknown_client_order_id"]
+    matching = [
+        row for row in signals(quiet, inst["id"])
+        if row["timings"].get("unknown_client_order_id") == client_id
+    ]
+    assert attempts == 2
+    assert len(matching) == 1
+    assert matching[0]["outcome"] == "placed"
+    assert matching[0]["order_id"] == "dispatch-first-ambiguous-commit"
+
+
+def test_low_latency_protective_exit_dispatches_before_persistence(options, monkeypatch):
+    quiet, inst = options()
+    SCRIPT.append(("buy", None, "seed position", OPT))
+    tick(quiet)
+
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    broker = runtime(quiet).service.broker
+    running.strategy.low_latency_order_submission = True
+    broker_started = asyncio.Event()
+    persistence_started = asyncio.Event()
+    release_persistence = asyncio.Event()
+    original_persist = runner._persist_submission_intent
+
+    async def delayed_persist(*args, **kwargs):
+        assert kwargs["after_dispatch"] is True
+        assert kwargs["closing"] is True
+        assert broker_started.is_set()
+        persistence_started.set()
+        await release_persistence.wait()
+        await original_persist(*args, **kwargs)
+
+    async def fill_exit(req):
+        broker_started.set()
+        filled = Order(
+            id="dispatch-first-protective-exit",
+            client_order_id=req.client_order_id,
+            symbol=OPT,
+            side=Side.SELL,
+            quantity=1,
+            order_type=OrderType.LIMIT,
+            limit_price=198.0,
+            status=OrderStatus.FILLED,
+            filled_quantity=1,
+            filled_price=199.0,
+        )
+        await runner.on_order(ACCOUNT, filled)
+        await runtime(quiet).ledger.on_order(filled)
+        return filled
+
+    monkeypatch.setattr(runner, "_persist_submission_intent", delayed_persist)
+    monkeypatch.setattr(broker, "place_order", fill_exit)
+
+    async def exit_position():
+        task = asyncio.create_task(
+            runner.request(
+                running, Side.SELL, 1, "protective stop", symbol=OPT,
+            )
+        )
+        await asyncio.wait_for(broker_started.wait(), 1)
+        await asyncio.wait_for(persistence_started.wait(), 1)
+        signal = await asyncio.wait_for(task, 1)
+        assert running.position == 0
+        assert not release_persistence.is_set()
+        release_persistence.set()
+        await runner.drain()
+        return signal
+
+    signal = run(quiet, exit_position)
+
+    assert signal.outcome == "placed"
+    assert signal.order_id == "dispatch-first-protective-exit"
+    assert signal.timings["submission_dispatch_first"] is True
+    assert signal.timings["submission_closing"] is True
+    assert signal.timings["submission_account_position_before"] == 1
+    assert "submission_strategy_state" not in signal.timings
+
+
+def test_low_latency_same_symbol_baselines_follow_submission_order(options, monkeypatch):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    broker = runtime(quiet).service.broker
+    running.strategy.low_latency_order_submission = True
+    first_persistence_started = asyncio.Event()
+    release_first_persistence = asyncio.Event()
+    persistence_sides = []
+    original_persist = runner._persist_submission_intent
+
+    async def ordered_persist(signal, *args, **kwargs):
+        persistence_sides.append(signal.side)
+        if len(persistence_sides) == 1:
+            first_persistence_started.set()
+            await release_first_persistence.wait()
+        await original_persist(signal, *args, **kwargs)
+
+    order_number = 0
+    broker_fills = []
+
+    async def immediate_fill(req):
+        nonlocal order_number
+        order_number += 1
+        filled = Order(
+            id=f"ordered-background-fill-{order_number}",
+            client_order_id=req.client_order_id,
+            symbol=OPT,
+            side=req.side,
+            quantity=1,
+            order_type=OrderType.LIMIT,
+            limit_price=201.0 if req.side == Side.BUY else 198.0,
+            status=OrderStatus.FILLED,
+            filled_quantity=1,
+            filled_price=200.0,
+        )
+        await runner.on_order(ACCOUNT, filled)
+        broker_fills.append(filled)
+        return filled
+
+    monkeypatch.setattr(runner, "_persist_submission_intent", ordered_persist)
+    monkeypatch.setattr(broker, "place_order", immediate_fill)
+
+    async def place_entry_then_exit():
+        entry = asyncio.create_task(
+            runner.request(running, Side.BUY, 1, "ordered entry", symbol=OPT)
+        )
+        await asyncio.wait_for(first_persistence_started.wait(), 1)
+        entry_signal = await asyncio.wait_for(entry, 1)
+        assert running.position == 1
+
+        exit_signal = await asyncio.wait_for(
+            runner.request(running, Side.SELL, 1, "ordered exit", symbol=OPT),
+            1,
+        )
+        assert running.position == 0
+        await asyncio.sleep(0.05)
+        assert persistence_sides == [Side.BUY.value]
+
+        new_risk = await runner.request(
+            running, Side.BUY, 1, "new risk before entry ledger proof", symbol=OPT,
+        )
+        assert new_risk.outcome == "blocked"
+        assert "still being reconciled" in (new_risk.message or "")
+        assert len(broker_fills) == 2
+
+        release_first_persistence.set()
+        for _ in range(100):
+            if (ACCOUNT, broker_fills[0].id) in runner._durability_proof_by_order:
+                break
+            await asyncio.sleep(0.01)
+        assert (ACCOUNT, broker_fills[0].id) in runner._durability_proof_by_order
+
+        # StrategyRunner has linked the signal, but the deferred TradeLedger listener has not
+        # committed the order/fill yet. The exit was already sent; only its background baseline
+        # persistence remains ordered behind this exact ledger proof.
+        assert persistence_sides == [Side.BUY.value]
+        await runtime(quiet).ledger.on_order(broker_fills[0])
+        for _ in range(100):
+            if persistence_sides == [Side.BUY.value, Side.SELL.value]:
+                break
+            await asyncio.sleep(0.01)
+        assert persistence_sides == [Side.BUY.value, Side.SELL.value]
+        await runtime(quiet).ledger.on_order(broker_fills[1])
+        await runner.drain()
+        for _ in range(100):
+            if not runner._intent_persistence_tails:
+                break
+            await asyncio.sleep(0.01)
+        return entry_signal, exit_signal, new_risk
+
+    entry_signal, exit_signal, new_risk = run(quiet, place_entry_then_exit)
+
+    assert persistence_sides == [Side.BUY.value, Side.SELL.value]
+    assert entry_signal.timings["submission_account_position_before"] == 0
+    assert entry_signal.timings["submission_strategy_signed_fills_before"] == 0
+    assert exit_signal.timings["submission_account_position_before"] == 1
+    assert exit_signal.timings["submission_strategy_signed_fills_before"] == 1
+    assert new_risk.order_id is None
+    assert not runner._intent_persistence_tails
+    assert not runner._unbound_submission_ids
+
+
+def test_low_latency_definite_rejection_releases_durability_tail(options, monkeypatch):
+    from app.brokers import OrderError
+
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    running.strategy.low_latency_order_submission = True
+    broker = runtime(quiet).service.broker
+    original_place = broker.place_order
+    attempts = 0
+
+    async def reject_once_after_dispatch(req):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            # Yield once so BrokerService has crossed its dispatch boundary and started the
+            # deferred persistence callback before the broker gives a definite refusal.
+            await asyncio.sleep(0)
+            raise OrderError("definite broker refusal")
+        return await original_place(req)
+
+    monkeypatch.setattr(broker, "place_order", reject_once_after_dispatch)
+
+    async def reject_then_place():
+        rejected = await runner.request(
+            running, Side.BUY, 1, "rejected first attempt", symbol=OPT,
+        )
+        await runner.drain()
+        for _ in range(100):
+            if (
+                not runner._intent_persistence_tails
+                and not runner._unbound_submission_ids
+            ):
+                break
+            await asyncio.sleep(0.01)
+        assert not runner._intent_persistence_tails
+        assert not runner._unbound_submission_ids
+
+        placed = await runner.request(
+            running, Side.BUY, 1, "second attempt", symbol=OPT,
+        )
+        await runner.drain()
+        return rejected, placed
+
+    rejected, placed = run(quiet, reject_then_place)
+
+    assert rejected.outcome == "rejected"
+    assert rejected.order_id is None
+    assert placed.outcome == "placed"
+    assert attempts == 2
+
+
 def test_cancelled_placement_caller_still_owns_late_shielded_broker_result(options, monkeypatch):
     quiet, inst = options()
     runner = quiet.app.state.strategy_runner
     running = runner.running[inst["id"]]
+    running.strategy.low_latency_order_submission = True
+    monkeypatch.setattr(
+        running.strategy,
+        "submission_recovery_state",
+        lambda: {"strategy": "latency-test", "entry": 123.45, "stop": 120.0},
+    )
     broker = runtime(quiet).service.broker
     started = asyncio.Event()
     release = asyncio.Event()
@@ -1596,6 +2068,7 @@ def test_cancelled_placement_caller_still_owns_late_shielded_broker_result(optio
             filled_price=200.0,
         )
         await runner.on_order(ACCOUNT, filled)
+        await runtime(quiet).ledger.on_order(filled)
         return filled
 
     monkeypatch.setattr(broker, "place_order", delayed_fill)
@@ -1624,6 +2097,234 @@ def test_cancelled_placement_caller_still_owns_late_shielded_broker_result(optio
     assert not running.unknown_submission_ids
     assert running.position == 1
     assert running.filled == {"shielded-fill-after-caller-cancel": 1}
+    assert running.recoverable_strategy_state is not None
+    assert running.recoverable_strategy_state.state["stop"] == 120.0
+    assert not runner._intent_persistence_by_signal
+    assert not runner._durability_by_signal
+    assert not runner._submission_persistence_tasks
+
+
+def test_cancelled_dispatch_first_cutoff_releases_unknown_owner(options, monkeypatch):
+    from app.brokers.base import Depth
+    from app.core import broker_service as broker_service_module
+    from app.strategies.base import OptionEntryLimits
+
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    running.strategy.low_latency_order_submission = True
+    service = runtime(quiet).service
+    broker = service.broker
+    rate_waiting = asyncio.Event()
+    release_rate = asyncio.Event()
+    broker_calls = []
+    submit_before = datetime.now(timezone.utc) + timedelta(minutes=1)
+
+    async def delayed_capacity(*, priority=False):
+        rate_waiting.set()
+        await release_rate.wait()
+
+    async def must_not_reach_broker(req):
+        broker_calls.append(req)
+        raise AssertionError("expired cancelled request reached broker")
+
+    async def fresh_depth(symbol, *, stream_max_age=None):
+        return Depth(bid=199.0, ask=200.0, source="test", age_ms=0.0)
+
+    monkeypatch.setattr(service._orders_limit, "acquire", delayed_capacity)
+    monkeypatch.setattr(broker, "get_depth", fresh_depth)
+    monkeypatch.setattr(broker, "place_order", must_not_reach_broker)
+
+    async def cancel_before_cutoff():
+        caller = asyncio.create_task(runner.request(
+            running,
+            Side.BUY,
+            1,
+            "cancelled while rate-limited",
+            symbol=OPT,
+            option_entry_limits=OptionEntryLimits(
+                max_quote_age_ms=1000,
+                max_spread_pct=100,
+                submit_before=submit_before,
+            ),
+        ))
+        await asyncio.wait_for(rate_waiting.wait(), 1)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert running.unknown_submission_ids
+        assert runner._pending_submissions
+
+        monkeypatch.setattr(
+            broker_service_module,
+            "utcnow",
+            lambda: submit_before + timedelta(seconds=1),
+        )
+        release_rate.set()
+        for _ in range(100):
+            if (
+                not running.unknown_submission_ids
+                and not runner._pending_submissions
+                and not runner._unbound_submission_ids
+                and not runner._intent_persistence_tails
+            ):
+                break
+            await asyncio.sleep(0.01)
+
+    run(quiet, cancel_before_cutoff)
+
+    assert broker_calls == []
+    assert not running.unknown_submission_ids
+    assert not runner._pending_submissions
+    assert not runner._unbound_submission_ids
+    assert not runner._intent_persistence_tails
+
+
+def test_cancelled_dispatch_first_definite_rejection_is_finalized(options, monkeypatch):
+    from app.brokers import OrderError
+
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    running.strategy.low_latency_order_submission = True
+    broker = runtime(quiet).service.broker
+    original_place = broker.place_order
+    broker_started = asyncio.Event()
+    release_broker = asyncio.Event()
+    attempts = 0
+
+    async def reject_cancelled_once(req):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            broker_started.set()
+            await release_broker.wait()
+            raise OrderError("definite rejection after caller cancellation")
+        return await original_place(req)
+
+    monkeypatch.setattr(broker, "place_order", reject_cancelled_once)
+
+    async def cancel_then_retry():
+        caller = asyncio.create_task(runner.request(
+            running, Side.BUY, 1, "cancelled rejected entry", symbol=OPT,
+        ))
+        await asyncio.wait_for(broker_started.wait(), 1)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        pending = next(iter(runner._pending_submissions.values()))
+        rejected_signal = pending.signal
+        assert pending.intent_persistence_task is not None
+        assert pending.submission_unknown is True
+
+        release_broker.set()
+        for _ in range(100):
+            if (
+                rejected_signal.outcome == "rejected"
+                and not runner._pending_submissions
+                and not runner._unbound_submission_ids
+                and not runner._intent_persistence_tails
+            ):
+                break
+            await asyncio.sleep(0.01)
+        assert rejected_signal.outcome == "rejected"
+        assert rejected_signal.order_id is None
+        assert not running.unknown_submission_ids
+        assert not runner._pending_submissions
+        assert not runner._unbound_submission_ids
+        assert not runner._intent_persistence_tails
+
+        placed = await runner.request(
+            running, Side.BUY, 1, "retry after definite rejection", symbol=OPT,
+        )
+        await runner.drain()
+        return rejected_signal, placed
+
+    rejected, placed = run(quiet, cancel_then_retry)
+
+    assert rejected.outcome == "rejected"
+    assert placed.outcome == "placed"
+    assert attempts == 2
+
+
+def test_cancelled_socket_open_then_retained_rest_fill_applies_newer_state(
+    options, monkeypatch,
+):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    running.strategy.low_latency_order_submission = True
+    broker = runtime(quiet).service.broker
+    open_seen = asyncio.Event()
+    release_fill = asyncio.Event()
+    order_id = "cancelled-open-then-rest-fill"
+
+    async def open_then_return_fill(req):
+        opened = Order(
+            id=order_id,
+            client_order_id=req.client_order_id,
+            symbol=req.symbol,
+            side=req.side,
+            quantity=req.quantity,
+            order_type=req.order_type,
+            limit_price=req.limit_price,
+            status=OrderStatus.OPEN,
+            filled_quantity=0,
+        )
+        await runner.on_order(ACCOUNT, opened)
+        await runtime(quiet).ledger.on_order(opened)
+        open_seen.set()
+        await release_fill.wait()
+        filled = opened.model_copy(update={
+            "status": OrderStatus.FILLED,
+            "filled_quantity": req.quantity,
+            "filled_price": 200.0,
+        })
+        # Model a broker REST result that made the durable listener but whose newer fill socket
+        # callback did not reach StrategyRunner. The retained-result handoff must apply it.
+        await runtime(quiet).ledger.on_order(filled)
+        return filled
+
+    monkeypatch.setattr(broker, "place_order", open_then_return_fill)
+
+    async def cancel_between_open_and_fill():
+        caller = asyncio.create_task(runner.request(
+            running, Side.BUY, 1, "cancel between OPEN and REST fill", symbol=OPT,
+        ))
+        await asyncio.wait_for(open_seen.wait(), 1)
+        pending = next(iter(runner._pending_submissions.values()))
+        retained_signal = pending.signal
+        assert pending.latest_order is not None
+        assert pending.latest_order.status == OrderStatus.OPEN
+
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert not runner._pending_submissions
+        assert running.position == 0
+        assert order_id in running.pending_order_ids
+
+        release_fill.set()
+        for _ in range(100):
+            if (
+                running.position == 1
+                and order_id not in running.pending_order_ids
+                and not runner._intent_persistence_tails
+            ):
+                break
+            await asyncio.sleep(0.01)
+        return retained_signal
+
+    signal = run(quiet, cancel_between_open_and_fill)
+
+    assert signal.outcome == "placed"
+    assert signal.order_id == order_id
+    assert running.position == 1
+    assert running.positions == {OPT: 1}
+    assert running.filled == {order_id: 1}
+    assert order_id not in running.pending_order_ids
+    assert not runner._pending_submissions
+    assert not running.unknown_submission_ids
 
 
 def test_manual_stop_cannot_restart_while_submission_is_unknown(options, monkeypatch):
@@ -2358,6 +3059,7 @@ def test_unknown_entry_filled_after_stop_is_contained_exactly_once(options, monk
     quiet, inst = options()
     runner = quiet.app.state.strategy_runner
     running = runner.running[inst["id"]]
+    running.strategy.low_latency_order_submission = True
     service = runtime(quiet).service
     broker = service.broker
     original_place = broker.place_order
@@ -2376,6 +3078,8 @@ def test_unknown_entry_filled_after_stop_is_contained_exactly_once(options, monk
     first = signals(quiet, inst["id"])[0]
     client_order_id = placement_requests[0].client_order_id
     assert first["outcome"] == "blocked"
+    assert first["timings"]["submission_dispatch_first"] is True
+    assert first["timings"]["submission_account_position_before"] == 0
     assert running.position == 0
 
     stopped = quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
@@ -2406,6 +3110,7 @@ def test_unknown_entry_filled_after_stop_is_contained_exactly_once(options, monk
 
     monkeypatch.setattr(broker, "get_positions", socket_leads_positions_once)
     run(quiet, runner.on_order, ACCOUNT, late_fill)
+    run(quiet, runtime(quiet).ledger.on_order, late_fill)
     for _ in range(40):
         if not runner._containment_tasks:
             break
@@ -2603,7 +3308,7 @@ def test_live_containment_lost_ack_then_terminal_partial_retries_residual(
     assert not runner._containment_tasks
 
 
-def test_other_strategy_unknown_gate_blocks_exit_that_could_reverse_account(
+def test_durable_unknown_gate_allows_known_exit_but_still_blocks_new_risk(
         options, monkeypatch):
     quiet, inst = options()
     runner = quiet.app.state.strategy_runner
@@ -2622,17 +3327,17 @@ def test_other_strategy_unknown_gate_blocks_exit_that_could_reverse_account(
     )
     SCRIPT.append(("sell", 1, "protective exit", OPT))
     tick(quiet)
+    placed = signals(quiet, inst["id"])[0]
+    assert placed["reason"] == "protective exit"
+    assert placed["outcome"] == "placed"
+    assert running.positions.get(OPT, 0) == 0
+
+    SCRIPT.append(("buy", 1, "new risk before reconciliation", OPT))
+    tick(quiet)
     blocked = signals(quiet, inst["id"])[0]
-    assert blocked["reason"] == "protective exit"
+    assert blocked["reason"] == "new risk before reconciliation"
     assert blocked["outcome"] == "blocked"
     assert "still being reconciled" in blocked["message"]
-
-    runner._durable_unknown_symbols.clear()
-    SCRIPT.append(("sell", 1, "protective exit after reconciliation", OPT))
-    tick(quiet)
-    placed = signals(quiet, inst["id"])[0]
-    assert placed["reason"] == "protective exit after reconciliation"
-    assert placed["outcome"] == "placed"
 
 
 def test_other_strategy_known_open_order_blocks_same_symbol_submission(options):
@@ -2766,6 +3471,7 @@ def test_reversal_fill_after_stop_restores_preorder_position(options, monkeypatc
     quiet, inst = options(max_position=2, max_order_qty=2)
     runner = quiet.app.state.strategy_runner
     running = runner.running[inst["id"]]
+    running.strategy.low_latency_order_submission = True
     broker = runtime(quiet).service.broker
     original_place = broker.place_order
     reversal_requests = []
@@ -2780,6 +3486,11 @@ def test_reversal_fill_after_stop_restores_preorder_position(options, monkeypatc
     SCRIPT.append(("buy", 1, "baseline long", OPT))
     tick(quiet)
     assert running.position == 1
+    for _ in range(40):
+        if not runner._unbound_submission_ids:
+            break
+        wait(quiet, 0.01)
+    assert not runner._unbound_submission_ids
 
     SCRIPT.append(("sell", 2, "unknown long-to-short reversal", OPT))
     tick(quiet)
@@ -2787,6 +3498,8 @@ def test_reversal_fill_after_stop_restores_preorder_position(options, monkeypatc
     client_order_id = reversal_requests[0].client_order_id
     assert unknown["outcome"] == "blocked"
     assert unknown["timings"]["submission_closing"] is False
+    assert unknown["timings"]["submission_dispatch_first"] is True
+    assert unknown["timings"]["submission_account_position_before"] == 1
 
     stopped = quiet.post(f"/api/strategies/{inst['id']}/stop", headers=AUTH)
     assert stopped.status_code == 200
@@ -2805,9 +3518,11 @@ def test_reversal_fill_after_stop_restores_preorder_position(options, monkeypatc
     )
     broker.orders[reversal_fill.id] = reversal_fill
     run(quiet, runner.on_order, ACCOUNT, reversal_fill)
+    run(quiet, runtime(quiet).ledger.on_order, reversal_fill)
     for _ in range(40):
         if any(
             signal["reason"] == "Contain entry fill received after strategy stop"
+            and signal["outcome"] == "placed"
             for signal in signals(quiet, inst["id"])
         ):
             break

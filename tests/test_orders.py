@@ -1,8 +1,10 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
+from app.brokers import OrderError
 from app.core.broker_service import BrokerService
 from app.core.config import settings
 from app.orders.schemas import Order, PlaceOrder, Side
@@ -210,6 +212,215 @@ def test_fresh_generated_order_id_skips_the_ledger_lookup(client, monkeypatch):
 
     run(client, scenario)
     assert len(broker.placed) == 2
+
+
+def test_dispatch_first_starts_broker_before_deferred_preparation(client):
+    events = []
+    broker_started = asyncio.Event()
+    persistence_started = asyncio.Event()
+    persistence_finished = asyncio.Event()
+    release_broker = asyncio.Event()
+    release_persistence = asyncio.Event()
+
+    class Broker:
+        async def place_order(self, req):
+            events.append("broker_started")
+            broker_started.set()
+            await release_broker.wait()
+            events.append("broker_finished")
+            return Order(
+                client_order_id=req.client_order_id,
+                symbol=req.symbol,
+                side=req.side,
+                quantity=req.quantity,
+                order_type=req.order_type,
+            )
+
+    async def no_broker():
+        raise AssertionError("not used")
+
+    service = BrokerService(settings, no_broker, name="paper", account_id=1)
+    service.broker = Broker()
+
+    def prepared(req):
+        assert req.client_order_id
+        events.append("prepared_in_memory")
+
+        async def persist():
+            events.append("persistence_started")
+            persistence_started.set()
+            await release_persistence.wait()
+            events.append("persistence_finished")
+            persistence_finished.set()
+
+        return persist()
+
+    async def scenario():
+        placement = asyncio.create_task(service.place_order(PlaceOrder(
+            action="place_order", symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=1,
+        ), on_prepared=prepared, dispatch_first=True))
+        await asyncio.wait_for(broker_started.wait(), timeout=1)
+        await asyncio.wait_for(persistence_started.wait(), timeout=1)
+        assert events == [
+            "prepared_in_memory",
+            "broker_started",
+            "persistence_started",
+        ]
+        release_broker.set()
+        order = await asyncio.wait_for(placement, timeout=1)
+        assert order.client_order_id
+        assert not persistence_finished.is_set()
+        assert service._deferred_prepared_tasks
+        release_persistence.set()
+        await asyncio.wait_for(persistence_finished.wait(), timeout=1)
+        await asyncio.sleep(0)
+        assert not service._deferred_prepared_tasks
+
+    run(client, scenario)
+
+
+def test_dispatch_first_cutoff_does_not_start_deferred_preparation(client):
+    events = []
+
+    class Broker:
+        async def place_order(self, req):
+            events.append("broker_started")
+            raise AssertionError("expired order reached broker")
+
+    async def no_broker():
+        raise AssertionError("not used")
+
+    service = BrokerService(settings, no_broker, name="paper", account_id=1)
+    service.broker = Broker()
+
+    def prepared(req):
+        events.append("prepared_in_memory")
+
+        async def persist():
+            events.append("persistence_started")
+
+        return persist()
+
+    async def scenario():
+        with pytest.raises(OrderError, match="cutoff"):
+            await service.place_order(PlaceOrder(
+                action="place_order", symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=1,
+            ), on_prepared=prepared, dispatch_first=True,
+                submit_before=datetime.now(timezone.utc) - timedelta(seconds=1))
+        await asyncio.sleep(0)
+        assert events == ["prepared_in_memory"]
+
+    run(client, scenario)
+
+
+def test_dispatch_first_remains_shielded_after_caller_cancellation(client):
+    events = []
+    broker_started = asyncio.Event()
+    persistence_started = asyncio.Event()
+    persistence_finished = asyncio.Event()
+    release_broker = asyncio.Event()
+    release_persistence = asyncio.Event()
+
+    class Broker:
+        async def place_order(self, req):
+            events.append("broker_started")
+            broker_started.set()
+            await release_broker.wait()
+            events.append("broker_finished")
+            return Order(
+                client_order_id=req.client_order_id,
+                symbol=req.symbol,
+                side=req.side,
+                quantity=req.quantity,
+                order_type=req.order_type,
+            )
+
+    async def no_broker():
+        raise AssertionError("not used")
+
+    service = BrokerService(settings, no_broker, name="paper", account_id=1)
+    service.broker = Broker()
+
+    def prepared(req):
+        events.append("prepared_in_memory")
+
+        async def persist():
+            events.append("persistence_started")
+            persistence_started.set()
+            await release_persistence.wait()
+            events.append("persistence_finished")
+            persistence_finished.set()
+
+        return persist()
+
+    async def scenario():
+        caller = asyncio.create_task(service.place_order(PlaceOrder(
+            action="place_order", symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=1,
+        ), on_prepared=prepared, dispatch_first=True))
+        await asyncio.wait_for(broker_started.wait(), timeout=1)
+        await asyncio.wait_for(persistence_started.wait(), timeout=1)
+        [coordinator] = service._placing.values()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert not coordinator.done()
+        release_broker.set()
+        order = await asyncio.wait_for(coordinator, timeout=1)
+        assert order.client_order_id
+        assert not persistence_finished.is_set()
+        assert service._deferred_prepared_tasks
+        release_persistence.set()
+        await asyncio.wait_for(persistence_finished.wait(), timeout=1)
+        await asyncio.sleep(0)
+        assert not service._deferred_prepared_tasks
+
+    run(client, scenario)
+
+
+def test_dispatch_first_starts_persistence_before_immediate_rejection_returns(client):
+    events = []
+    persistence_started = asyncio.Event()
+    persistence_finished = asyncio.Event()
+    release_persistence = asyncio.Event()
+
+    class Broker:
+        async def place_order(self, req):
+            events.append("broker_rejected")
+            raise OrderError("immediate broker rejection")
+
+    async def no_broker():
+        raise AssertionError("not used")
+
+    service = BrokerService(settings, no_broker, name="paper", account_id=1)
+    service.broker = Broker()
+
+    def prepared(req):
+        events.append("prepared_in_memory")
+
+        async def persist():
+            events.append("persistence_started")
+            persistence_started.set()
+            await release_persistence.wait()
+            persistence_finished.set()
+
+        return persist()
+
+    async def scenario():
+        with pytest.raises(OrderError, match="immediate broker rejection"):
+            await service.place_order(PlaceOrder(
+                action="place_order", symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=1,
+            ), on_prepared=prepared, dispatch_first=True)
+        assert persistence_started.is_set()
+        assert events[:3] == [
+            "prepared_in_memory",
+            "broker_rejected",
+            "persistence_started",
+        ]
+        assert not persistence_finished.is_set()
+        release_persistence.set()
+        await asyncio.wait_for(persistence_finished.wait(), timeout=1)
+
+    run(client, scenario)
 
 
 def test_stop_orders_need_their_prices(client):

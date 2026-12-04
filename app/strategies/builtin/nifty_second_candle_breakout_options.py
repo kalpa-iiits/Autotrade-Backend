@@ -616,6 +616,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
     reconcile_option_positions = True
     resume_pending_option_entries = False
     low_latency_option_pricing = True
+    low_latency_order_submission = True
     clock_interval = 1.0
     backtest_note = (
         "Strategy Tester reproduces the supplied one-minute NIFTY spot rules and reports "
@@ -717,6 +718,9 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self._minute_prices: list[float] = []
         self._minute_scan_index = 0
         self._last_checkpoint: dict | None = None
+        self._checkpoint_pending: dict | None = None
+        self._checkpoint_task: asyncio.Task | None = None
+        self._checkpoint_stopping = False
         self._reference_rows: list[Candle] = []
         self._reference_checked = False
         self._reference_invalid = False
@@ -773,6 +777,14 @@ class NiftySecondCandleBreakoutOptions(Strategy):
     async def on_stop(self) -> None:
         if isinstance(self.ctx, HalfDeltaOptionLegs):
             await self.ctx.stop_option_snapshot_warmup()
+        self._checkpoint_stopping = True
+        task, self._checkpoint_task = self._checkpoint_task, None
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=0.5)
+            except asyncio.TimeoutError:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     async def _contain_uncheckpointed_pending(self) -> None:
         """Keep an orphaned broker order managed while cancelling/flattening it.
@@ -1106,6 +1118,64 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             )
             return False
 
+    def _queue_checkpoint(self, checkpoint: dict | None = None) -> None:
+        """Coalesce the newest checkpoint into a non-blocking, retrying writer."""
+        if self._checkpoint_stopping:
+            return
+        save = getattr(self.ctx, "save_strategy_state", None)
+        if save is None:
+            return
+        checkpoint = checkpoint or self._checkpoint()
+        if checkpoint == self._last_checkpoint:
+            return
+        self._checkpoint_pending = checkpoint
+        if self._checkpoint_task is not None and not self._checkpoint_task.done():
+            return
+
+        async def writer() -> None:
+            attempt = 0
+            while not self._checkpoint_stopping and self._checkpoint_pending is not None:
+                current = self._checkpoint_pending
+                if current == self._last_checkpoint:
+                    if self._checkpoint_pending == current:
+                        self._checkpoint_pending = None
+                    continue
+                try:
+                    await save(current)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    attempt += 1
+                    if attempt in {1, 20, 60} or attempt % 120 == 0:
+                        log.exception(
+                            "Retrying NIFTY second-candle checkpoint (attempt %d)",
+                            attempt,
+                        )
+                        self.ctx.log(
+                            f"checkpoint persistence delayed ({type(error).__name__}); "
+                            "risk management remains active"
+                        )
+                    await asyncio.sleep(min(0.05 * 2 ** min(attempt - 1, 6), 5.0))
+                    continue
+                attempt = 0
+                self._last_checkpoint = current
+                if self._checkpoint_pending == current:
+                    self._checkpoint_pending = None
+
+        task = asyncio.create_task(writer(), name="nifty-second-candle-checkpoint")
+        self._checkpoint_task = task
+
+        def finished(done: asyncio.Task) -> None:
+            if self._checkpoint_task is done:
+                self._checkpoint_task = None
+            if not done.cancelled():
+                try:
+                    done.result()
+                except Exception:
+                    log.exception("NIFTY second-candle checkpoint writer stopped")
+
+        task.add_done_callback(finished)
+
     async def _save_checkpoint(self) -> None:
         save = getattr(self.ctx, "save_strategy_state", None)
         if save is None:
@@ -1113,7 +1183,30 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         checkpoint = self._checkpoint()
         if checkpoint == self._last_checkpoint:
             return
-        await save(checkpoint)
+        exposure = bool(
+            self.ctx.position
+            or self._entry_pending_direction
+            or self._cancel_only
+            or self._exit_reason is not None
+            or getattr(self.ctx, "order_pending", False)
+        )
+        if exposure or (
+            self._checkpoint_task is not None and not self._checkpoint_task.done()
+        ):
+            self._queue_checkpoint(checkpoint)
+            return
+        try:
+            await save(checkpoint)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            log.exception("Could not persist NIFTY second-candle checkpoint; retrying")
+            self.ctx.log(
+                f"checkpoint persistence delayed ({type(error).__name__}); "
+                "risk management remains active"
+            )
+            self._queue_checkpoint(checkpoint)
+            return
         self._last_checkpoint = checkpoint
 
     def _new_day(self, day: date) -> None:
@@ -1471,6 +1564,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         # can recover an accepted option order after a crash; keeping database I/O out of the
         # trigger-to-submit path is more important for this latency-sensitive strategy.
         await self._save_checkpoint()
+        await asyncio.sleep(0)  # start the post-dispatch writer without waiting for its I/O
         # The buffered live ticks establish the armed touch/cross only. Risk is deliberately not
         # evaluated here: once this minute is complete, ``_sync_completed_minutes`` replays its
         # deterministic OHLC path exactly as Strategy Tester does.
@@ -1552,9 +1646,9 @@ class NiftySecondCandleBreakoutOptions(Strategy):
     ) -> None:
         if not self.ctx.position and not self._entry_pending_direction and not self._cancel_only:
             return
-        # Persist the trigger before cancelling an entry limit that is partially filled/open.
-        # For a normal filled position, latch it together with ``exit_sent_at`` immediately
-        # before submission so one durable checkpoint covers the complete exit intent.
+        # Latch in memory before broker work. For this latency-first strategy the cancel/exit is
+        # dispatched before checkpoint I/O; the runner independently persists the exact client-id
+        # intent, while the coalescing checkpoint writer follows in the background.
         latched_now = False
         if self._exit_reason is None:
             self._exit_reason = reason
@@ -1564,16 +1658,25 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             if mark_trace is not None:
                 mark_trace("exit")
         if getattr(self.ctx, "order_pending", False):
-            if latched_now:
-                await self._save_checkpoint()
             if self._entry_pending_direction or self._cancel_only:
                 if self._exit_sent_at is not None and now - self._exit_sent_at < EXIT_RETRY:
                     return
                 self._exit_sent_at = now
-                await self._save_checkpoint()
                 cancel = getattr(self.ctx, "cancel_pending_entry", None)
                 if cancel is not None:
-                    await cancel(self._exit_reason)
+                    try:
+                        await cancel(self._exit_reason)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:
+                        self.ctx.log(
+                            f"entry cancellation failed ({type(error).__name__}); retrying"
+                        )
+                await self._save_checkpoint()
+                await asyncio.sleep(0)
+            elif latched_now:
+                # An exit is already live; only record the newly latched reason.
+                await self._save_checkpoint()
             if getattr(self.ctx, "order_pending", False):
                 return
             # Cancellation completed. Flatten a partial fill immediately instead of sharing
@@ -1597,8 +1700,9 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 await self._save_checkpoint()
             return
         self._exit_sent_at = now
-        await self._save_checkpoint()
         await self.ctx.exit(self._exit_reason, product=Product.INTRADAY)
+        await self._save_checkpoint()
+        await asyncio.sleep(0)  # broker is already live; start checkpoint I/O afterward
 
     async def _retry_exit(self, now: datetime) -> None:
         if (not self.ctx.position and not self._entry_pending_direction
