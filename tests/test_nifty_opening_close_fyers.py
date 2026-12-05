@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -239,6 +240,8 @@ def test_opening_close_pins_one_pair_from_the_reference_for_every_entry(
     empty_client, monkeypatch, opening_close_fyers_session, capture_on_clock, fixed_dispatch_clock,
 ):
     auth, instance_id, broker, _, market_tick, warm_open, _ = opening_close_fyers_session
+    runner = empty_client.app.state.strategy_runner
+    account_id = runner.running[instance_id].account_id
     original_stream = broker.get_stream_depth
     subscribed_call_reads = 0
 
@@ -268,6 +271,10 @@ def test_opening_close_pins_one_pair_from_the_reference_for_every_entry(
         assert broker.option_subscription_batches == [{CE, PE}]
         assert [(order.side, order.symbol) for order in await broker.get_orders()] == [(Side.BUY, CE)]
         await market_tick(at + timedelta(seconds=1), 25_520.0)
+        # These simulated ticks arrive back-to-back. Allow the preceding CE close to
+        # finish its background ledger proof before the next tick asks to buy CE again.
+        if (proof := runner._intent_persistence_tails.get((account_id, CE))) is not None:
+            await asyncio.wait_for(asyncio.shield(proof), timeout=2)
         await market_tick(at + timedelta(seconds=2), 26_130.0)
         assert [(order.side, order.symbol) for order in await broker.get_orders()] == [
             (Side.BUY, CE), (Side.SELL, CE), (Side.BUY, PE), (Side.SELL, PE), (Side.BUY, CE),
