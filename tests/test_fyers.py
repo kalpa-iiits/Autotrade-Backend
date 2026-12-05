@@ -14,7 +14,7 @@ from app.brokers.base import Depth, immediate_order_listener
 from app.brokers.fyers import FyersBroker, parse_option_greeks
 from app.core.config import Settings
 from tests.conftest import AUTH, TOKEN
-from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Side
+from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Product, Side
 
 
 class FakeModel:
@@ -1138,6 +1138,25 @@ def test_ticks_subscriptions_and_account_data():
         positions = await broker.get_positions()
         assert [(p.symbol, p.quantity) for p in positions] == [("NSE:SBIN-EQ", 10)]
         assert (await broker.get_funds())["cash"] == 42000.0
+
+    asyncio.run(run())
+
+
+def test_position_quantity_checks_the_exact_fyers_product_bucket():
+    async def run():
+        broker, model = make_broker()
+        symbol = "NSE:NIFTY26D0825000CE"
+        rows = [
+            {"symbol": symbol, "productType": "MARGIN", "netQty": 130},
+            {"symbol": symbol, "productType": "INTRADAY", "netQty": 65},
+        ]
+        model.positions = lambda: {"s": "ok", "netPositions": rows}
+        assert await broker.get_position_quantity(symbol, Product.INTRADAY) == 65
+        rows.pop()
+        assert await broker.get_position_quantity(symbol, Product.INTRADAY) == 0
+        rows.extend([{"symbol": symbol, "productType": "INTRADAY", "netQty": 65}] * 2)
+        with pytest.raises(OrderError, match="Ambiguous FYERS INTRADAY position"):
+            await broker.get_position_quantity(symbol, Product.INTRADAY)
 
     asyncio.run(run())
 

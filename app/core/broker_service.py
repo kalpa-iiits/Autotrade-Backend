@@ -6,6 +6,7 @@ import inspect
 import logging
 from datetime import date, datetime
 from decimal import Decimal
+from time import monotonic_ns
 from typing import Awaitable, Callable
 from zoneinfo import ZoneInfo
 
@@ -279,6 +280,8 @@ class BrokerService:
         priority: bool = False,
         on_prepared: Callable[[PlaceOrder], Awaitable[None] | None] | None = None,
         submit_before: datetime | None = None,
+        dispatch_before_ns: int | None = None,
+        on_dispatch: Callable[[int], None] | None = None,
         dispatch_first: bool = False,
         on_cancelled_result: Callable[[asyncio.Future[Order]], None] | None = None,
     ) -> Order:
@@ -286,6 +289,8 @@ class BrokerService:
         Placing again with the same id, also while the first call is still running, returns
         that order instead of sending a second one. Every order placement goes through here.
         If ``submit_before`` is set, reject an expired request after waiting for rate capacity.
+        ``dispatch_before_ns`` also bounds that wait on the local monotonic clock.
+        ``on_dispatch`` observes the boundary immediately before invoking the broker adapter.
 
         ``on_prepared`` runs synchronously for a new, generated client order id before the
         physical request starts, so StrategyRunner can register in-memory ownership for a
@@ -322,13 +327,15 @@ class BrokerService:
             if deferred_prepared is None:
                 task = asyncio.ensure_future(self._place_once(
                     broker, req, check_history=not generated, priority=priority,
-                    submit_before=submit_before,
+                    submit_before=submit_before, dispatch_before_ns=dispatch_before_ns,
+                    on_dispatch=on_dispatch,
                 ))
             else:
                 dispatch_started = asyncio.get_running_loop().create_future()
                 placement = asyncio.ensure_future(self._place_once(
                     broker, req, check_history=not generated, priority=priority,
                     submit_before=submit_before, dispatch_started=dispatch_started,
+                    dispatch_before_ns=dispatch_before_ns, on_dispatch=on_dispatch,
                 ))
                 placement.add_done_callback(
                     lambda _: (
@@ -460,6 +467,8 @@ class BrokerService:
         self, broker: Broker, req: PlaceOrder, *, check_history: bool = True,
         priority: bool = False, submit_before: datetime | None = None,
         dispatch_started: asyncio.Future[bool] | None = None,
+        dispatch_before_ns: int | None = None,
+        on_dispatch: Callable[[int], None] | None = None,
     ) -> Order:
         cid = req.client_order_id
         # Already placed: the trade ledger recorded it when the broker reported it.
@@ -471,11 +480,27 @@ class BrokerService:
             # reached the broker: look for it there.
             if found := next((o for o in await broker.get_orders() if o.client_order_id == cid), None):
                 return found
-        await self._orders_limit.acquire(priority=priority)
+        if dispatch_before_ns is None:
+            await self._orders_limit.acquire(priority=priority)
+        else:
+            remaining = (dispatch_before_ns - monotonic_ns()) / 1_000_000_000
+            if remaining <= 0:
+                raise OrderError("Order dispatch deadline reached")
+            try:
+                async with asyncio.timeout(remaining):
+                    await self._orders_limit.acquire(priority=priority)
+            except TimeoutError as exc:
+                raise OrderError("Order dispatch deadline reached while waiting for rate capacity") from exc
         if submit_before is not None and utcnow() >= submit_before:
             if dispatch_started is not None and not dispatch_started.done():
                 dispatch_started.set_result(False)
             raise OrderError("Order submission cutoff reached")
+        if dispatch_before_ns is not None or on_dispatch is not None:
+            dispatched_ns = monotonic_ns()
+            if dispatch_before_ns is not None and dispatched_ns >= dispatch_before_ns:
+                raise OrderError("Order dispatch deadline reached")
+            if on_dispatch is not None:
+                on_dispatch(dispatched_ns)
         if dispatch_started is not None and not dispatch_started.done():
             # No await occurs between this signal and the direct broker await below. The broker
             # coroutine therefore runs until its first suspension before the coordinator starts

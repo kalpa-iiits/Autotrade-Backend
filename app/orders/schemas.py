@@ -84,6 +84,9 @@ class Order(BaseModel):
     # FYERS' native async API acknowledges a queued action with this id. The General
     # WebSocket and orderbook repeat it, which lets the broker reconcile the real outcome.
     fyers_id: str | None = Field(default=None, exclude=True)
+    # In-process hint for a fully matched reversal closure. The ledger still verifies
+    # the stored order and position before committing through its faster path.
+    fast_flat_reversal: bool = Field(default=False, exclude=True)
 
 
 class Position(BaseModel):

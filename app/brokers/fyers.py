@@ -1305,6 +1305,25 @@ class FyersBroker(Broker):
             if p.get("netQty")
         ]
 
+    async def get_position_quantity(self, symbol: str, product: Product) -> int:
+        """Look up the exact FYERS symbol/product bucket, including a closed position."""
+        if self._async_orders:
+            resp, _, _ = await self._async_api_json("GET", "/positions")
+        else:
+            resp = await asyncio.to_thread(self._model.positions)
+        rows = resp.get("netPositions")
+        if resp.get("s") != "ok" or not isinstance(rows, list):
+            raise OrderError(resp.get("message") or "Could not verify FYERS position quantity")
+        matches = [
+            row.get("netQty") for row in rows
+            if row.get("symbol") == symbol and _product_from_fyers(row.get("productType")) == product
+        ]
+        if not matches:
+            return 0
+        if len(matches) != 1 or type(matches[0]) is not int:
+            raise OrderError(f"Ambiguous FYERS {product.value} position for {symbol}")
+        return matches[0]
+
     async def get_funds(self) -> dict:
         resp = await asyncio.to_thread(self._model.funds)
         if resp.get("s") != "ok":

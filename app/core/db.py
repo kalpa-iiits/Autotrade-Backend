@@ -155,3 +155,10 @@ def session() -> AsyncSession:
     if _sessionmaker is None:
         raise RuntimeError("Database not initialised; call db.init() first")
     return _sessionmaker()
+
+
+def engine() -> AsyncEngine:
+    """Use the active database for a scoped case that needs its own connection options."""
+    if _engine is None:
+        raise RuntimeError("Database not initialised; call db.init() first")
+    return _engine

@@ -13,6 +13,7 @@ order placement then double-checks with the broker, and live strategies are paus
 import asyncio
 import logging
 from decimal import Decimal
+from pathlib import Path
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,7 +22,9 @@ from app.core import db
 from app.core.db import to_decimal
 from app.orders.models import OrderEvent, OrderRecord
 from app.orders.schemas import Order, OrderStatus, Side, moves_backwards
+from app.trades.fast_flat_postgres import FastFlatPostgres
 from app.trades.models import Fill, Position, PositionFill
+from app.trades.fast_flat_sqlite import FastFlatSQLite
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +51,8 @@ class TradeLedger:
         self._pending: dict[str, Order] = {}
         self.last_error: str | None = None
         self._retry_task: asyncio.Task | None = None
+        self._fast_flat_sqlite: FastFlatSQLite | None = None
+        self._fast_flat_postgres: FastFlatPostgres | None = None
 
     @property
     def healthy(self) -> bool:
@@ -67,6 +72,40 @@ class TradeLedger:
             except asyncio.CancelledError:
                 pass
             self._retry_task = None
+        if self._fast_flat_sqlite is not None:
+            await self._fast_flat_sqlite.close()
+            self._fast_flat_sqlite = None
+        if self._fast_flat_postgres is not None:
+            await self._fast_flat_postgres.close()
+            self._fast_flat_postgres = None
+
+    async def prepare_fast_flat_reversal(self) -> None:
+        """Prepare an optional writer for the opening-close strategy's verified flat exits."""
+        async with self._lock:
+            engine = db.engine()
+            if self._fast_flat_postgres is None and engine.dialect.name == "postgresql":
+                writer = FastFlatPostgres(engine.url)
+                try:
+                    await writer.warm()
+                    self._fast_flat_postgres = writer
+                except Exception:
+                    log.warning("Could not warm PostgreSQL reversal writer for account %s", self.account_id, exc_info=True)
+                finally:
+                    if self._fast_flat_postgres is not writer:
+                        await writer.close()
+            elif self._fast_flat_sqlite is None and engine.dialect.name == "sqlite":
+                database = engine.url.database
+                if not database or database == ":memory:" or engine.url.query:
+                    return
+                writer = FastFlatSQLite(Path(database).resolve())
+                try:
+                    if await writer.warm():
+                        self._fast_flat_sqlite = writer
+                except Exception:
+                    log.warning("Could not warm SQLite reversal writer for account %s", self.account_id, exc_info=True)
+                finally:
+                    if self._fast_flat_sqlite is not writer:
+                        await writer.close()
 
     async def on_tick(self, symbol: str, price: float) -> None:
         self.last_prices[symbol] = price
@@ -90,8 +129,10 @@ class TradeLedger:
 
     async def _save(self, order: Order) -> None:
         try:
-            async with self._lock, db.session() as s, s.begin():
-                await self._apply_order(s, order)
+            async with self._lock:
+                if not order.fast_flat_reversal or not await self._save_fast_flat_reversal(order):
+                    async with db.session() as s, s.begin():
+                        await self._apply_order(s, order)
         except Exception as e:
             self._pending[order.id] = order
             self.last_error = f"{type(e).__name__}: {e}"
@@ -99,6 +140,13 @@ class TradeLedger:
         else:
             if not self._pending:
                 self.last_error = None
+
+    async def _save_fast_flat_reversal(self, order: Order) -> bool:
+        if self._fast_flat_sqlite is not None:
+            return await self._fast_flat_sqlite.record_full_close(self.account_id, self.broker, order)
+        if self._fast_flat_postgres is not None:
+            return await self._fast_flat_postgres.record_full_close(self.account_id, self.broker, order)
+        return False
 
     async def _retry_loop(self) -> None:
         while True:

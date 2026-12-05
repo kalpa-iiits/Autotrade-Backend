@@ -66,6 +66,7 @@ class OptionEntryLimits:
     submit_before: datetime
     max_spread_points: float = 0.0
     stream_only: bool = False
+    dispatch_before_ns: int | None = None
 
 
 @dataclass
@@ -123,6 +124,13 @@ class Strategy(ABC):
 
     # Shown above its Strategy Tester results, when the backtest differs from live trading.
     backtest_note: ClassVar[str | None] = None
+    backtest_realized_drawdown: ClassVar[bool] = False
+
+    @classmethod
+    def backtest_assumptions(cls, params: BaseModel) -> tuple[str, ...] | None:
+        """Supply report assumptions for a strategy-specific candle replay."""
+        return None
+
     # False when it can't be sized from capital per trade (e.g. it trades option lots).
     capital_sizing: ClassVar[bool] = True
     # Multi-leg strategies may trade auxiliary symbols without letting those quantities alter
@@ -139,10 +147,19 @@ class Strategy(ABC):
     # Opt in only when a strategy deliberately maintains fresh option-chain/stream snapshots.
     # Other option strategies retain the default fresh-depth REST pricing behavior.
     low_latency_option_pricing: ClassVar[bool] = False
+    # Quote age for strategies that place directly at the streamed ask or bid.
+    # Risk-reducing exits retain protected fallback pricing when that book is unavailable.
+    best_option_quote_age_ms: ClassVar[float | None] = None
     # Opt in only when order latency is more important than eliminating the tiny crash window
     # between broker dispatch and durable intent persistence. The runner still binds the exact
     # client id and recovery state in memory before dispatch; only database I/O moves behind it.
     low_latency_order_submission: ClassVar[bool] = False
+    # Optional telemetry objective for local dispatch. Submission deadlines are separate.
+    broker_dispatch_target_ms: ClassVar[float | None] = None
+    fast_reversal_ledger: ClassVar[bool] = False
+    # Some strategies depend on execution features of a specific broker adapter.
+    # Strategy Tester can still read historical data from other supported brokers.
+    required_execution_broker: ClassVar[str | None] = None
     # A strategy with a hard local deadline may request a faster idle clock without increasing
     # polling frequency for every other deployment.
     clock_interval: ClassVar[float | None] = None
@@ -184,3 +201,7 @@ class Strategy(ABC):
         parsing human-readable reasons or guessing from fill prices.
         """
         return None
+
+    def expects_reversal_after_close(self) -> bool:
+        """Whether this strategy is waiting for an old leg to close before a new entry."""
+        return False

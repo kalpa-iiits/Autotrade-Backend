@@ -32,6 +32,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from math import isfinite
 from time import monotonic, monotonic_ns
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
@@ -127,6 +128,7 @@ class ExecutionTrace:
     origin_ns: int
     values: dict
     origin_label: str = "tick"
+    decision_ns: int | None = None
 
     def mark(self, stage: str, *, at_ns: int | None = None, at: datetime | None = None) -> None:
         observed_ns = at_ns if at_ns is not None else monotonic_ns()
@@ -304,6 +306,14 @@ class StrategyContext:
         return self._inst.last_price
 
     @property
+    def dropped_ticks(self) -> int:
+        return self._inst.dropped_ticks
+
+    @property
+    def flat_confirmed_ns(self) -> int | None:
+        return self._inst.flat_confirmed_ns
+
+    @property
     def timeframe(self) -> str:
         return self._inst.config.timeframe
 
@@ -420,9 +430,9 @@ class StrategyContext:
         """Persist a decision-state checkpoint. This is for transitions, not market ticks."""
         await self._runner.save_strategy_state(self._inst, state)
 
-    def start_execution_trace(self, phase: str = "entry") -> None:
+    def start_execution_trace(self, phase: str = "entry", *, flat_ns: int | None = None) -> None:
         """Mark a live entry/exit decision without performing I/O on the hot path."""
-        self._runner.start_execution_trace(self._inst, phase=phase)
+        self._runner.start_execution_trace(self._inst, phase=phase, flat_ns=flat_ns)
 
     def discard_execution_trace(self, phase: str | None = None) -> bool:
         """Drop an unsubmitted trace, optionally only when it belongs to ``phase``."""
@@ -476,6 +486,13 @@ class StrategyContext:
         if service is None:
             raise OrderError("Broker account not available")
         return await service.require().get_option_contracts(self.symbol)
+
+    async def fyers_position_quantity(self, symbol: str, product: Product) -> int:
+        """Read FYERS' exact product position before a strategy submits a closing order."""
+        service = self._runner.service(self._inst.account_id)
+        if service is None or service.name != "fyers":
+            raise OrderError("FYERS position verification requires a connected FYERS account")
+        return await service.require().get_position_quantity(symbol, product)
 
     async def option_greeks(self, expiry: date):
         """Live option Greeks for the instance's underlying and selected expiry."""
@@ -626,6 +643,7 @@ class RunningInstance:
         self.preselected_option_symbols: set[str] = set()
         self.current_tick_received_ns: int | None = None
         self.current_tick_received_at: datetime | None = None
+        self.flat_confirmed_ns: int | None = None
         self.execution_trace: ExecutionTrace | None = None
         self.execution_traces_by_order: dict[str, ExecutionTrace] = {}
         self.strategy_state: dict = dict(config.strategy_state or {})
@@ -760,7 +778,9 @@ class StrategyRunner:
         runtime = self.accounts.get(account_id)
         return runtime.service if runtime is not None else None
 
-    def start_execution_trace(self, inst: RunningInstance, phase: str = "entry") -> None:
+    def start_execution_trace(
+        self, inst: RunningInstance, phase: str = "entry", *, flat_ns: int | None = None,
+    ) -> None:
         if phase == "exit":
             origin_ns, decided_at, origin_label = monotonic_ns(), utcnow(), "decision"
             values = {
@@ -768,6 +788,9 @@ class StrategyRunner:
                 "decision_at": decided_at.isoformat(),
                 "decision_to_decision_ms": 0.0,
             }
+        elif flat_ns is not None:
+            origin_ns, origin_label = flat_ns, "flat"
+            values = {"phase": "entry"}
         else:
             origin_ns = inst.current_tick_received_ns or monotonic_ns()
             received_at = inst.current_tick_received_at or utcnow()
@@ -777,8 +800,9 @@ class StrategyRunner:
                 "tick_received_at": received_at.isoformat(),
                 "tick_to_tick_received_ms": 0.0,
             }
-        trace = ExecutionTrace(origin_ns, values, origin_label=origin_label)
-        trace.mark("trigger_detected" if phase != "exit" else "exit_detected")
+        decision_ns = monotonic_ns()
+        trace = ExecutionTrace(origin_ns, values, origin_label=origin_label, decision_ns=decision_ns)
+        trace.mark("trigger_detected" if phase != "exit" else "exit_detected", at_ns=decision_ns)
         inst.execution_trace = trace
 
     @staticmethod
@@ -802,7 +826,9 @@ class StrategyRunner:
         if inst.execution_trace is not None:
             inst.execution_trace.mark(stage, at_ns=at_ns, at=at)
 
-    def _persist_fill_timing(self, inst: RunningInstance, order_id: str) -> None:
+    def _persist_fill_timing(
+        self, inst: RunningInstance, order_id: str, *, wait_for_ledger: bool = False,
+    ) -> None:
         trace = inst.execution_traces_by_order.get(order_id)
         if trace is None:
             return
@@ -812,6 +838,14 @@ class StrategyRunner:
             return
 
         async def persist() -> None:
+            if wait_for_ledger:
+                service = self.service(inst.account_id)
+                if service is not None and service.broker is not None:
+                    # Reversal eligibility depends on the durable trade, not on timing telemetry.
+                    await service.broker._drain_order_updates()
+                # Give the strategy worker the dispatch window before starting a separate
+                # telemetry write. Fill and order persistence have already finished above.
+                await asyncio.sleep((inst.strategy.broker_dispatch_target_ms or 0) / 1_000)
             # The socket fill can beat insertion of the strategy signal. Retry briefly without
             # blocking the broker callback or strategy worker.
             # FYERS can send a fill well before its synchronous REST acknowledgement. The
@@ -2476,6 +2510,9 @@ class StrategyRunner:
         service = self.service(config.account_id)
         if service is None:
             raise StrategyError("Its broker account is not available (deleted?)")
+        broker_name = dep.strategy.required_execution_broker
+        if broker_name is not None and service.name != broker_name:
+            raise StrategyError(f"This strategy requires a live {broker_name.upper()} account")
         await self._recover_durable_unknown_submissions(config, service)
 
         # Paper positions intentionally live only in this process. Real accounts must prove
@@ -2529,6 +2566,10 @@ class StrategyRunner:
             raise
         except Exception as exc:
             raise StrategyError(f"Strategy could not initialize safely: {exc}") from exc
+        if inst.strategy.fast_reversal_ledger:
+            runtime = self.accounts.get(config.account_id)
+            if runtime is not None:
+                await runtime.ledger.prepare_fast_flat_reversal()
         self.running[instance_id] = inst
         for order_id in inst.pending_order_ids:
             self._order_instances[(config.account_id, order_id)] = inst
@@ -3182,6 +3223,16 @@ class StrategyRunner:
         filled = order.filled_quantity or (order.quantity if order.status == OrderStatus.FILLED else 0)
         new = filled - inst.filled.get(order.id, 0)
         if new > 0:
+            if (
+                inst.strategy is not None and inst.strategy.fast_reversal_ledger
+                and inst.strategy.expects_reversal_after_close()
+                and self._order_closing.get((inst.account_id, order.id)) is True
+                and order.status == OrderStatus.FILLED and order.side == Side.SELL
+                and order.product == Product.INTRADAY and order.filled_price is not None
+                and new == filled == order.quantity == symbol_position == inst.position
+                and len(inst.positions) == 1
+            ):
+                order.fast_flat_reversal = True
             if trace is not None and "fill_received_at" not in trace.values:
                 trace.mark(
                     "fill_received", at_ns=order.broker_update_ns, at=order.updated_at,
@@ -3222,6 +3273,11 @@ class StrategyRunner:
                 and not inst.worker.done()
             ):
                 inst.enqueue(Clock(utcnow()))
+        if (
+            not inst.position and not inst.pending_order_ids and (new > 0 or pending_finished)
+            and inst.strategy is not None and inst.strategy.best_option_quote_age_ms is not None
+        ):
+            inst.flat_confirmed_ns = monotonic_ns()
         if order.status in TERMINAL:
             if (
                 (self._quiesced or self.running.get(inst.id) is not inst)
@@ -3251,13 +3307,14 @@ class StrategyRunner:
             # A modify may synchronously emit its terminal update before returning to _chase.
             # Let _chase attach response/reprice telemetry and re-apply the result first.
             if not terminal_inside_chase:
-                self._persist_fill_timing(inst, order.id)
+                self._persist_fill_timing(inst, order.id, wait_for_ledger=order.fast_flat_reversal)
         if (
             inst.strategy is not None
             and inst.strategy.low_latency_option_pricing
             and inst.held_symbol == order.symbol
             and not inst.positions.get(order.symbol)
             and not inst.pending_order_ids
+            and not (inst.strategy.fast_reversal_ledger and order.symbol in inst.preselected_option_symbols)
         ):
             self._unsubscribe_option(inst, order.symbol)
 
@@ -3673,7 +3730,8 @@ class StrategyRunner:
                 if symbol != inst.symbol and side == Side.BUY and signal.outcome == "placed":
                     inst.held_symbol = symbol
                     if inst.strategy and inst.strategy.low_latency_option_pricing:
-                        self._subscribe_option(inst, symbol)
+                        if not (inst.strategy.fast_reversal_ledger and symbol in inst.preselected_option_symbols):
+                            self._subscribe_option(inst, symbol)
                 if inst.execution_trace is not None:
                     signal.timings = inst.execution_trace.snapshot()
                 intent_persisted = self._intent_persistence_by_signal.pop(
@@ -4037,6 +4095,7 @@ class StrategyRunner:
         closing: bool = False,
         *, max_book_age_ms: float | None = None,
         stream_only: bool = False,
+        at_best: bool = False,
     ) -> OptionPrice | None:
         """Option limit from best ask for a buy or best bid for a sell.
 
@@ -4054,11 +4113,12 @@ class StrategyRunner:
             best = (
                 streamed_depth.ask if side == Side.BUY else streamed_depth.bid
             ) if streamed_depth else 0
-            if not best:
+            if not best or (at_best and (not isfinite(best) or best <= 0)):
                 return None
             book_name = "ask" if side == Side.BUY else "bid"
             return OptionPrice(
-                limit_price=option_limit_price(best, side, buffer_pct),
+                limit_price=(option_guard_price(best, side) if at_best else
+                             option_limit_price(best, side, buffer_pct)),
                 basis=f"stream {book_name} {best:g}",
                 source=streamed_depth.source or "stream", buffer_pct=buffer_pct,
                 bid=streamed_depth.bid or None, ask=streamed_depth.ask or None,
@@ -4125,6 +4185,14 @@ class StrategyRunner:
                 source="rest_ltp", buffer_pct=self.settings.option_ltp_buffer_pct,
             )
         return None
+
+    @staticmethod
+    def _fresh_option_bbo(priced: OptionPrice, max_age_ms: float) -> bool:
+        return (
+            priced.age_ms is not None and 0 <= priced.age_ms <= max_age_ms
+            and priced.bid is not None and priced.ask is not None
+            and isfinite(priced.bid) and isfinite(priced.ask) and 0 < priced.bid <= priced.ask
+        )
 
     @staticmethod
     def _is_closing_order(
@@ -4320,14 +4388,39 @@ class StrategyRunner:
             self.start_execution_trace(inst, phase="exit")
         option = bool(OPTION_SYMBOL.search(signal.symbol))
         limits = option_entry_limits if option and not closing else None
+        deadline_ns = limits.dispatch_before_ns if limits is not None else None
         if limits is not None and utcnow() >= limits.submit_before:
             signal.outcome, signal.message = "blocked", "Option entry cutoff reached"
             return
+        if deadline_ns is not None and monotonic_ns() >= deadline_ns:
+            signal.outcome, signal.message = "blocked", "Option entry dispatch deadline reached"
+            return
+        best_age_ms = inst.strategy.best_option_quote_age_ms if inst.strategy else None
+        dispatch_target_ms = inst.strategy.broker_dispatch_target_ms if inst.strategy else None
+        quote_observed_ns = None
         if option:
             self._mark_execution_stage(inst, "pricing_started")
-            buffer_pct = (self.settings.option_exit_limit_buffer_pct if closing
-                          else self.settings.option_limit_buffer_pct)
-            if priced := await self._option_price(
+            priced = None
+            if best_age_ms is not None:
+                max_age_ms = best_age_ms if limits is None else min(best_age_ms, limits.max_quote_age_ms)
+                quote_read_ns = monotonic_ns()
+                priced = await self._option_price(
+                    inst.account_id, signal.symbol, side, 0,
+                    stream_only=True, max_book_age_ms=max_age_ms, at_best=True,
+                )
+                if priced is not None and self._fresh_option_bbo(priced, max_age_ms):
+                    quote_observed_ns = quote_read_ns - int(priced.age_ms * 1_000_000)
+                    if deadline_ns is not None:
+                        # Include both the age already reported by the adapter and all time
+                        # spent since issuing that local read, including rate capacity waits.
+                        quote_deadline_ns = quote_observed_ns + int(max_age_ms * 1_000_000)
+                        deadline_ns = min(deadline_ns, quote_deadline_ns)
+                else:
+                    priced = None
+            if priced is None and (best_age_ms is None or closing):
+                buffer_pct = (self.settings.option_exit_limit_buffer_pct if closing
+                              else self.settings.option_limit_buffer_pct)
+                priced = await self._option_price(
                     inst.account_id, signal.symbol, side, buffer_pct,
                     use_cache=bool(
                         inst.strategy and inst.strategy.low_latency_option_pricing
@@ -4336,7 +4429,8 @@ class StrategyRunner:
                     closing=closing,
                     max_book_age_ms=limits.max_quote_age_ms if limits is not None else None,
                     stream_only=bool(limits is not None and limits.stream_only),
-            ):
+                )
+            if priced is not None:
                 if limits is not None and not (
                     priced.age_ms is not None and 0 <= priced.age_ms <= limits.max_quote_age_ms
                     and priced.bid is not None and priced.ask is not None
@@ -4364,7 +4458,11 @@ class StrategyRunner:
             else:
                 self._mark_execution_stage(inst, "pricing_failed")
                 signal.outcome = "rejected"
-                signal.message = "No executable ask/bid depth or LTP; option order not sent"
+                signal.message = (
+                    "No fresh two-sided option BBO; order not sent"
+                    if best_age_ms is not None and not closing else
+                    "No executable ask/bid depth or LTP; option order not sent"
+                )
                 return
 
         prepared_key: tuple[int, str] | None = None
@@ -4480,6 +4578,14 @@ class StrategyRunner:
                     self._submission_persistence_tasks.add(current)
                 attempt = 0
                 try:
+                    if (
+                        pending.latest_order is not None and pending.latest_order.fast_flat_reversal
+                        and service.broker is not None
+                    ):
+                        # When the complete closing fill already arrived, let its account
+                        # ledger commit take write priority. The exact client-id attribution
+                        # above stays bound and the next entry still waits for that commit.
+                        await service.broker._drain_order_updates()
                     if pending.prior_durability is not None:
                         try:
                             await asyncio.shield(pending.prior_durability)
@@ -4559,6 +4665,20 @@ class StrategyRunner:
                 result, inst, signal, prepared_key,
             )
 
+        def mark_dispatch(at_ns: int) -> None:
+            trace = inst.execution_trace
+            if trace is not None:
+                trace.mark("broker_dispatch", at_ns=at_ns)
+                if dispatch_target_ms is not None:
+                    decision_ns = trace.decision_ns if trace.decision_ns is not None else trace.origin_ns
+                    trace.values["signal_to_broker_dispatch_ms"] = round((at_ns - decision_ns) / 1_000_000, 3)
+                    trace.values["dispatch_target_ms"] = dispatch_target_ms
+                    trace.values["dispatch_target_met"] = (
+                        at_ns - trace.origin_ns <= int(dispatch_target_ms * 1_000_000)
+                    )
+                if quote_observed_ns is not None:
+                    trace.values["dispatch_bbo_age_ms"] = round((at_ns - quote_observed_ns) / 1_000_000, 3)
+
         try:
             order = await service.place_order(
                 PlaceOrder(
@@ -4568,6 +4688,8 @@ class StrategyRunner:
                 priority=closing,
                 on_prepared=remember_prepared,
                 submit_before=limits.submit_before if limits is not None else None,
+                dispatch_before_ns=deadline_ns,
+                on_dispatch=mark_dispatch if best_age_ms is not None or dispatch_target_ms is not None else None,
                 dispatch_first=dispatch_first,
                 on_cancelled_result=retain_cancelled_result,
             )
@@ -4746,6 +4868,11 @@ class StrategyRunner:
                 if await self._cancel_unfilled(
                     inst, order_id, "strategy stopped before entry order became terminal",
                 ):
+                    return
+                continue
+            if not closing and inst.strategy and inst.strategy.best_option_quote_age_ms is not None:
+                # Leave the original price protection intact if the top of book moved.
+                if await self._cancel_unfilled(inst, order_id, "best-BBO entry did not fill"):
                     return
                 continue
             service = self.service(inst.account_id)

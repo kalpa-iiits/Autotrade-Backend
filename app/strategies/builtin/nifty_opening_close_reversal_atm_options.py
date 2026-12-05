@@ -1,0 +1,530 @@
+"""Trade the fixed opening-close signal with a single ATM call or put."""
+
+import asyncio
+from datetime import date, datetime, time, timedelta
+from math import isfinite
+from time import monotonic_ns
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.brokers import OrderError
+from app.brokers.base import Candle, OptionContract
+from app.orders.schemas import Product
+from app.strategies.base import MARKET_OPEN, OptionEntryLimits, Strategy, Tick
+from app.strategies.builtin.nifty_opening_close_reversal_replay import (
+    IST,
+    REFERENCE_READY,
+    TAKE_PROFIT_POINTS,
+    OpeningCloseReversalReplay,
+    ReplayPath,
+    complete_session_candles,
+)
+from app.strategies.builtin.nifty_previous_candle_reversal_atm_options import ATMOptionLegs
+
+
+NIFTY_SPOT = "NSE:NIFTY50-INDEX"
+OPENING_LAST_MINUTE = 9 * 60 + 19
+SPOT_TIMEOUT = timedelta(seconds=5)
+MAX_QUEUE_AGE_NS = 1_000_000_000
+LOCAL_DISPATCH_TARGET_MS = 2.0
+ENTRY_DISPATCH_MS = 50
+ENTRY_DISPATCH_NS = ENTRY_DISPATCH_MS * 1_000_000
+EXIT_RETRY = timedelta(milliseconds=500)
+LIVE_SQUARE_OFF = time(15, 24)
+SQUARE_OFF_REASON = "15:24 IST FYERS intraday square-off"
+
+
+class _OpeningCloseATMOptions(ATMOptionLegs):
+    """Pin one call and put to the same strike and expiry for the whole session."""
+
+    def __init__(self, ctx, *, max_quote_age_ms: float, max_spread_pct: float) -> None:
+        super().__init__(ctx, max_quote_age_ms=max_quote_age_ms, max_spread_pct=max_spread_pct)
+        self._pairs_by_strike: dict[float, dict[str, OptionContract]] = {}
+        self._pair: dict[str, OptionContract] = {}
+        self._books_seen: set[str] = set()
+        self._prime_task: asyncio.Task | None = None
+
+    def clear_pair(self) -> None:
+        if self._prime_task is not None:
+            self._prime_task.cancel()
+        self._pair.clear()
+        self._books_seen.clear()
+        self._watch_pair(set())
+
+    async def load_contracts(self, today: date | None = None) -> None:
+        today = today or datetime.now(IST).date()
+        await super().load_contracts(today)
+        expiry = min((option.expiry for option in self._contracts if option.expiry >= today), default=None)
+        strikes: dict[float, dict[str, OptionContract]] = {}
+        for option in self._contracts:
+            if option.expiry != expiry or option.lot <= 0 or not isfinite(option.strike) or option.strike <= 0:
+                continue
+            legs = strikes.setdefault(option.strike, {})
+            existing = legs.get(option.kind)
+            if existing is None or option.symbol < existing.symbol:
+                legs[option.kind] = option
+
+        self._pairs_by_strike = {
+            strike: legs for strike, legs in strikes.items()
+            if "CE" in legs and "PE" in legs and legs["CE"].lot == legs["PE"].lot
+        }
+
+    def pin_pair(self, reference: float) -> bool:
+        strike = min(self._pairs_by_strike, key=lambda price: (abs(price - reference), price), default=None)
+        if strike is None:
+            return False
+        self._pair = self._pairs_by_strike[strike]
+        symbols = {self._pair["CE"].symbol, self._pair["PE"].symbol}
+        self._watch_pair(symbols)
+        self._prime_task = asyncio.create_task(self._prime_books(symbols), name="nifty-opening-close-bbo-warmup")
+        expiry = self._pair["CE"].expiry
+        self._ctx.log(f"Pinned ATM strike {strike:g} for {expiry:%d %b} from the 09:20 reference {reference:.2f}")
+        return True
+
+    def _watch_pair(self, symbols: set[str]) -> None:
+        self._desired_preselected = symbols
+        task = self._preselection_task
+        if symbols != self._preselected and (task is None or task.done()):
+            self._preselection_task = asyncio.create_task(
+                self._sync_preselection(), name="nifty-opening-close-atm-subscription",
+            )
+
+    async def _observe_book(self, symbol: str) -> None:
+        quote = await self._ctx.stream_executable_quote(
+            symbol, "BUY", max_age_seconds=self.max_quote_age_ms / 1_000,
+        )
+        if quote is not None:
+            self._books_seen.add(symbol)
+
+    async def _prime_books(self, symbols: set[str]) -> None:
+        """Warm both pinned options independently of the first entry signal."""
+        try:
+            async with asyncio.timeout(ENTRY_DISPATCH_MS / 1_000):
+                while missing := symbols - self._books_seen:
+                    for symbol in missing:
+                        await self._observe_book(symbol)
+                    if symbols - self._books_seen:
+                        await asyncio.sleep(0.001)
+        except TimeoutError:
+            return
+
+    async def _wait_for_initial_book(self, symbol: str, deadline_ns: int) -> None:
+        if symbol in self._books_seen:
+            return
+        remaining = (deadline_ns - monotonic_ns()) / 1_000_000_000
+        if remaining <= 0:
+            return
+        # The first quote follows the subscription asynchronously. Any wait uses the
+        # original spot-trigger budget. The runner still validates the book at dispatch.
+        try:
+            async with asyncio.timeout(remaining):
+                while symbol not in self._books_seen and monotonic_ns() < deadline_ns:
+                    await self._observe_book(symbol)
+                    if symbol not in self._books_seen:
+                        await asyncio.sleep(0.001)
+        except TimeoutError:
+            return
+
+    async def stop(self) -> None:
+        if self._prime_task is not None:
+            self._prime_task.cancel()
+            await asyncio.gather(self._prime_task, return_exceptions=True)
+        await super().stop()
+
+    async def open_pinned_direction(
+        self, direction: int, today: date, reason: str, *, dispatch_before_ns: int,
+    ):
+        if not self._ctx.entry_orders_available:
+            self._ctx.log(f"Skipped {reason} because the daily order limit was reached")
+            return None
+        contract = self._pair.get("CE" if direction > 0 else "PE")
+        if contract is None:
+            self._ctx.log(f"Skipped {reason} because the session ATM pair was unavailable")
+            return None
+        await self._wait_for_initial_book(contract.symbol, dispatch_before_ns)
+        self.held = contract.symbol
+        self.expected_lot = int(contract.lot)
+        return await self._ctx.buy(
+            self.expected_lot,
+            f"{reason} on ATM {contract.kind} {contract.strike:g} {contract.expiry:%d %b}",
+            symbol=contract.symbol,
+            product=Product.INTRADAY,
+            option_entry_limits=OptionEntryLimits(
+                submit_before=datetime.combine(today, LIVE_SQUARE_OFF, IST),
+                max_quote_age_ms=self.max_quote_age_ms,
+                max_spread_pct=self.max_spread_pct,
+                stream_only=True,
+                dispatch_before_ns=dispatch_before_ns,
+            ),
+        )
+
+    async def exit(self, reason: str):
+        held = self._refresh_held()
+        owned = int(self._ctx.position)
+        if not held or owned <= 0:
+            raise OrderError("No owned long option to close")
+        try:
+            async with asyncio.timeout(2):
+                actual = await self._ctx.fyers_position_quantity(held, Product.INTRADAY)
+        except Exception as exc:
+            raise OrderError(f"Could not verify the FYERS intraday position for {held}") from exc
+        if actual != owned:
+            raise OrderError(f"FYERS reports {actual} intraday units of {held}, expected {owned}")
+        if self._ctx.position != owned or self._ctx.order_pending:
+            raise OrderError(f"Option ownership changed while verifying {held}")
+        return await self._ctx.sell(owned, reason, symbol=held, product=Product.INTRADAY)
+
+
+class NiftyOpeningCloseReversalATMOptions(Strategy):
+    name = "nifty_opening_close_reversal_atm_options"
+    description = (
+        "Trade one NIFTY option lot at the ATM strike fixed by the 09:20 spot reference. "
+        "Take profit at 50 spot points. Live FYERS intraday execution squares off at 15:24 IST."
+    )
+    tags = ("NIFTY", "Reversal", "ATM options", "Low latency")
+    timeframes = ("1m",)
+    default_timeframe = "1m"
+    capital_sizing = False
+    reconcile_option_positions = True
+    resume_pending_option_entries = False
+    low_latency_option_pricing = True
+    low_latency_order_submission = True
+    broker_dispatch_target_ms = LOCAL_DISPATCH_TARGET_MS
+    fast_reversal_ledger = True
+    best_option_quote_age_ms = float(ENTRY_DISPATCH_MS)
+    clock_interval = 0.25
+    required_execution_broker = "fyers"
+    backtest_note = (
+        "NIFTY spot replay of complete 1-minute sessions, with 2 points of modeled round-trip "
+        "cost per unit. The default intraminute path is open–high–low–close. "
+        "Historical spot replay uses the PDF's 15:30 exit. Live FYERS orders square off at 15:24."
+    )
+    backtest_realized_drawdown = True
+
+    class Params(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        replay_path: ReplayPath = "high_first"
+        max_quote_age_ms: float = Field(ENTRY_DISPATCH_MS, gt=0, le=ENTRY_DISPATCH_MS)
+        max_spread_pct: float = Field(2.0, gt=0, allow_inf_nan=False)
+        max_close_seconds: float = Field(5.0, gt=0, allow_inf_nan=False)
+
+    @classmethod
+    def backtest_assumptions(cls, params: Params) -> tuple[str, ...]:
+        path = "open–high–low–close" if params.replay_path == "high_first" else "open–low–high–close"
+        return (
+            f"Complete NIFTY spot sessions, using the {path} path for each one-minute candle",
+            "Intraminute crosses fill 0.05 points past the reference and targets fill at touch. "
+            "Gaps through either fill at the minute open",
+            "The 15:30 exit uses the 15:29 minute close. Costs are 2 points per unit per round trip",
+            "Drawdown uses realized net P&L after each completed trade, starting at zero each year",
+        )
+
+    @classmethod
+    def rules(cls, p: Params) -> list[dict]:
+        return [
+            {"kind": "filter", "title": "Fixed opening reference", "conditions": [
+                "Use the NIFTY spot close of the 09:15–09:20 IST candle for the entire session",
+                "Pin the nearest listed strike with a call and a put in the nearest expiry. Choose the lower strike on a tie",
+                "Subscribe to the pinned call and put for the session",
+                "Evaluate every print from 09:20. A price equal to the reference leaves the signal unchanged",
+            ]},
+            {"kind": "entry_long", "title": "Above the reference", "conditions": [
+                "On the first strict print above the reference or a cross from below, buy one ATM CE lot",
+                "Close any held PE and confirm the fill before buying the CE",
+            ]},
+            {"kind": "entry_short", "title": "Below the reference", "conditions": [
+                "On the first strict print below the reference or a cross from above, buy one ATM PE lot",
+                "Close any held CE and confirm the fill before buying the PE",
+            ]},
+            {"kind": "exit", "title": "50-point target and session close", "conditions": [
+                "Exit at 50 NIFTY spot points in the direction of the trade from its entry signal",
+                "After the target, wait for a fresh cross. The signal has no stop or daily trade cap",
+                "Start live square-off at 15:24 IST, before FYERS intraday risk management starts",
+            ]},
+            {"kind": "risk", "title": "Execution safeguards", "conditions": [
+                "Use protected limits on one nearest-expiry ATM contract at a time, including expiry day",
+                f"Submit entries at the streamed best ask within {ENTRY_DISPATCH_MS} ms of the spot "
+                "trigger or confirmed flat on a reversal",
+                f"Record a {LOCAL_DISPATCH_TARGET_MS:g} ms local broker dispatch objective for each leg",
+                f"Entries require a fresh two-sided book within {p.max_quote_age_ms:g} ms and "
+                f"a spread within {p.max_spread_pct:g}%",
+                "Use the streamed best bid for exits when fresh, with protected fallback pricing",
+                "Verify the live FYERS intraday position before placing a sell",
+                f"A missed feed, failed entry or close taking over {p.max_close_seconds:g} seconds "
+                "halts entries and attempts to flatten any exposure",
+            ]},
+        ]
+
+    async def on_start(self) -> None:
+        symbol = getattr(self.ctx, "symbol", NIFTY_SPOT)
+        if symbol not in (NIFTY_SPOT, "NSE:NIFTY 50"):
+            raise ValueError("Opening-close reversal requires the NIFTY 50 spot index")
+        self._replay = OpeningCloseReversalReplay(self.ctx, self.params.replay_path)
+        self.legs: _OpeningCloseATMOptions | None = None
+        self._contracts_day: date | None = None
+        self._day: date | None = None
+        self._new_session()
+        if hasattr(self.ctx, "option_contracts"):
+            self.legs = _OpeningCloseATMOptions(
+                self.ctx,
+                max_quote_age_ms=self.params.max_quote_age_ms,
+                max_spread_pct=self.params.max_spread_pct,
+            )
+            self._entry_requested = int(bool(getattr(self.ctx, "entry_order_pending", False)))
+            if self.ctx.position or self.ctx.order_pending:
+                self._day = datetime.now(IST).date()
+                self._halt("recovered option exposure after a feed gap")
+            else:
+                await self._load_contracts(datetime.now(IST).date())
+
+    def _new_session(self) -> None:
+        if self.legs is not None:
+            self.legs.clear_pair()
+        self._opening_minute: int | None = None
+        self._reference: float | None = None
+        self._opening_close: float | None = None
+        self._last_tick_at: datetime | None = None
+        self._dropped_ticks = getattr(self.ctx, "dropped_ticks", 0)
+        self._last_side = 0
+        self._direction = 0
+        self._entry_spot: float | None = None
+        self._entry_trigger_ns: int | None = None
+        self._entry_requested = 0
+        self._entry_started: datetime | None = None
+        self._close_started: datetime | None = None
+        self._retry_at: datetime | None = None
+        self._halted = False
+        self._finished = False
+        self._exit_reason = ""
+
+    def _start_day(self, day: date) -> None:
+        if day == self._day:
+            return
+        self._day = day
+        if self.ctx.position or self.ctx.order_pending:
+            self._halt("carried option exposure into a new session")
+            return
+        self._new_session()
+
+    async def _load_contracts(self, day: date) -> None:
+        await self.legs.load_contracts(day)
+        self._contracts_day = day
+
+    def _halt(self, reason: str) -> None:
+        if not self._halted:
+            self._exit_reason = reason
+            self.ctx.log(f"Opening-close reversal halted: {reason}")
+        self._halted = True
+        self._direction = 0
+        self._entry_spot = None
+
+    def _square_off(self) -> None:
+        if not self._finished:
+            self._retry_at = None
+        self._finished = True
+        self._direction = 0
+        self._entry_spot = None
+        self._exit_reason = SQUARE_OFF_REASON
+
+    async def on_tick(self, tick: Tick) -> None:
+        if self.legs is None:
+            return
+        now = tick.at.astimezone(IST)
+        if now.time() < MARKET_OPEN:
+            return
+        self._start_day(now.date())
+        if now.time() >= LIVE_SQUARE_OFF:
+            self._square_off()
+        elif not self._halted and not self._finished:
+            last_tick = self._last_tick_at
+            if (
+                not isfinite(tick.price) or tick.price <= 0
+                or (last_tick is not None and not timedelta(0) <= now - last_tick <= SPOT_TIMEOUT)
+                or getattr(self.ctx, "dropped_ticks", 0) != self._dropped_ticks
+                or (tick.received_ns is not None and monotonic_ns() - tick.received_ns > MAX_QUEUE_AGE_NS)
+            ):
+                self._halt("missing, delayed, or invalid NIFTY spot ticks")
+            else:
+                await self._observe_spot(tick.price, now, tick.received_ns or monotonic_ns())
+        await self._drive_execution(now)
+
+    async def _observe_spot(self, spot: float, now: datetime, received_ns: int) -> None:
+        if now.time() < REFERENCE_READY:
+            minute = now.hour * 60 + now.minute
+            if self._opening_minute is None:
+                opened = datetime.combine(now.date(), MARKET_OPEN, IST)
+                if now - opened > SPOT_TIMEOUT:
+                    self._halt("the opening five-minute reference was not observed")
+                    return
+            if self._contracts_day != now.date():
+                await self._load_contracts(now.date())
+            self._opening_minute = minute
+            self._opening_close = spot
+        elif self._reference is None:
+            if not self._capture_reference():
+                return
+
+        self._last_tick_at = now
+        if self._reference is not None:
+            self._signal(spot, received_ns)
+
+    def _capture_reference(self) -> bool:
+        reference = self._opening_close
+        if self._opening_minute != OPENING_LAST_MINUTE or reference is None:
+            self._halt("the opening five-minute reference was not observed")
+            return False
+        if not self.legs.pin_pair(reference):
+            self._halt("no valid call and put pair was listed in the nearest expiry")
+            return False
+        self._reference = reference
+        return True
+
+    def _signal(self, spot: float, received_ns: int) -> None:
+        side = (spot > self._reference) - (spot < self._reference)
+        if side and side != self._last_side:
+            self._last_side = side
+            self._direction = side
+            self._entry_spot = spot
+            self._entry_trigger_ns = received_ns
+            self._exit_reason = "Opposite cross of the 09:20 NIFTY spot reference"
+        elif self._direction and self._entry_spot is not None:
+            target = self._entry_spot + self._direction * TAKE_PROFIT_POINTS
+            if self._direction * (spot - target) >= 0:
+                self._direction = 0
+                self._entry_spot = None
+                self._exit_reason = "50-point NIFTY spot take profit"
+
+    async def on_clock(self, now: datetime) -> None:
+        if self.legs is None:
+            return
+        now = now.astimezone(IST)
+        if now.time() < MARKET_OPEN:
+            return
+        self._start_day(now.date())
+        if now.time() >= LIVE_SQUARE_OFF:
+            self._square_off()
+        elif self._last_tick_at is not None and now - self._last_tick_at > SPOT_TIMEOUT:
+            self._halt("NIFTY spot feed stopped")
+        elif now.time() >= REFERENCE_READY and not self._halted and self._reference is None:
+            self._capture_reference()
+        await self._drive_execution(now)
+
+    async def _drive_execution(self, now: datetime) -> None:
+        legs = self.legs
+        timeout = timedelta(seconds=self.params.max_close_seconds)
+        if (
+            not self._finished and self._close_started is not None
+            and now - self._close_started > timeout
+        ):
+            self._halt("the old option leg did not close within the execution timeout")
+        if self.ctx.order_pending:
+            if self._entry_requested and (
+                self._finished or self._entry_requested != self._direction
+                or (self._entry_started is not None and now - self._entry_started > timeout)
+            ):
+                if not self._finished:
+                    self._halt("the ATM entry was still pending after its signal or deadline changed")
+                if self._retry_at is None or now >= self._retry_at:
+                    self._retry_at = now + EXIT_RETRY
+                    await self.ctx.cancel_pending_entry(self._exit_reason)
+            if self.ctx.order_pending:
+                return
+
+        position = legs.position
+        actual = (position > 0) - (position < 0)
+        if self._entry_requested:
+            if not self._finished and not self._halted and (
+                actual != self._entry_requested or legs.actual_units != legs.expected_lot
+            ):
+                self._halt("the ATM entry failed or became terminal without one complete lot")
+            self._entry_requested = 0
+            self._entry_started = None
+            self._retry_at = None
+
+        if actual and (actual != self._direction or self._close_started is not None):
+            if self._retry_at is not None and now < self._retry_at:
+                return
+            held = legs.held
+            positions = getattr(self.ctx, "positions", {})
+            if (
+                not held or self.ctx.position < 0
+                or (positions and positions != {held: self.ctx.position})
+            ):
+                self._halt("cannot safely identify a single owned long option to flatten")
+                return
+            self._close_started = self._close_started or now
+            self._retry_at = now + EXIT_RETRY
+            self.ctx.start_execution_trace("exit")
+            try:
+                await legs.exit(self._exit_reason)
+            except OrderError as exc:
+                self._halt(str(exc))
+                return
+            if self.ctx.position or self.ctx.order_pending:
+                return
+            actual = 0
+
+        if actual or not self._direction:
+            if not actual:
+                self._close_started = None
+                legs.clear_held()
+            return
+
+        flat_ns = None
+        if self._close_started is not None:
+            flat_ns = getattr(self.ctx, "flat_confirmed_ns", None) or monotonic_ns()
+        origin_ns = flat_ns or self._entry_trigger_ns
+        if origin_ns is None:
+            self._halt("the entry had no local trigger timestamp")
+            return
+        self._close_started = None
+        self._retry_at = None
+        self._entry_requested = self._direction
+        self._entry_started = now
+        if flat_ns is None:
+            self.ctx.start_execution_trace()
+        else:
+            self.ctx.start_execution_trace(flat_ns=flat_ns)
+        direction = "LONG" if self._direction > 0 else "SHORT"
+        await legs.open_pinned_direction(
+            self._direction, now.date(),
+            f"NIFTY {direction} at {self._entry_spot:.2f}; reference {self._reference:.2f}",
+            dispatch_before_ns=origin_ns + ENTRY_DISPATCH_NS,
+        )
+        # A definitive result is available immediately for a synchronous broker. Pending and
+        # unknown outcomes are handled by the runner's terminal-order wakeup or next clock.
+        if not self.ctx.order_pending:
+            if legs.position * self._entry_requested <= 0 or legs.actual_units != legs.expected_lot:
+                self._halt("the ATM entry failed or became terminal without one complete lot")
+                if self.ctx.position:
+                    await self._drive_execution(now)
+            else:
+                self._entry_requested = 0
+                self._entry_started = None
+
+    def submission_recovery_state(self) -> dict:
+        return {
+            "strategy": self.name,
+            "day": self._day.isoformat(),
+            "reference": self._reference,
+            "direction": self._entry_requested,
+            "entry_spot": self._entry_spot,
+            "option_symbol": self.legs.held,
+        }
+
+    def expects_reversal_after_close(self) -> bool:
+        return self._close_started is not None and bool(self._direction) and not (self._halted or self._finished)
+
+    async def on_stop(self) -> None:
+        if self.legs is not None:
+            self._square_off()
+            self._exit_reason = "Opening-close reversal stopped"
+            try:
+                await self._drive_execution(datetime.now(IST))
+            finally:
+                await self.legs.stop()
+
+    backtest_candles = staticmethod(complete_session_candles)
+
+    async def on_backtest_candle(self, candle: Candle) -> None:
+        await self._replay.on_backtest_candle(candle)

@@ -330,7 +330,9 @@ def _r(v: float | None) -> float | None:
     return round(v, 2) if v is not None else None
 
 
-def summarize(trades: list[SimTrade], capital: float = DEFAULT_CAPITAL) -> dict:
+def summarize(
+    trades: list[SimTrade], capital: float = DEFAULT_CAPITAL, *, realized_drawdown: bool = False,
+) -> dict:
     """Performance of these trades, percentages against `capital`."""
     pnls = [t.pnl for t in trades]
     wins = [p for p in pnls if p > 0]
@@ -338,17 +340,23 @@ def summarize(trades: list[SimTrade], capital: float = DEFAULT_CAPITAL) -> dict:
     cum = peak = drawdown = drawdown_pct = run_up = 0.0
     trough = 0.0
     streak = worst_streak = 0
+    drawdown_cum = drawdown_year = 0
     for trade, p in zip(trades, pnls):
-        # TradingView measures each trade against the greatest *closed* equity seen
-        # before it opened, then adds that trade's maximum adverse excursion.
-        # It does not promote an unrealized intratrade high to the equity peak.
-        intrabar_drawdown = peak - cum + trade.drawdown + trade.commission
-        drawdown = max(drawdown, intrabar_drawdown)
-        drawdown_pct = max(drawdown_pct, intrabar_drawdown / (capital + peak) * 100)
+        if realized_drawdown:
+            year = trade.exit_at.astimezone(IST).year
+            if year != drawdown_year:
+                drawdown_cum = peak = 0.0
+                drawdown_year = year
+        else:
+            # TradingView adds the open trade's adverse excursion to closed-equity drawdown.
+            intrabar_drawdown = peak - drawdown_cum + trade.drawdown + trade.commission
+            drawdown = max(drawdown, intrabar_drawdown)
+            drawdown_pct = max(drawdown_pct, intrabar_drawdown / (capital + peak) * 100)
         cum += p
-        peak = max(peak, cum)
-        drawdown = max(drawdown, peak - cum)
-        drawdown_pct = max(drawdown_pct, (peak - cum) / (capital + peak) * 100)
+        drawdown_cum += p
+        peak = max(peak, drawdown_cum)
+        drawdown = max(drawdown, peak - drawdown_cum)
+        drawdown_pct = max(drawdown_pct, (peak - drawdown_cum) / (capital + peak) * 100)
         trough = min(trough, cum)
         run_up = max(run_up, cum - trough)
         streak = streak + 1 if p <= 0 else 0
@@ -410,6 +418,8 @@ class Run:
     closes: list[tuple[datetime, float]]  # last price of each day, for buy & hold
     fixed_quantity: int | None = None
     commission_per_unit: float = 0.0
+    assumptions: tuple[str, ...] | None = None
+    realized_drawdown: bool = False
 
     def report(self) -> dict:
         capital = self.capital
@@ -424,10 +434,13 @@ class Run:
             "commission_per_unit": self.commission_per_unit,
             "start": self.start.isoformat(), "end": self.end.isoformat(),
             "data_from": self.data_from.isoformat(), "data_to": self.data_to.isoformat(),
-            "candles": self.candles, "blocked_signals": self.blocked, "assumptions": ASSUMPTIONS,
+            "candles": self.candles, "blocked_signals": self.blocked,
+            "assumptions": list(self.assumptions) if self.assumptions is not None else ASSUMPTIONS,
             "generated_at": datetime.now(timezone.utc).isoformat(),
-            "summary": {"all": summarize(self.trades, capital), "long": summarize(longs, capital),
-                        "short": summarize(shorts, capital)},
+            "summary": {
+                name: summarize(trades, capital, realized_drawdown=self.realized_drawdown)
+                for name, trades in (("all", self.trades), ("long", longs), ("short", shorts))
+            },
             "trades": trade_rows(self.trades),
             # What buying `capital` worth at the first close and holding would have made.
             "buy_hold": [{"t": at.isoformat(), "close": c, "pnl": _r((c - first) * units)} for at, c in self.closes],
@@ -558,4 +571,5 @@ def _run_sync(dep: Deployment, symbol: str, timeframe: str, history: History, st
         closes[c.start.astimezone(IST).date()] = (c.start, c.close)
     return Run(dep.key, symbol, timeframe, capital, size_pct, start, end, len(candles), candles[0].start,
                candles[-1].start, sim.blocked, sim.trades, list(closes.values()),
-               sim.fixed_quantity, dep.backtest_commission_per_unit)
+               sim.fixed_quantity, dep.backtest_commission_per_unit,
+               dep.strategy.backtest_assumptions(dep.params), dep.strategy.backtest_realized_drawdown)

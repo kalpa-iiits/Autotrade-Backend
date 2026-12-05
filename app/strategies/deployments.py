@@ -19,6 +19,10 @@ from app.strategies.builtin.nifty_adaptive_premium_reset_13l import (
     NiftyAdaptivePremiumReset13LStrategy,
 )
 from app.strategies.builtin.nifty_intraday_limited_options import NiftyIntradayLimitedOptions
+from app.strategies.builtin.nifty_opening_close_reversal_atm_options import (
+    NIFTY_SPOT,
+    NiftyOpeningCloseReversalATMOptions,
+)
 from app.strategies.builtin.nifty_previous_candle_reversal_atm_options import (
     NiftyPreviousCandleReversalATMOptions,
 )
@@ -263,5 +267,20 @@ DEPLOYMENTS: list[Deployment] = [
         max_order_qty=1_800,
         max_position=1_800,
         max_orders_per_day=10,
+    ),
+    Deployment(
+        key="nifty-opening-close-reversal-atm-options",
+        label="NIFTY Opening-Close Reversal · TP 50 · ATM Options",
+        strategy=NiftyOpeningCloseReversalATMOptions,
+        symbol=NIFTY_SPOT,
+        timeframe="1m",
+        quantity=65,
+        max_order_qty=1_800,
+        max_position=1_800,
+        # Platform ceiling only. The signal has no daily trade cap, and the paper feed
+        # cannot approach this many orders within one session at its normal cadence.
+        max_orders_per_day=100_000,
+        backtest_fixed_quantity=1,
+        backtest_commission_per_unit=1.0,
     ),
 ]
