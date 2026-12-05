@@ -34,7 +34,6 @@ class Deployment:
     # They do not affect live trading.
     backtest_initial_capital: float | None = None
     backtest_fixed_quantity: int | None = None
-    backtest_commission_per_unit: float = 0.0
 
     def __post_init__(self) -> None:
         if not KEY_PATTERN.match(self.key):
@@ -49,8 +48,6 @@ class Deployment:
             raise ValueError(f"{self.key}: backtest_initial_capital must be positive")
         if self.backtest_fixed_quantity is not None and self.backtest_fixed_quantity <= 0:
             raise ValueError(f"{self.key}: backtest_fixed_quantity must be positive")
-        if self.backtest_commission_per_unit < 0:
-            raise ValueError(f"{self.key}: backtest_commission_per_unit cannot be negative")
         # Validate params against the strategy's Params model (dicts are converted).
         params = self.params
         if isinstance(params, dict):

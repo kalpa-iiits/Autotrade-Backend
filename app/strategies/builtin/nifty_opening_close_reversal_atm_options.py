@@ -206,8 +206,8 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
     clock_interval = 0.25
     required_execution_broker = "fyers"
     backtest_note = (
-        "NIFTY spot replay of complete 1-minute sessions, with 2 points of modeled round-trip "
-        "cost per unit. The default intraminute path is open–high–low–close. "
+        "Gross P&L from a NIFTY spot replay of complete 1-minute sessions. "
+        "The default intraminute path is open–high–low–close. "
         f"Historical spot replay exits at 15:30 IST. {LIVE_SQUARE_OFF_NOTE}."
     )
     backtest_realized_drawdown = True
@@ -226,7 +226,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
             f"Complete NIFTY spot sessions, using the {path} path for each one-minute candle",
             "Intraminute crosses fill 0.05 points past the reference and targets fill at touch. "
             "Gaps through either fill at the minute open",
-            "The 15:30 exit uses the 15:29 minute close. Costs are 2 points per unit per round trip",
+            "The 15:30 exit uses the 15:29 minute close. Gross P&L is before commission, taxes and slippage",
             "Drawdown uses realized net P&L after each completed trade, starting at zero each year",
         )
 

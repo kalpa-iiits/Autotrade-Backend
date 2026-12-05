@@ -321,7 +321,7 @@ def _catalog_dict(dep: Deployment) -> dict:
         "backtest_note": strategy.backtest_note, "capital_sizing": strategy.capital_sizing,
         "backtest_initial_capital": dep.backtest_initial_capital,
         "backtest_fixed_quantity": dep.backtest_fixed_quantity,
-        "backtest_commission_per_unit": dep.backtest_commission_per_unit,
+        "backtest_commission_per_unit": 0.0,
         **{k: v for k, v in dep.settings().items() if k in
            ("quantity", "max_order_qty", "max_position", "max_orders_per_day")},
     }

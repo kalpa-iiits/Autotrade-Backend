@@ -65,7 +65,6 @@ def run_backtest(candles: list[Candle], timeframe: str = "1m") -> Simulation:
         max_position=1,
         max_orders_per_day=1_000,
         backtest_fixed_quantity=1,
-        backtest_commission_per_unit=0,
     )
     simulation = Simulation(deployment, SYM, timeframe, daily=[], fixed_quantity=1)
     asyncio.run(simulation.run(candles))

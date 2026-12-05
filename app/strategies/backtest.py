@@ -6,8 +6,8 @@ The broker only gives daily and 1-minute candles, so every timeframe is replayed
 1-minute candles: each one becomes four ticks (open, then low and high in the order the candle
 most likely took, then close), which the strategy's own BarBuilder groups into its bars, as it
 does with live ticks. Candle replay strategies can define their own minute-to-bar grouping.
-Generic fills are at the price of the tick that asked for them. A deployment may configure
-commission; taxes and slippage are not modelled.
+Generic fills are at the price of the tick that asked for them. P&L is reported before
+commission, taxes, and slippage.
 
 A test covers a date range (up to MAX_RANGE_DAYS) and starting capital. Trades are sized from
 the capital like TradingView's "% of equity" order size unless the deployment specifies a fixed
@@ -34,7 +34,7 @@ DEPLOYMENT_SIZE = -1  # fixed_quantity default: the deployment's backtest_fixed_
 CHUNK_DAYS = 55  # 1-minute history per broker request (Kite allows 60, Fyers 100)
 ASSUMPTIONS = [
     "Replayed from 1-minute candles: each candle is four ticks (open, low/high, close)",
-    "Market fills at the triggering price; deployment-configured commission is included; taxes and slippage are not",
+    "Market fills at the triggering price. Gross P&L is before commission, taxes and slippage",
     "Entries use the chosen fixed quantity, or the order size % of equity",
     "A position still open at the end is closed at the last price",
 ]
@@ -56,8 +56,6 @@ class SimTrade:
     exit_reason: str | None = None
     high: float = 0.0  # best and worst prices while it was open
     low: float = 0.0
-    entry_fees: float = 0.0
-    exit_fees: float = 0.0
 
     def __post_init__(self) -> None:
         self.high = self.high or self.entry_price
@@ -69,12 +67,7 @@ class SimTrade:
 
     @property
     def pnl(self) -> float:
-        gross = (1 if self.long else -1) * (self.exit_price - self.entry_price) * self.quantity
-        return gross - self.entry_fees - self.exit_fees
-
-    @property
-    def commission(self) -> float:
-        return self.entry_fees + self.exit_fees
+        return (1 if self.long else -1) * (self.exit_price - self.entry_price) * self.quantity
 
     @property
     def run_up(self) -> float:
@@ -183,7 +176,6 @@ class Simulation:
 
     def __post_init__(self) -> None:
         self.max_orders_per_day = self.deployment.settings()["max_orders_per_day"]
-        self.commission_per_unit = self.deployment.backtest_commission_per_unit
         self.realized = 0.0
         if self.fixed_quantity == DEPLOYMENT_SIZE:
             self.fixed_quantity = self.deployment.backtest_fixed_quantity
@@ -241,28 +233,22 @@ class Simulation:
             closing = min(abs(delta), abs(pos))
             t = self._open
             if closing < t.quantity:
-                fee_share = t.entry_fees * closing / t.quantity
                 self.trades.append(SimTrade(t.direction, closing, t.entry_at, t.entry_price, t.entry_reason,
-                                            self.now, price, reason, t.high, t.low, fee_share,
-                                            closing * self.commission_per_unit))
+                                            self.now, price, reason, t.high, t.low))
                 t.quantity -= closing
-                t.entry_fees -= fee_share
             else:
                 t.exit_at, t.exit_price, t.exit_reason = self.now, price, reason
-                t.exit_fees = closing * self.commission_per_unit
                 self.trades.append(t)
                 self._open = None
             self.realized += self.trades[-1].pnl
         self.position += delta
         if self.position and self._open is None:
             self._open = SimTrade("LONG" if self.position > 0 else "SHORT", abs(self.position),
-                                  self.now, price, reason,
-                                  entry_fees=abs(self.position) * self.commission_per_unit)
+                                  self.now, price, reason)
         elif self.position and abs(self.position) > self._open.quantity:  # added to it
             t, added = self._open, abs(self.position) - self._open.quantity
             t.entry_price = (t.entry_price * t.quantity + price * added) / abs(self.position)
             t.quantity = abs(self.position)
-            t.entry_fees += added * self.commission_per_unit
 
     # ---------- replay ----------
 
@@ -336,7 +322,7 @@ def summarize(
     """Performance of these trades, percentages against `capital`."""
     pnls = [t.pnl for t in trades]
     wins = [p for p in pnls if p > 0]
-    losses = [p for p in pnls if p <= 0]
+    losses = [p for p in pnls if p < 0]
     cum = peak = drawdown = drawdown_pct = run_up = 0.0
     trough = 0.0
     streak = worst_streak = 0
@@ -349,7 +335,7 @@ def summarize(
                 drawdown_year = year
         else:
             # TradingView adds the open trade's adverse excursion to closed-equity drawdown.
-            intrabar_drawdown = peak - drawdown_cum + trade.drawdown + trade.commission
+            intrabar_drawdown = peak - drawdown_cum + trade.drawdown
             drawdown = max(drawdown, intrabar_drawdown)
             drawdown_pct = max(drawdown_pct, intrabar_drawdown / (capital + peak) * 100)
         cum += p
@@ -359,19 +345,20 @@ def summarize(
         drawdown_pct = max(drawdown_pct, (peak - drawdown_cum) / (capital + peak) * 100)
         trough = min(trough, cum)
         run_up = max(run_up, cum - trough)
-        streak = streak + 1 if p <= 0 else 0
+        streak = streak + 1 if p < 0 else 0
         worst_streak = max(worst_streak, streak)
     gross_profit, gross_loss = sum(wins), -sum(losses)
     holds = [(t.exit_at - t.entry_at).total_seconds() / 60 for t in trades]
     days = {t.entry_at.astimezone(IST).date() for t in trades}
-    net = sum(pnls)
+    total = sum(pnls)
     return {
         "trades": len(trades), "wins": len(wins), "losses": len(losses),
         "win_rate": _r(len(wins) / len(trades) * 100) if trades else None,
-        "net_pnl": _r(net), "net_pnl_pct": _r(net / capital * 100),
+        # Legacy API field names. Both now report gross P&L.
+        "net_pnl": _r(total), "net_pnl_pct": _r(total / capital * 100),
         "gross_profit": _r(gross_profit), "gross_loss": _r(gross_loss),
         "profit_factor": _r(gross_profit / gross_loss) if gross_loss else None,
-        "avg_trade": _r(net / len(pnls)) if pnls else None,
+        "avg_trade": _r(total / len(pnls)) if pnls else None,
         "avg_win": _r(gross_profit / len(wins)) if wins else None,
         "avg_loss": _r(-gross_loss / len(losses)) if losses else None,
         "ratio_avg_win_loss": _r((gross_profit / len(wins)) / (gross_loss / len(losses))) if wins and gross_loss else None,
@@ -393,7 +380,7 @@ def trade_rows(trades: list[SimTrade]) -> list[dict]:
             "entry_at": t.entry_at.isoformat(), "entry_price": round(t.entry_price, 4),
             "exit_at": t.exit_at.isoformat(), "exit_price": round(t.exit_price, 4),
             "notional": _r(notional), "pnl": _r(t.pnl), "return_pct": _r(t.pnl / notional * 100) if notional else None,
-            "commission": _r(t.commission),
+            "commission": 0.0,
             "run_up": _r(t.run_up), "drawdown": _r(t.drawdown), "cum_pnl": _r(cum),
             "entry_reason": t.entry_reason, "exit_reason": t.exit_reason,
         })
@@ -417,7 +404,6 @@ class Run:
     trades: list[SimTrade]
     closes: list[tuple[datetime, float]]  # last price of each day, for buy & hold
     fixed_quantity: int | None = None
-    commission_per_unit: float = 0.0
     assumptions: tuple[str, ...] | None = None
     realized_drawdown: bool = False
 
@@ -431,7 +417,7 @@ class Run:
             "deployment_key": self.deployment_key, "symbol": self.symbol, "timeframe": self.timeframe,
             "capital": capital, "size_pct": self.size_pct,
             "fixed_quantity": self.fixed_quantity,
-            "commission_per_unit": self.commission_per_unit,
+            "commission_per_unit": 0.0,
             "start": self.start.isoformat(), "end": self.end.isoformat(),
             "data_from": self.data_from.isoformat(), "data_to": self.data_to.isoformat(),
             "candles": self.candles, "blocked_signals": self.blocked,
@@ -513,7 +499,7 @@ class Backtester:
         today = datetime.now(IST).date()
         if fixed_quantity == DEPLOYMENT_SIZE:
             fixed_quantity = dep.backtest_fixed_quantity
-        key = (account_id, dep.key, repr(dep.settings()), dep.backtest_commission_per_unit,
+        key = (account_id, dep.key, repr(dep.settings()),
                symbol, timeframe, start, end, capital, size_pct, fixed_quantity, today)
         if key in self._results:
             self._results.move_to_end(key)
@@ -571,5 +557,5 @@ def _run_sync(dep: Deployment, symbol: str, timeframe: str, history: History, st
         closes[c.start.astimezone(IST).date()] = (c.start, c.close)
     return Run(dep.key, symbol, timeframe, capital, size_pct, start, end, len(candles), candles[0].start,
                candles[-1].start, sim.blocked, sim.trades, list(closes.values()),
-               sim.fixed_quantity, dep.backtest_commission_per_unit,
+               sim.fixed_quantity,
                dep.strategy.backtest_assumptions(dep.params), dep.strategy.backtest_realized_drawdown)

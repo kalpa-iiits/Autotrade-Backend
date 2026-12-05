@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel
 
 from app.brokers.base import Candle
-from app.strategies.backtest import Simulation, _aggregate, summarize
+from app.strategies.backtest import Simulation, _aggregate, summarize, trade_rows
 from app.strategies.base import Bar, Strategy
 from app.strategies.builtin.sma_crossover import SmaCrossover
 from app.strategies.builtin.intraday_breakout import IntradayBreakout
@@ -100,7 +100,7 @@ def test_minute_candles_aggregate_to_selected_timeframe():
     assert (grouped[1].open, grouped[1].close) == (115, 115)
 
 
-def test_intraday_breakout_matches_pine_stop_fills_fixed_size_and_commission():
+def test_intraday_breakout_matches_pine_stop_fills_and_reports_gross():
     day = datetime(2026, 10, 26, tzinfo=IST)
     daily = [Candle(day - timedelta(days=i), 1000, 1100, 1000, 1050) for i in range(20, 0, -1)]
     minute_bars = []
@@ -112,15 +112,31 @@ def test_intraday_breakout_matches_pine_stop_fills_fixed_size_and_commission():
     minute_bars.append(Candle(day.replace(hour=10, minute=30), 1000.5, 1005, 970, 980))
     dep = Deployment(
         key="pine-breakout", strategy=IntradayBreakout, symbol=SYM, timeframe="1m", quantity=65,
-        backtest_fixed_quantity=65, backtest_commission_per_unit=1,
+        backtest_fixed_quantity=65,
     )
     sim = Simulation(dep, SYM, "1m", daily=daily, capital=100_000)
     asyncio.run(sim.run(minute_bars))
 
     first = sim.trades[0]
     assert (first.direction, first.quantity, first.entry_price, first.exit_price) == ("LONG", 65, 1001, 976)
-    assert first.commission == 130
-    assert first.pnl == (976 - 1001) * 65 - 130
+    assert first.pnl == (976 - 1001) * 65
+
+
+def test_trade_log_reports_gross_short_loss_and_break_even():
+    dep = Deployment(key="gross", strategy=EveryBar, symbol=SYM, quantity=65)
+    sim = Simulation(dep, SYM, "1m", daily=[], fixed_quantity=65)
+    sim.mark(25_578.60, sim.now)
+    sim.request(-65, "Cross below")
+    sim.mark(25_578.70, sim.now)
+    sim.request(65, "Reverse")
+    sim.request(65, "Buy")
+    sim.request(-65, "Exit at entry")
+
+    assert [(row["pnl"], row["cum_pnl"], row["commission"]) for row in trade_rows(sim.trades)] == [
+        (-6.50, -6.50, 0.0), (0.0, -6.50, 0.0),
+    ]
+    stats = summarize(sim.trades)
+    assert (stats["trades"], stats["losses"], stats["net_pnl"]) == (2, 1, -6.50)
 
 
 def test_intraday_breakout_rounds_stops_to_the_tick_like_pine():

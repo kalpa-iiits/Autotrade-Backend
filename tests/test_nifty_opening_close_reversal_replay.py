@@ -59,7 +59,6 @@ def simulation(path="high_first"):
         quantity=65,
         max_orders_per_day=5_000,
         backtest_fixed_quantity=1,
-        backtest_commission_per_unit=1,
     )
     return Simulation(deployment, SYMBOL, "1m", daily=[])
 
@@ -81,8 +80,7 @@ def test_pdf_worked_example_and_last_minute_square_off():
         ("SHORT", 24_999.95, 25_000.05, "REVERSE"),
         ("LONG", 25_000.05, 25_020, "EOD"),
     ]
-    assert sum(t.pnl for t in sim.trades) == pytest.approx(63.85)
-    assert sum(t.commission for t in sim.trades) == 6
+    assert sum(t.pnl for t in sim.trades) == pytest.approx(69.85)
     assert sim.trades[-1].exit_at == datetime.combine(DAY, SESSION_CLOSE, IST)
     assert sim.position == 0
 
@@ -151,7 +149,7 @@ def test_replay_hook_without_a_complete_opening_candle_never_opens():
     assert sim.position == 0
 
 
-def test_deployment_report_uses_pdf_costs_and_annual_realized_drawdown():
+def test_deployment_report_uses_gross_pnl_and_annual_realized_drawdown():
     deployment = next(dep for dep in DEPLOYMENTS if dep.key == "nifty-opening-close-reversal-atm-options")
     next_year = date(2027, 1, 4)
     opening_cross = {time(9, 20): (25_050,) * 4}
@@ -162,8 +160,9 @@ def test_deployment_report_uses_pdf_costs_and_annual_realized_drawdown():
     history = History(bars, daily=[], since=DAY)
     report = _run_sync(deployment, SYMBOL, "1m", history, DAY, next_year, 500_000, 100).report()
 
-    assert report["fixed_quantity"] == report["commission_per_unit"] == 1
+    assert report["fixed_quantity"] == 1
+    assert report["commission_per_unit"] == 0
     assert report["summary"]["all"]["trades"] == 2
-    assert report["summary"]["all"]["net_pnl"] == -102
-    assert report["summary"]["all"]["max_drawdown"] == 51
+    assert report["summary"]["all"]["net_pnl"] == -98
+    assert report["summary"]["all"]["max_drawdown"] == 49
     assert "open–high–low–close" in report["assumptions"][0]

@@ -62,7 +62,6 @@ DEPLOYMENTS: list[Deployment] = [
         max_position=1_800,
         max_orders_per_day=1_000,
         backtest_fixed_quantity=65,
-        backtest_commission_per_unit=0,
     ),
     Deployment(
         key="nifty-second-candle-breakout-options",
@@ -85,7 +84,6 @@ DEPLOYMENTS: list[Deployment] = [
         max_orders_per_day=1_000,
         backtest_initial_capital=500_000,
         backtest_fixed_quantity=65,
-        backtest_commission_per_unit=0,
     ),
     Deployment(
         key="nifty-intraday-limited",
@@ -107,7 +105,6 @@ DEPLOYMENTS: list[Deployment] = [
         max_orders_per_day=10,
         backtest_initial_capital=500_000,
         backtest_fixed_quantity=65,
-        backtest_commission_per_unit=0,
     ),
     # Hedged current-month futures: buy the 500-point OTM option before opening/reversing the
     # future, so the broker can apply the lower hedged margin. Update the future at monthly roll.
@@ -159,7 +156,6 @@ DEPLOYMENTS: list[Deployment] = [
         max_orders_per_day=100,
         backtest_initial_capital=1_000_000,
         backtest_fixed_quantity=65,
-        backtest_commission_per_unit=0,
     ),
     # The experimental candidate reuses the adaptive seller's complete option execution path.
     # Its isolated class changes the initial NIFTY stop to 0.10%; sizing remains frontend-editable
@@ -179,7 +175,6 @@ DEPLOYMENTS: list[Deployment] = [
         max_orders_per_day=200,
         backtest_initial_capital=1_000_000,
         backtest_fixed_quantity=65,
-        backtest_commission_per_unit=0,
     ),
     # Intraday breakout (ported from the TradingView script). By default an instance trades one
     # futures lot (65); users can pick another fixed quantity or capital per trade in the app,
@@ -202,9 +197,6 @@ DEPLOYMENTS: list[Deployment] = [
         max_order_qty=5_000,
         max_position=1_800,
         max_orders_per_day=20,
-        # The reference TradingView report has commission overridden to zero: its trade-level
-        # "Net P&L" equals raw price P&L (for example, 78.15 points × 65 = ₹5,079.75).
-        backtest_commission_per_unit=0,
     ),
     # The same breakout signals on the NIFTY 50 index, traded with options 300 points in the
     # money: a CE on a long signal, a PE on a short one, sold when the index trade exits. Sized in
@@ -240,7 +232,6 @@ DEPLOYMENTS: list[Deployment] = [
         max_orders_per_day=100,
         backtest_initial_capital=200_000,
         backtest_fixed_quantity=65,
-        backtest_commission_per_unit=0,
     ),
     Deployment(
         key="smart-money-concepts-puts",
@@ -255,7 +246,6 @@ DEPLOYMENTS: list[Deployment] = [
         max_orders_per_day=100,
         backtest_initial_capital=200_000,
         backtest_fixed_quantity=65,
-        backtest_commission_per_unit=0,
     ),
     Deployment(
         key="sbin-sma-1m",
@@ -281,6 +271,5 @@ DEPLOYMENTS: list[Deployment] = [
         # cannot approach this many orders within one session at its normal cadence.
         max_orders_per_day=100_000,
         backtest_fixed_quantity=1,
-        backtest_commission_per_unit=1.0,
     ),
 ]
