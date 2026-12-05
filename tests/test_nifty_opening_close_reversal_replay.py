@@ -160,9 +160,9 @@ def test_deployment_report_uses_gross_pnl_and_annual_realized_drawdown():
     history = History(bars, daily=[], since=DAY)
     report = _run_sync(deployment, SYMBOL, "1m", history, DAY, next_year, 500_000, 100).report()
 
-    assert report["fixed_quantity"] == 1
+    assert report["fixed_quantity"] == 65
     assert report["commission_per_unit"] == 0
     assert report["summary"]["all"]["trades"] == 2
-    assert report["summary"]["all"]["net_pnl"] == -98
-    assert report["summary"]["all"]["max_drawdown"] == 49
+    assert report["summary"]["all"]["net_pnl"] == -98 * 65
+    assert report["summary"]["all"]["max_drawdown"] == 49 * 65
     assert "open–high–low–close" in report["assumptions"][0]

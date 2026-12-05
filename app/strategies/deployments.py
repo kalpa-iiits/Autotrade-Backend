@@ -270,6 +270,6 @@ DEPLOYMENTS: list[Deployment] = [
         # Platform ceiling only. The signal has no daily trade cap, and the paper feed
         # cannot approach this many orders within one session at its normal cadence.
         max_orders_per_day=100_000,
-        backtest_fixed_quantity=1,
+        backtest_fixed_quantity=65,
     ),
 ]
