@@ -22,6 +22,14 @@ SPOT_TICK = 0.05
 ReplayPath = Literal["high_first", "low_first"]
 
 
+def opening_close_cross_prices(reference: float) -> tuple[float, float]:
+    return round(reference - SPOT_TICK, 2), round(reference + SPOT_TICK, 2)
+
+
+def opening_close_take_profit(entry_spot: float, side: int) -> float:
+    return round(entry_spot + side * TAKE_PROFIT_POINTS, 2)
+
+
 def complete_session_candles(candles: Iterable[Candle]) -> Iterator[Candle]:
     """Replay complete regular sessions so an unobserved minute cannot hide a crossing."""
     for day, candles_for_day in groupby(candles, lambda candle: candle.start.astimezone(IST).date()):
@@ -61,10 +69,7 @@ class OpeningCloseReversalReplay:
             if at == self._next_opening_minute:
                 self._next_opening_minute += ONE_MINUTE
                 if self._next_opening_minute.time() == REFERENCE_READY:
-                    self._cross_prices = (
-                        round(candle.close - SPOT_TICK, 2),
-                        round(candle.close + SPOT_TICK, 2),
-                    )
+                    self._cross_prices = opening_close_cross_prices(candle.close)
             return
         if self._cross_prices is None:
             return
@@ -110,7 +115,7 @@ class OpeningCloseReversalReplay:
         else:
             await self.ctx.sell_at(price, at, "Opening-close cross below")
         if self.ctx.position:
-            self._take_profit = round(price + side * TAKE_PROFIT_POINTS, 2)
+            self._take_profit = opening_close_take_profit(price, side)
 
     async def _exit(self, price: float, at: datetime, reason: str) -> None:
         self.ctx.mark(price, at)

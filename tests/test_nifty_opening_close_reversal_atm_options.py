@@ -32,6 +32,7 @@ class OptionContext:
     recoverable_strategy_state = None
 
     def __init__(self, *, defer_close=False, defer_entry=False):
+        self.session_day = START.date()
         self.position = 0
         self.held_symbol = None
         self.last_price = None
@@ -56,8 +57,8 @@ class OptionContext:
 
     async def option_contracts(self):
         return [
-            OptionContract(CE, "CE", REFERENCE, START.date(), LOT),
-            OptionContract(PE, "PE", REFERENCE, START.date(), LOT),
+            OptionContract(CE, "CE", REFERENCE, self.session_day, LOT),
+            OptionContract(PE, "PE", REFERENCE, self.session_day, LOT),
             OptionContract("NSE:NIFTY26D1025000PE", "PE", REFERENCE,
                            START.date() + timedelta(days=7), LOT),
         ]
@@ -125,12 +126,12 @@ async def send_tick(strategy, ctx, at, price):
     await strategy.on_tick(Tick(SYMBOL, price, at))
 
 
-async def observe_opening_candle(strategy, ctx, *, omit_middle=False):
+async def observe_opening_candle(strategy, ctx, *, omit_middle=False, start=START):
     for second in range(0, 300):
         if omit_middle and 90 <= second < 150:
             continue
         price = {10: 25_030.0, 120: 24_970.0, 298: 25_010.0}.get(second, REFERENCE)
-        await send_tick(strategy, ctx, START + timedelta(seconds=second), price)
+        await send_tick(strategy, ctx, start + timedelta(seconds=second), price)
     assert ctx.orders == []
 
 
@@ -146,6 +147,8 @@ def test_crosses_fixed_reference_intraminute_and_targets_each_spot_entry():
             at = REFERENCE_READY
 
             await send_tick(strategy, ctx, at, REFERENCE)
+            await send_tick(strategy, ctx, at + timedelta(milliseconds=250), 25_000.01)
+            await send_tick(strategy, ctx, at + timedelta(milliseconds=500), 24_999.99)
             assert ctx.orders == []
 
             await send_tick(strategy, ctx, at + timedelta(seconds=1), 25_000.05)
@@ -160,6 +163,7 @@ def test_crosses_fixed_reference_intraminute_and_targets_each_spot_entry():
             await send_tick(strategy, ctx, at + timedelta(seconds=4), 25_020.0)
             await send_tick(strategy, ctx, at + timedelta(seconds=5), REFERENCE)
             await send_tick(strategy, ctx, at + timedelta(seconds=6), 25_000.05)
+            await send_tick(strategy, ctx, at + timedelta(seconds=6, milliseconds=500), 24_999.99)
             assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT)]
 
             await send_tick(strategy, ctx, at + timedelta(seconds=7), 24_999.95)
@@ -245,29 +249,35 @@ def test_late_reversal_close_continues_to_flat_without_opening_another_option():
 
 
 @pytest.mark.parametrize("defer_entry", [False, True])
-def test_cutoff_clock_flattens_even_without_a_new_tick_and_contains_partial_fill(defer_entry):
+@pytest.mark.parametrize("start, cutoff_minute", [(START, 24), (START.replace(day=7), 19)])
+def test_cutoff_clock_flattens_even_without_a_new_tick_and_contains_partial_fill(
+    defer_entry, start, cutoff_minute,
+):
     async def scenario():
         ctx = OptionContext(defer_entry=defer_entry)
+        ctx.session_day = start.date()
         strategy = NiftyOpeningCloseReversalATMOptions(
             NiftyOpeningCloseReversalATMOptions.Params(), ctx, 60,
         )
         await strategy.on_start()
         try:
-            await observe_opening_candle(strategy, ctx)
-            at = REFERENCE_READY
-            while at < CUTOFF - timedelta(seconds=1):
+            await observe_opening_candle(strategy, ctx, start=start)
+            cutoff = start.replace(hour=15, minute=cutoff_minute)
+            at = start + timedelta(minutes=5)
+            while at < cutoff - timedelta(seconds=1):
                 await send_tick(strategy, ctx, at, REFERENCE)
                 at += timedelta(seconds=4)
-            await send_tick(strategy, ctx, CUTOFF - timedelta(seconds=1), 24_999.95)
-            await strategy.on_clock(CUTOFF - timedelta(milliseconds=100))
+            await send_tick(strategy, ctx, cutoff - timedelta(seconds=1), 24_999.95)
+            await strategy.on_clock(cutoff - timedelta(milliseconds=100))
             assert ctx.orders == [("BUY", PE, LOT)]
+            assert ctx.entry_limits[0].submit_before == cutoff
 
-            await strategy.on_clock(CUTOFF)
+            await strategy.on_clock(cutoff)
             assert len(ctx.cancellations) == int(defer_entry)
             assert ctx.orders == [("BUY", PE, LOT), ("SELL", PE, 25 if defer_entry else LOT)]
             assert ctx.position == 0
 
-            await send_tick(strategy, ctx, CUTOFF + timedelta(seconds=1), 25_000.05)
+            await send_tick(strategy, ctx, cutoff + timedelta(seconds=1), 25_000.05)
             assert len(ctx.orders) == 2
         finally:
             await strategy.on_stop()

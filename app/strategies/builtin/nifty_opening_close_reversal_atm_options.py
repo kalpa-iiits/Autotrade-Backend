@@ -14,10 +14,12 @@ from app.strategies.base import MARKET_OPEN, OptionEntryLimits, Strategy, Tick
 from app.strategies.builtin.nifty_opening_close_reversal_replay import (
     IST,
     REFERENCE_READY,
-    TAKE_PROFIT_POINTS,
+    SPOT_TICK,
     OpeningCloseReversalReplay,
     ReplayPath,
     complete_session_candles,
+    opening_close_cross_prices,
+    opening_close_take_profit,
 )
 from app.strategies.builtin.nifty_previous_candle_reversal_atm_options import ATMOptionLegs
 
@@ -30,8 +32,17 @@ LOCAL_DISPATCH_TARGET_MS = 2.0
 ENTRY_DISPATCH_MS = 50
 ENTRY_DISPATCH_NS = ENTRY_DISPATCH_MS * 1_000_000
 EXIT_RETRY = timedelta(milliseconds=500)
-LIVE_SQUARE_OFF = time(15, 24)
-SQUARE_OFF_REASON = "15:24 IST FYERS intraday square-off"
+FYERS_CUTOFF_CHANGE = date(2026, 12, 7)
+LEGACY_LIVE_SQUARE_OFF = time(15, 24)
+LIVE_SQUARE_OFF = time(15, 19)
+LIVE_SQUARE_OFF_NOTE = (
+    f"Live FYERS square-off starts at {LIVE_SQUARE_OFF:%H:%M} IST from "
+    f"{FYERS_CUTOFF_CHANGE:%d %b %Y}, one minute before FYERS risk management"
+)
+
+
+def live_square_off(day: date) -> time:
+    return LEGACY_LIVE_SQUARE_OFF if day < FYERS_CUTOFF_CHANGE else LIVE_SQUARE_OFF
 
 
 class _OpeningCloseATMOptions(ATMOptionLegs):
@@ -150,7 +161,7 @@ class _OpeningCloseATMOptions(ATMOptionLegs):
             symbol=contract.symbol,
             product=Product.INTRADAY,
             option_entry_limits=OptionEntryLimits(
-                submit_before=datetime.combine(today, LIVE_SQUARE_OFF, IST),
+                submit_before=datetime.combine(today, live_square_off(today), IST),
                 max_quote_age_ms=self.max_quote_age_ms,
                 max_spread_pct=self.max_spread_pct,
                 stream_only=True,
@@ -179,7 +190,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
     name = "nifty_opening_close_reversal_atm_options"
     description = (
         "Trade one NIFTY option lot at the ATM strike fixed by the 09:20 spot reference. "
-        "Take profit at 50 spot points. Live FYERS intraday execution squares off at 15:24 IST."
+        f"Take profit at 50 spot points. {LIVE_SQUARE_OFF_NOTE}."
     )
     tags = ("NIFTY", "Reversal", "ATM options", "Low latency")
     timeframes = ("1m",)
@@ -197,7 +208,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
     backtest_note = (
         "NIFTY spot replay of complete 1-minute sessions, with 2 points of modeled round-trip "
         "cost per unit. The default intraminute path is open–high–low–close. "
-        "Historical spot replay uses the PDF's 15:30 exit. Live FYERS orders square off at 15:24."
+        f"Historical spot replay exits at 15:30 IST. {LIVE_SQUARE_OFF_NOTE}."
     )
     backtest_realized_drawdown = True
 
@@ -226,20 +237,23 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
                 "Use the NIFTY spot close of the 09:15–09:20 IST candle for the entire session",
                 "Pin the nearest listed strike with a call and a put in the nearest expiry. Choose the lower strike on a tie",
                 "Subscribe to the pinned call and put for the session",
-                "Evaluate every print from 09:20. A price equal to the reference leaves the signal unchanged",
+                f"Evaluate every print from 09:20. Prices less than {SPOT_TICK:g} points from the "
+                "reference leave the signal unchanged",
             ]},
             {"kind": "entry_long", "title": "Above the reference", "conditions": [
-                "On the first strict print above the reference or a cross from below, buy one ATM CE lot",
+                f"Buy one ATM CE lot when spot first reaches {SPOT_TICK:g} points above the "
+                "reference or returns to that side from below",
                 "Close any held PE and confirm the fill before buying the CE",
             ]},
             {"kind": "entry_short", "title": "Below the reference", "conditions": [
-                "On the first strict print below the reference or a cross from above, buy one ATM PE lot",
+                f"Buy one ATM PE lot when spot first reaches {SPOT_TICK:g} points below the "
+                "reference or returns to that side from above",
                 "Close any held CE and confirm the fill before buying the PE",
             ]},
             {"kind": "exit", "title": "50-point target and session close", "conditions": [
                 "Exit at 50 NIFTY spot points in the direction of the trade from its entry signal",
                 "After the target, wait for a fresh cross. The signal has no stop or daily trade cap",
-                "Start live square-off at 15:24 IST, before FYERS intraday risk management starts",
+                LIVE_SQUARE_OFF_NOTE,
             ]},
             {"kind": "risk", "title": "Execution safeguards", "conditions": [
                 "Use protected limits on one nearest-expiry ATM contract at a time, including expiry day",
@@ -282,6 +296,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
             self.legs.clear_pair()
         self._opening_minute: int | None = None
         self._reference: float | None = None
+        self._cross_prices: tuple[float, float] | None = None
         self._opening_close: float | None = None
         self._last_tick_at: datetime | None = None
         self._dropped_ticks = getattr(self.ctx, "dropped_ticks", 0)
@@ -318,13 +333,13 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         self._direction = 0
         self._entry_spot = None
 
-    def _square_off(self) -> None:
+    def _square_off(self, cutoff: time) -> None:
         if not self._finished:
             self._retry_at = None
         self._finished = True
         self._direction = 0
         self._entry_spot = None
-        self._exit_reason = SQUARE_OFF_REASON
+        self._exit_reason = f"{cutoff:%H:%M} IST FYERS intraday square-off"
 
     async def on_tick(self, tick: Tick) -> None:
         if self.legs is None:
@@ -333,8 +348,9 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         if now.time() < MARKET_OPEN:
             return
         self._start_day(now.date())
-        if now.time() >= LIVE_SQUARE_OFF:
-            self._square_off()
+        cutoff = live_square_off(now.date())
+        if now.time() >= cutoff:
+            self._square_off(cutoff)
         elif not self._halted and not self._finished:
             last_tick = self._last_tick_at
             if (
@@ -365,8 +381,8 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
                 return
 
         self._last_tick_at = now
-        if self._reference is not None:
-            self._signal(spot, received_ns)
+        if self._cross_prices is not None:
+            self._signal(spot, received_ns, self._cross_prices)
 
     def _capture_reference(self) -> bool:
         reference = self._opening_close
@@ -377,10 +393,12 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
             self._halt("no valid call and put pair was listed in the nearest expiry")
             return False
         self._reference = reference
+        self._cross_prices = opening_close_cross_prices(reference)
         return True
 
-    def _signal(self, spot: float, received_ns: int) -> None:
-        side = (spot > self._reference) - (spot < self._reference)
+    def _signal(self, spot: float, received_ns: int, cross_prices: tuple[float, float]) -> None:
+        sell_at, buy_at = cross_prices
+        side = (spot >= buy_at) - (spot <= sell_at)
         if side and side != self._last_side:
             self._last_side = side
             self._direction = side
@@ -388,7 +406,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
             self._entry_trigger_ns = received_ns
             self._exit_reason = "Opposite cross of the 09:20 NIFTY spot reference"
         elif self._direction and self._entry_spot is not None:
-            target = self._entry_spot + self._direction * TAKE_PROFIT_POINTS
+            target = opening_close_take_profit(self._entry_spot, self._direction)
             if self._direction * (spot - target) >= 0:
                 self._direction = 0
                 self._entry_spot = None
@@ -401,8 +419,9 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         if now.time() < MARKET_OPEN:
             return
         self._start_day(now.date())
-        if now.time() >= LIVE_SQUARE_OFF:
-            self._square_off()
+        cutoff = live_square_off(now.date())
+        if now.time() >= cutoff:
+            self._square_off(cutoff)
         elif self._last_tick_at is not None and now - self._last_tick_at > SPOT_TIMEOUT:
             self._halt("NIFTY spot feed stopped")
         elif now.time() >= REFERENCE_READY and not self._halted and self._reference is None:
@@ -517,10 +536,11 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
 
     async def on_stop(self) -> None:
         if self.legs is not None:
-            self._square_off()
+            now = datetime.now(IST)
+            self._square_off(live_square_off(now.date()))
             self._exit_reason = "Opening-close reversal stopped"
             try:
-                await self._drive_execution(datetime.now(IST))
+                await self._drive_execution(now)
             finally:
                 await self.legs.stop()
 
