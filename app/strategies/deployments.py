@@ -18,6 +18,7 @@ from app.strategies.builtin.intraday_breakout_options import IntradayBreakoutOpt
 from app.strategies.builtin.nifty_adaptive_premium_reset_13l import (
     NiftyAdaptivePremiumReset13LStrategy,
 )
+from app.strategies.builtin.nifty_immediate_100_reversal_atm_options import NiftyImmediate100ReversalATMOptions
 from app.strategies.builtin.nifty_intraday_limited_options import NiftyIntradayLimitedOptions
 from app.strategies.builtin.nifty_opening_close_reversal_atm_options import (
     NIFTY_SPOT,
@@ -55,6 +56,18 @@ DEPLOYMENTS: list[Deployment] = [
         max_position=1_800,
         # Platform ceiling only. The signal has no daily trade cap, and the paper feed
         # cannot approach this many orders within one session at its normal cadence.
+        max_orders_per_day=100_000,
+        backtest_fixed_quantity=65,
+    ),
+    Deployment(
+        key="nifty-immediate-100-reversal-atm-options",
+        label="NIFTY Opening-Close Reversal · Immediate ±100 · ATM Options",
+        strategy=NiftyImmediate100ReversalATMOptions,
+        symbol=NIFTY_SPOT,
+        timeframe="1m",
+        quantity=65,
+        max_order_qty=1_800,
+        max_position=1_800,
         max_orders_per_day=100_000,
         backtest_fixed_quantity=65,
     ),
