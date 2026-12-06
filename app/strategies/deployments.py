@@ -45,6 +45,20 @@ from app.strategies.deployment import Deployment
 
 DEPLOYMENTS: list[Deployment] = [
     Deployment(
+        key="nifty-opening-close-reversal-atm-options",
+        label="NIFTY Opening-Close Reversal · ATM Options",
+        strategy=NiftyOpeningCloseReversalATMOptions,
+        symbol=NIFTY_SPOT,
+        timeframe="1m",
+        quantity=65,
+        max_order_qty=1_800,
+        max_position=1_800,
+        # Platform ceiling only. The signal has no daily trade cap, and the paper feed
+        # cannot approach this many orders within one session at its normal cadence.
+        max_orders_per_day=100_000,
+        backtest_fixed_quantity=65,
+    ),
+    Deployment(
         key="nifty-previous-candle-reversal-atm-options",
         label="NIFTY Previous-Candle Reversal · ATM Options",
         strategy=NiftyPreviousCandleReversalATMOptions,
@@ -257,19 +271,5 @@ DEPLOYMENTS: list[Deployment] = [
         max_order_qty=1_800,
         max_position=1_800,
         max_orders_per_day=10,
-    ),
-    Deployment(
-        key="nifty-opening-close-reversal-atm-options",
-        label="NIFTY Opening-Close Reversal · ATM Options",
-        strategy=NiftyOpeningCloseReversalATMOptions,
-        symbol=NIFTY_SPOT,
-        timeframe="1m",
-        quantity=65,
-        max_order_qty=1_800,
-        max_position=1_800,
-        # Platform ceiling only. The signal has no daily trade cap, and the paper feed
-        # cannot approach this many orders within one session at its normal cadence.
-        max_orders_per_day=100_000,
-        backtest_fixed_quantity=65,
     ),
 ]
