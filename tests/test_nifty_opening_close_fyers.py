@@ -189,8 +189,10 @@ def test_opening_close_strategy_routes_and_flattens_fyers_intraday_options(
         assert order.order_type == OrderType.LIMIT
 
         await market_tick(at + timedelta(seconds=1), reference + 50.05)
+        assert await broker.get_orders() == [order]
+        await market_tick(at + timedelta(seconds=2), reference + 17.05)
         assert await broker.get_positions() == []
-        at += timedelta(seconds=2)
+        at += timedelta(seconds=3)
         while at < closing - timedelta(seconds=1):
             await market_tick(at, reference + 0.05)
             at += timedelta(seconds=4)
@@ -231,7 +233,7 @@ def test_opening_close_strategy_routes_and_flattens_fyers_intraday_options(
         assert timing["dispatch_target_ms"] == 2.0
         assert isinstance(timing["dispatch_target_met"], bool)
     assert {s["reason"] for s in signals if s["side"] == Side.SELL} == {
-        "50-point NIFTY spot take profit", "15:19 IST FYERS intraday square-off",
+        "NIFTY spot trailing stop", "15:19 IST FYERS intraday square-off",
     }
 
 
@@ -369,7 +371,8 @@ def test_opening_close_flattens_when_a_fresh_streamed_bid_is_unavailable(
         assert entry.status == OrderStatus.FILLED
 
         stream_available = False
-        await market_tick(at + timedelta(seconds=1), reference + 50.05)
+        await market_tick(at + timedelta(seconds=1), reference + 11.05)
+        await market_tick(at + timedelta(seconds=2), reference + 10.05)
         _, exit_order = await broker.get_orders()
         assert exit_order.side == Side.SELL and exit_order.symbol == entry.symbol
         assert exit_order.status == OrderStatus.FILLED
@@ -392,7 +395,8 @@ def test_opening_close_never_sells_a_position_converted_out_of_intraday(
         assert entry.symbol == CE
 
         broker.positions[(CE, Product.DELIVERY)] = broker.positions.pop((CE, Product.INTRADAY))
-        await market_tick(at + timedelta(seconds=1), reference + 50.05)
+        await market_tick(at + timedelta(seconds=1), reference + 11.05)
+        await market_tick(at + timedelta(seconds=2), reference + 10.05)
         assert await broker.get_orders() == [entry]
         assert await broker.get_position_quantity(CE, Product.DELIVERY) == entry.quantity
 

@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 IST = ZoneInfo("Asia/Kolkata")
 REFERENCE_READY = time(9, 20)
 SESSION_CLOSE = time(15, 30)
-TAKE_PROFIT_POINTS = 50.0
+TRAILING_STOP_STAGES = ((11, 10), (13, 12), (18, 17))
 ONE_MINUTE = timedelta(minutes=1)
 SPOT_TICK = 0.05
 ReplayPath = Literal["high_first", "low_first"]
@@ -26,8 +26,18 @@ def opening_close_cross_prices(reference: float) -> tuple[float, float]:
     return round(reference - SPOT_TICK, 2), round(reference + SPOT_TICK, 2)
 
 
-def opening_close_take_profit(entry_spot: float, side: int) -> float:
-    return round(entry_spot + side * TAKE_PROFIT_POINTS, 2)
+def opening_close_trailing_stop(
+    entry_spot: float, side: int, price: float, stop: float | None,
+) -> float | None:
+    """Advance the stop to the highest reached stage, keeping any tighter stop."""
+    for trigger_points, locked_points in reversed(TRAILING_STOP_STAGES):
+        trigger = round(entry_spot + side * trigger_points, 2)
+        if side * (price - trigger) >= 0:
+            candidate = round(entry_spot + side * locked_points, 2)
+            if stop is None or side * (candidate - stop) > 0:
+                return candidate
+            break
+    return stop
 
 
 def complete_session_candles(candles: Iterable[Candle]) -> Iterator[Candle]:
@@ -52,7 +62,8 @@ class OpeningCloseReversalReplay:
         self._session_close: datetime | None = None
         self._cross_prices: tuple[float, float] | None = None
         self._side = 0
-        self._take_profit: float | None = None
+        self._entry_spot: float | None = None
+        self._stop: float | None = None
 
     async def on_backtest_candle(self, candle: Candle) -> None:
         at = candle.start.astimezone(IST)
@@ -63,7 +74,8 @@ class OpeningCloseReversalReplay:
             self._session_close = datetime.combine(at.date(), SESSION_CLOSE, IST)
             self._cross_prices = None
             self._side = 0
-            self._take_profit = None
+            self._entry_spot = None
+            self._stop = None
 
         if at.time() < REFERENCE_READY:
             if at == self._next_opening_minute:
@@ -76,35 +88,43 @@ class OpeningCloseReversalReplay:
 
         sell_at, buy_at = self._cross_prices
         self.ctx.mark(candle.open, at)
-        if self._at_target(candle.open):
-            await self._exit(candle.open, at, "TRADE_TP")
+        if self._triggered_stop(candle.open) is not None:
+            await self._exit(candle.open, at, "TRADE_SL")
         if candle.open >= buy_at:
             await self._cross(1, candle.open, at)
         elif candle.open <= sell_at:
             await self._cross(-1, candle.open, at)
+        self._advance_stop(candle.open)
 
         extremes = (candle.high, candle.low) if self._high_first else (candle.low, candle.high)
         previous = candle.open
         for price in (*extremes, candle.close):
+            # Along either path, a profit stop is reached before the opposite reference cross.
+            if (stop := self._triggered_stop(price)) is not None:
+                await self._exit(stop, at, "TRADE_SL")
             if previous < buy_at <= price:
                 await self._cross(1, buy_at, at)
             elif price <= sell_at < previous:
                 await self._cross(-1, sell_at, at)
-            if self._take_profit is not None and self._at_target(price):
-                await self._exit(self._take_profit, at, "TRADE_TP")
+            self._advance_stop(price)
             self.ctx.mark(price, at)
             previous = price
 
         if at + ONE_MINUTE == self._session_close and self.ctx.position:
             await self._exit(candle.close, self._session_close, "EOD")
 
-    def _at_target(self, price: float) -> bool:
-        if self._take_profit is None:
-            return False
-        return price >= self._take_profit if self._side > 0 else price <= self._take_profit
+    def _triggered_stop(self, price: float) -> float | None:
+        stop = self._stop
+        if stop is not None and self._side * (price - stop) <= 0:
+            return stop
+        return None
+
+    def _advance_stop(self, price: float) -> None:
+        if self._entry_spot is not None:
+            self._stop = opening_close_trailing_stop(self._entry_spot, self._side, price, self._stop)
 
     async def _cross(self, side: int, price: float, at: datetime) -> None:
-        # The last crossed side stays armed even after the take-profit flattens the position.
+        # Preserve the last crossed side after a stop exit so a same-side print cannot reenter.
         if side == self._side:
             return
         if self.ctx.position:
@@ -115,9 +135,10 @@ class OpeningCloseReversalReplay:
         else:
             await self.ctx.sell_at(price, at, "Opening-close cross below")
         if self.ctx.position:
-            self._take_profit = opening_close_take_profit(price, side)
+            self._entry_spot = price
 
     async def _exit(self, price: float, at: datetime, reason: str) -> None:
         self.ctx.mark(price, at)
         await self.ctx.exit_at(price, at, reason)
-        self._take_profit = None
+        self._entry_spot = None
+        self._stop = None

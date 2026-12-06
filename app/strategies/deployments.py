@@ -260,7 +260,7 @@ DEPLOYMENTS: list[Deployment] = [
     ),
     Deployment(
         key="nifty-opening-close-reversal-atm-options",
-        label="NIFTY Opening-Close Reversal · TP 50 · ATM Options",
+        label="NIFTY Opening-Close Reversal · ATM Options",
         strategy=NiftyOpeningCloseReversalATMOptions,
         symbol=NIFTY_SPOT,
         timeframe="1m",

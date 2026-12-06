@@ -15,11 +15,12 @@ from app.strategies.builtin.nifty_opening_close_reversal_replay import (
     IST,
     REFERENCE_READY,
     SPOT_TICK,
+    TRAILING_STOP_STAGES,
     OpeningCloseReversalReplay,
     ReplayPath,
     complete_session_candles,
     opening_close_cross_prices,
-    opening_close_take_profit,
+    opening_close_trailing_stop,
 )
 from app.strategies.builtin.nifty_previous_candle_reversal_atm_options import ATMOptionLegs
 
@@ -190,7 +191,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
     name = "nifty_opening_close_reversal_atm_options"
     description = (
         "Trade one NIFTY option lot at the ATM strike fixed by the 09:20 spot reference. "
-        f"Take profit at 50 spot points. {LIVE_SQUARE_OFF_NOTE}."
+        f"Use a three-stage in-memory trailing stop on NIFTY spot. {LIVE_SQUARE_OFF_NOTE}."
     )
     tags = ("NIFTY", "Reversal", "ATM options", "Low latency")
     timeframes = ("1m",)
@@ -224,7 +225,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         path = "open–high–low–close" if params.replay_path == "high_first" else "open–low–high–close"
         return (
             f"Complete NIFTY spot sessions, using the {path} path for each one-minute candle",
-            "Intraminute crosses fill 0.05 points past the reference and targets fill at touch. "
+            "Intraminute crosses fill 0.05 points past the reference and armed stops fill at touch. "
             "Gaps through either fill at the minute open",
             "The 15:30 exit uses the 15:29 minute close. Gross P&L is before commission, taxes and slippage",
             "Drawdown uses realized net P&L after each completed trade, starting at zero each year",
@@ -250,9 +251,11 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
                 "reference or returns to that side from above",
                 "Close any held CE and confirm the fill before buying the PE",
             ]},
-            {"kind": "exit", "title": "50-point target and session close", "conditions": [
-                "Exit at 50 NIFTY spot points in the direction of the trade from its entry signal",
-                "After the target, wait for a fresh cross. The signal has no stop or daily trade cap",
+            {"kind": "exit", "title": "Three-stage trailing stop and session close", "conditions": [
+                *(f"A favorable move of {trigger} spot points from the entry signal locks {locked} spot points"
+                  for trigger, locked in TRAILING_STOP_STAGES),
+                "Keep the stop in strategy memory and tighten it as soon as spot reaches a higher stage",
+                "Exit on a touch or breach of the armed stop, then wait for an opposite cross",
                 LIVE_SQUARE_OFF_NOTE,
             ]},
             {"kind": "risk", "title": "Execution safeguards", "conditions": [
@@ -303,6 +306,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         self._last_side = 0
         self._direction = 0
         self._entry_spot: float | None = None
+        self._trailing_stop: float | None = None
         self._entry_trigger_ns: int | None = None
         self._entry_requested = 0
         self._entry_started: datetime | None = None
@@ -332,6 +336,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         self._halted = True
         self._direction = 0
         self._entry_spot = None
+        self._trailing_stop = None
 
     def _square_off(self, cutoff: time) -> None:
         if not self._finished:
@@ -339,6 +344,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         self._finished = True
         self._direction = 0
         self._entry_spot = None
+        self._trailing_stop = None
         self._exit_reason = f"{cutoff:%H:%M} IST FYERS intraday square-off"
 
     async def on_tick(self, tick: Tick) -> None:
@@ -399,18 +405,27 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
     def _signal(self, spot: float, received_ns: int, cross_prices: tuple[float, float]) -> None:
         sell_at, buy_at = cross_prices
         side = (spot >= buy_at) - (spot <= sell_at)
+        stop = self._trailing_stop
+        stop_hit = stop is not None and self._direction * (spot - stop) <= 0
+        if stop_hit:
+            self._direction = 0
+            self._entry_spot = None
+            self._trailing_stop = None
+            if self._close_started is None:
+                self._exit_reason = "NIFTY spot trailing stop"
+
         if side and side != self._last_side:
             self._last_side = side
             self._direction = side
             self._entry_spot = spot
+            self._trailing_stop = None
             self._entry_trigger_ns = received_ns
-            self._exit_reason = "Opposite cross of the 09:20 NIFTY spot reference"
-        elif self._direction and self._entry_spot is not None:
-            target = opening_close_take_profit(self._entry_spot, self._direction)
-            if self._direction * (spot - target) >= 0:
-                self._direction = 0
-                self._entry_spot = None
-                self._exit_reason = "50-point NIFTY spot take profit"
+            if not stop_hit and self._close_started is None:
+                self._exit_reason = "Opposite cross of the 09:20 NIFTY spot reference"
+        elif self._entry_spot is not None:
+            self._trailing_stop = opening_close_trailing_stop(
+                self._entry_spot, self._direction, spot, stop,
+            )
 
     async def on_clock(self, now: datetime) -> None:
         if self.legs is None:

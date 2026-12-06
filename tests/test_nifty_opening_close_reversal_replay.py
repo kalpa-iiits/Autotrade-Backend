@@ -14,6 +14,7 @@ from app.strategies.builtin.nifty_opening_close_reversal_replay import (
     OpeningCloseReversalReplay,
     ReplayPath,
     complete_session_candles,
+    opening_close_trailing_stop,
 )
 from app.strategies.deployment import Deployment
 
@@ -68,26 +69,28 @@ def test_pdf_worked_example_and_last_minute_square_off():
     bars = list(session({
         time(9, 18): (25_000, 25_002, 24_930, 24_950),
         time(9, 19): (24_950, 25_002, 24_930, 25_000),
-        time(9, 20): (25_000, 25_050.05, 25_000, 25_010),
-        time(9, 21): (25_010, 25_060, 24_999.95, 25_000.05),
-        time(15, 29): (25_000.05, 25_020, 25_000, 25_020),
+        time(9, 20): (25_000, 25_000.05, 25_000, 25_000.05),
+        time(9, 21): (25_012.50, 25_013.05, 25_012.10, 25_013.05),
+        time(9, 22): (25_013.05, 25_018.05, 25_013.05, 25_017.05),
+        time(9, 23): (25_017.05, 25_017.05, 24_999.95, 25_000.05),
+        time(15, 29): (25_000.05, 25_005, 25_000, 25_005),
     }))
     bars.append(Candle(datetime.combine(DAY, SESSION_CLOSE, IST), *(25_099,) * 4))
     asyncio.run(sim.run(bars))
 
     assert [(t.direction, t.entry_price, t.exit_price, t.exit_reason) for t in sim.trades] == [
-        ("LONG", 25_000.05, 25_050.05, "TRADE_TP"),
+        ("LONG", 25_000.05, 25_017.05, "TRADE_SL"),
         ("SHORT", 24_999.95, 25_000.05, "REVERSE"),
-        ("LONG", 25_000.05, 25_020, "EOD"),
+        ("LONG", 25_000.05, 25_005, "EOD"),
     ]
-    assert sum(t.pnl for t in sim.trades) == pytest.approx(69.85)
+    assert sum(t.pnl for t in sim.trades) == pytest.approx(21.85)
     assert sim.trades[-1].exit_at == datetime.combine(DAY, SESSION_CLOSE, IST)
     assert sim.position == 0
 
 
 @pytest.mark.parametrize("path, expected", [
-    ("high_first", [("LONG", 25_000.05, 25_050.05), ("SHORT", 24_999.95, 24_949.95)]),
-    ("low_first", [("SHORT", 24_999.95, 24_949.95), ("LONG", 25_000.05, 25_050.05)]),
+    ("high_first", [("LONG", 25_000.05, 25_017.05), ("SHORT", 24_999.95, 24_982.95)]),
+    ("low_first", [("SHORT", 24_999.95, 24_982.95), ("LONG", 25_000.05, 25_017.05)]),
 ])
 def test_ohlc_path_controls_intraminute_crossing_order(path, expected):
     sim = simulation(path)
@@ -95,27 +98,44 @@ def test_ohlc_path_controls_intraminute_crossing_order(path, expected):
     asyncio.run(sim.run(candles))
 
     assert [(t.direction, t.entry_price, t.exit_price) for t in sim.trades] == expected
-    assert [t.exit_reason for t in sim.trades] == ["TRADE_TP", "TRADE_TP"]
-    assert [t.run_up for t in sim.trades] == [50, 50]
+    assert [t.exit_reason for t in sim.trades] == ["TRADE_SL", "TRADE_SL"]
+    assert [t.run_up for t in sim.trades] == pytest.approx([59.95, 59.95])
     assert sim.position == 0
 
 
-def test_cross_and_target_gaps_fill_at_the_observed_minute_open():
+def test_cross_and_stop_gaps_fill_at_the_observed_minute_open():
     sim = simulation()
     candles = list(session({
         time(9, 20): (24_980, 24_990, 24_980, 24_985),
         time(9, 21): (24_920, 24_950, 24_915, 24_950),
         time(9, 22): (24_950, 25_000, 24_950, 25_000),
         time(9, 23): (25_030, 25_035, 25_020, 25_030),
-        time(9, 24): (24_980, 24_990, 24_975, 24_990),
+        time(9, 24): (25_050, 25_052, 25_048, 25_050),
+        time(9, 25): (24_980, 24_990, 24_975, 24_990),
     }))
     asyncio.run(sim.run(candles))
 
     assert [(t.direction, t.entry_price, t.exit_price, t.exit_reason) for t in sim.trades] == [
-        ("SHORT", 24_980, 24_920, "TRADE_TP"),
-        ("LONG", 25_030, 24_980, "REVERSE"),
+        ("SHORT", 24_980, 24_963, "TRADE_SL"),
+        ("LONG", 25_030, 24_980, "TRADE_SL"),
         ("SHORT", 24_980, 24_990, "EOD"),
     ]
+
+
+@pytest.mark.parametrize("entry, side", [(25_000.05, 1), (24_999.95, -1)])
+def test_stop_advances_on_exact_trigger_ticks_and_never_loosens(entry, side):
+    def advance(move, stop=None):
+        return opening_close_trailing_stop(entry, side, round(entry + side * move, 2), stop)
+
+    assert advance(10.95) is None
+    first = advance(11)
+    assert first == round(entry + side * 10, 2)
+    second = advance(13, first)
+    assert second == round(entry + side * 12, 2)
+    highest = advance(18, second)
+    assert highest == round(entry + side * 17, 2)
+    assert advance(50) == highest
+    assert advance(12.5, highest) == highest
 
 
 def test_incomplete_sessions_are_skipped_and_each_day_has_a_fresh_reference():
