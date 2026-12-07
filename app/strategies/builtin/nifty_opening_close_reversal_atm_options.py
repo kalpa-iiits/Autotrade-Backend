@@ -507,15 +507,17 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         if not self._entry_requested or self.ctx.order_pending:
             return
         legs = self.legs
-        if (
-            not self._finished and not self._halted
-            and self._entry_requested * legs.position != legs.expected_lot
-        ):
-            if self.ctx.position or getattr(self.ctx, "positions", {}):
-                self._halt("the ATM entry became terminal with an incomplete or unexpected fill")
-            else:
-                self._skip_entry("the ATM entry ended without a fill")
-                legs.clear_held()
+        if not self._finished and not self._halted:
+            has_exposure = bool(self.ctx.position or getattr(self.ctx, "positions", {}))
+            # Invalidating a pending entry clears its direction until the order settles.
+            if has_exposure and self._direction != self._entry_requested:
+                self._halt("the invalidated ATM entry filled before cancellation")
+            elif self._entry_requested * legs.position != legs.expected_lot:
+                if has_exposure:
+                    self._halt("the ATM entry became terminal with an incomplete or unexpected fill")
+                else:
+                    self._skip_entry("the ATM entry ended without a fill")
+                    legs.clear_held()
         self._entry_requested = 0
         self._entry_started = None
         self._retry_at = None

@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -264,9 +265,12 @@ def test_zero_fill_first_entry_waits_for_a_new_cross(first_outcome, terminal_on)
     asyncio.run(scenario())
 
 
-def test_crossing_during_pending_entry_is_skipped_after_zero_fill_cancellation():
+@pytest.mark.parametrize("filled_units", [0, LOT], ids=["zero-fill", "late-full-fill"])
+def test_crossing_during_pending_entry_invalidates_the_working_entry(filled_units):
     async def scenario():
         ctx = OptionContext(defer_entry=True)
+        position_quantity = AsyncMock(wraps=ctx.fyers_position_quantity)
+        ctx.fyers_position_quantity = position_quantity
 
         async def request_entry_cancellation(reason):
             assert ctx.entry_order_pending
@@ -287,16 +291,24 @@ def test_crossing_during_pending_entry_is_skipped_after_zero_fill_cancellation()
             assert ctx.order_pending
             assert ctx.orders == [("BUY", CE, LOT)]
 
-            ctx.complete_pending_entry(0)
+            ctx.complete_pending_entry(filled_units)
             ctx.defer_entry = False
-            await strategy.on_clock(at + timedelta(milliseconds=1200))
-            await send_tick(strategy, ctx, at + timedelta(seconds=2), REFERENCE - 1)
-            assert ctx.orders == [("BUY", CE, LOT)]
-            assert ctx.position == 0
+            if filled_units:
+                await send_tick(strategy, ctx, at + timedelta(seconds=2), REFERENCE + 0.05)
+                position_quantity.assert_awaited_once_with(CE, Product.INTRADAY)
+                assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT)]
+                assert ctx.position == 0
+                await send_tick(strategy, ctx, at + timedelta(seconds=3), REFERENCE - 0.05)
+                assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT)]
+            else:
+                await strategy.on_clock(at + timedelta(milliseconds=1200))
+                await send_tick(strategy, ctx, at + timedelta(seconds=2), REFERENCE - 1)
+                assert ctx.orders == [("BUY", CE, LOT)]
+                assert ctx.position == 0
 
-            await send_tick(strategy, ctx, at + timedelta(seconds=3), REFERENCE + 0.05)
-            assert ctx.orders == [("BUY", CE, LOT), ("BUY", CE, LOT)]
-            assert ctx.position == LOT
+                await send_tick(strategy, ctx, at + timedelta(seconds=3), REFERENCE + 0.05)
+                assert ctx.orders == [("BUY", CE, LOT), ("BUY", CE, LOT)]
+                assert ctx.position == LOT
         finally:
             await strategy.on_stop()
 
