@@ -8,6 +8,7 @@ import pytest
 from app.brokers.base import OptionContract
 from app.orders.schemas import Product
 from app.strategies.base import Tick
+from app.strategies.builtin import nifty_opening_close_reversal_atm_options as opening_close
 from app.strategies.builtin.nifty_opening_close_reversal_atm_options import (
     NiftyOpeningCloseReversalATMOptions,
 )
@@ -42,6 +43,7 @@ class OptionContext:
         self.strategy_state = {}
         self.defer_close = defer_close
         self.defer_entry = defer_entry
+        self.entry_outcome = "placed"
         self.orders = []
         self.exit_reasons = []
         self.entry_limits = []
@@ -81,6 +83,8 @@ class OptionContext:
         assert product == Product.INTRADAY
         self.orders.append(("BUY", symbol, quantity))
         self.entry_limits.append(option_entry_limits)
+        if self.entry_outcome != "placed":
+            return SimpleNamespace(outcome=self.entry_outcome, message="Entry ended without a fill")
         self.held_symbol = symbol
         if self.defer_entry:
             self.order_pending = self.entry_order_pending = True
@@ -106,6 +110,11 @@ class OptionContext:
         self.order_pending = False
         self.defer_close = False
 
+    def complete_pending_entry(self, filled_units):
+        assert self.entry_order_pending
+        self.order_pending = self.entry_order_pending = False
+        self.position = filled_units
+
     async def cancel_pending_entry(self, reason):
         assert self.entry_order_pending
         self.cancellations.append(reason)
@@ -119,7 +128,7 @@ class OptionContext:
         if flat_ns is not None:
             self.flat_trace_origins.append(flat_ns)
 
-    def log(self, message):
+    def log(self, message, *, level=None):
         self.logs.append(message)
 
 
@@ -134,6 +143,8 @@ async def observe_opening_candle(strategy, ctx, *, omit_middle=False, start=STAR
             continue
         price = {10: 25_030.0, 120: 24_970.0, 298: 25_010.0}.get(second, REFERENCE)
         await send_tick(strategy, ctx, start + timedelta(seconds=second), price)
+        if second == 0:
+            await asyncio.sleep(0)
     assert ctx.orders == []
 
 
@@ -203,6 +214,114 @@ def test_trails_each_spot_entry_in_memory_and_waits_for_the_opposite_cross():
                 ("BUY", CE, LOT), ("SELL", CE, LOT), ("BUY", PE, LOT), ("SELL", PE, LOT),
                 ("BUY", CE, LOT),
             ]
+        finally:
+            await strategy.on_stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("first_outcome", "terminal_on"), [
+    ("blocked", None),
+    ("rejected", None),
+    ("placed", "clock"),
+    ("placed", "opposite_cross"),
+])
+def test_zero_fill_first_entry_waits_for_a_new_cross(first_outcome, terminal_on):
+    async def scenario():
+        ctx = OptionContext(defer_entry=terminal_on is not None)
+        ctx.entry_outcome = first_outcome
+        strategy = NiftyOpeningCloseReversalATMOptions(NiftyOpeningCloseReversalATMOptions.Params(), ctx)
+        await strategy.on_start()
+        try:
+            await observe_opening_candle(strategy, ctx)
+            at = REFERENCE_READY
+            await send_tick(strategy, ctx, at, REFERENCE + 0.05)
+            assert ctx.orders == [("BUY", CE, LOT)]
+            assert ctx.position == 0
+
+            if ctx.defer_entry:
+                assert ctx.order_pending
+                await send_tick(strategy, ctx, at + timedelta(milliseconds=100), REFERENCE + 1)
+                assert ctx.order_pending
+                assert ctx.orders == [("BUY", CE, LOT)]
+            if terminal_on == "clock":
+                ctx.complete_pending_entry(0)
+                ctx.defer_entry = False
+                await strategy.on_clock(at + timedelta(milliseconds=200))
+
+            ctx.entry_outcome = "placed"
+            await send_tick(strategy, ctx, at + timedelta(seconds=1), REFERENCE + 1)
+            assert ctx.orders == [("BUY", CE, LOT)]
+            if terminal_on == "opposite_cross":
+                ctx.complete_pending_entry(0)
+                ctx.defer_entry = False
+            await send_tick(strategy, ctx, at + timedelta(seconds=2), REFERENCE - 0.05)
+            assert ctx.orders == [("BUY", CE, LOT), ("BUY", PE, LOT)]
+            assert ctx.position == LOT
+        finally:
+            await strategy.on_stop()
+
+    asyncio.run(scenario())
+
+
+def test_crossing_during_pending_entry_is_skipped_after_zero_fill_cancellation():
+    async def scenario():
+        ctx = OptionContext(defer_entry=True)
+
+        async def request_entry_cancellation(reason):
+            assert ctx.entry_order_pending
+            ctx.cancellations.append(reason)
+
+        ctx.cancel_pending_entry = request_entry_cancellation
+        strategy = NiftyOpeningCloseReversalATMOptions(NiftyOpeningCloseReversalATMOptions.Params(), ctx)
+        await strategy.on_start()
+        try:
+            await observe_opening_candle(strategy, ctx)
+            at = REFERENCE_READY
+            await send_tick(strategy, ctx, at, REFERENCE + 0.05)
+            assert ctx.order_pending
+
+            await send_tick(strategy, ctx, at + timedelta(seconds=1), REFERENCE - 0.05)
+            await send_tick(strategy, ctx, at + timedelta(milliseconds=1100), REFERENCE - 1)
+            assert len(ctx.cancellations) == 1
+            assert ctx.order_pending
+            assert ctx.orders == [("BUY", CE, LOT)]
+
+            ctx.complete_pending_entry(0)
+            ctx.defer_entry = False
+            await strategy.on_clock(at + timedelta(milliseconds=1200))
+            await send_tick(strategy, ctx, at + timedelta(seconds=2), REFERENCE - 1)
+            assert ctx.orders == [("BUY", CE, LOT)]
+            assert ctx.position == 0
+
+            await send_tick(strategy, ctx, at + timedelta(seconds=3), REFERENCE + 0.05)
+            assert ctx.orders == [("BUY", CE, LOT), ("BUY", CE, LOT)]
+            assert ctx.position == LOT
+        finally:
+            await strategy.on_stop()
+
+    asyncio.run(scenario())
+
+
+def test_terminal_partial_entry_flattens_and_blocks_later_crosses():
+    async def scenario():
+        ctx = OptionContext(defer_entry=True)
+        strategy = NiftyOpeningCloseReversalATMOptions(NiftyOpeningCloseReversalATMOptions.Params(), ctx)
+        await strategy.on_start()
+        try:
+            await observe_opening_candle(strategy, ctx)
+            at = REFERENCE_READY
+            await send_tick(strategy, ctx, at, REFERENCE + 0.05)
+            assert ctx.order_pending
+
+            ctx.complete_pending_entry(25)
+            ctx.defer_entry = False
+            await strategy.on_clock(at + timedelta(milliseconds=100))
+            assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, 25)]
+            assert ctx.position == 0
+
+            await send_tick(strategy, ctx, at + timedelta(seconds=1), REFERENCE - 0.05)
+            assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, 25)]
         finally:
             await strategy.on_stop()
 
@@ -327,6 +446,65 @@ def test_missing_ticks_disable_the_opening_reference_and_new_entries():
             await send_tick(strategy, ctx, REFERENCE_READY + timedelta(seconds=1), 25_000.05)
             assert ctx.orders == []
             assert ctx.logs
+        finally:
+            await strategy.on_stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("ready_before_reference", [True, False])
+def test_catalog_refresh_does_not_block_opening_ticks(monkeypatch, ready_before_reference):
+    previous_day = START - timedelta(days=1)
+
+    class StartupDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return previous_day.astimezone(tz)
+
+    monkeypatch.setattr(opening_close, "datetime", StartupDateTime)
+
+    async def scenario():
+        ctx = OptionContext()
+        ctx.session_day = previous_day.date()
+        strategy = NiftyOpeningCloseReversalATMOptions(NiftyOpeningCloseReversalATMOptions.Params(), ctx)
+        await strategy.on_start()
+        ctx.session_day = START.date()
+        stored_contracts = ctx.option_contracts
+        load_started = asyncio.Event()
+        allow_load = asyncio.Event()
+        load_returned = asyncio.Event()
+
+        async def refresh_contracts():
+            load_started.set()
+            await allow_load.wait()
+            contracts = await stored_contracts()
+            load_returned.set()
+            return contracts
+
+        ctx.option_contracts = refresh_contracts
+        try:
+            await asyncio.wait_for(strategy.on_clock(START - timedelta(minutes=15)), timeout=1)
+            await asyncio.wait_for(load_started.wait(), timeout=1)
+            await asyncio.wait_for(observe_opening_candle(strategy, ctx), timeout=1)
+            assert not load_returned.is_set()
+
+            if ready_before_reference:
+                allow_load.set()
+                await asyncio.wait_for(load_returned.wait(), timeout=1)
+            await strategy.on_clock(REFERENCE_READY)
+            await send_tick(strategy, ctx, REFERENCE_READY, REFERENCE + 0.05)
+
+            if ready_before_reference:
+                assert ctx.orders == [("BUY", CE, LOT)]
+            else:
+                assert ctx.orders == []
+                assert ctx.option_subscriptions == []
+                allow_load.set()
+                await asyncio.wait_for(load_returned.wait(), timeout=1)
+                await send_tick(strategy, ctx, REFERENCE_READY + timedelta(seconds=1), REFERENCE + 1)
+                assert ctx.orders == []
+                await send_tick(strategy, ctx, REFERENCE_READY + timedelta(seconds=2), REFERENCE - 0.05)
+                assert ctx.orders == [("BUY", PE, LOT)]
         finally:
             await strategy.on_stop()
 

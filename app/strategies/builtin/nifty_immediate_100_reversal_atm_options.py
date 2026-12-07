@@ -7,7 +7,6 @@ from app.brokers.base import Candle
 from app.strategies.base import MARKET_OPEN
 from app.strategies.builtin.nifty_opening_close_reversal_atm_options import (
     LIVE_SQUARE_OFF_NOTE,
-    OPENING_LAST_MINUTE,
     NiftyOpeningCloseReversalATMOptions,
 )
 from app.strategies.builtin.nifty_opening_close_reversal_replay import (
@@ -105,25 +104,39 @@ class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
         self._waiting_for_offset = True
 
     def _capture_reference(self) -> bool:
-        opening = self._opening_close
-        if self._opening_minute != OPENING_LAST_MINUTE or opening is None:
-            self._halt("the opening five-minute reference was not observed")
+        opening = self._opening_reference()
+        if opening is None:
             return False
 
         # Store the opening line so the inherited feed watcher captures it once.
         # Until activation, the signal hook reads these prices as offsets.
         self._reference = opening
         self._cross_prices = _activation_levels(opening)
+        return True
+
+    def _select_entry_options(self) -> bool:
+        opening = self._opening_close
         pairs = self.legs._pairs_by_strike
         if pairs:
             opening_strike = min(pairs, key=lambda strike: (abs(strike - opening), strike))
-            for reference in self._cross_prices:
+            for reference in _activation_levels(opening):
                 strike = min(pairs, key=lambda price: (abs(price - reference), price))
                 if strike != opening_strike:
                     self._offset_strikes[reference] = strike
+        if self._waiting_for_offset:
             self.legs._watch_pair({
                 contract.symbol for strike in self._offset_strikes.values() for contract in pairs[strike].values()
             })
+            return True
+        return self._pin_active_offset()
+
+    def _pin_active_offset(self) -> bool:
+        reference = self._reference
+        strike = self._offset_strikes.get(reference)
+        if strike is None:
+            self._halt("no distinct ATM pair for the immediate ±100 reference")
+            return False
+        self._pin_offset_pair(strike, reference)
         return True
 
     def _signal(self, spot: float, received_ns: int, cross_prices: tuple[float, float]) -> None:
@@ -131,14 +144,11 @@ class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
             reference = _touched_level(spot, cross_prices)
             if reference is None:
                 return
-            strike = self._offset_strikes.get(reference)
-            if strike is None:
-                self._halt("no distinct ATM pair for the immediate ±100 reference")
-                return
-            self._pin_offset_pair(strike, reference)
             self._waiting_for_offset = False
             self._reference = reference
             cross_prices = self._cross_prices = opening_close_cross_prices(reference)
+            if self._options_ready and not self._pin_active_offset():
+                return
         super()._signal(spot, received_ns, cross_prices)
         if self._exit_reason == "Opposite cross of the 09:20 NIFTY spot reference":
             self._exit_reason = "Opposite cross of the immediate ±100 NIFTY spot reference"

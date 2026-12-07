@@ -617,8 +617,8 @@ class StrategyContext:
         broker = service.require()
         return await broker.get_history(self.symbol, resolution, today - timedelta(days=days), today)
 
-    def log(self, message: str) -> None:
-        log.info("[strategy %s %s] %s", self._inst.id, self._inst.config.label, message)
+    def log(self, message: str, *, level: int = logging.INFO) -> None:
+        log.log(level, "[strategy %s %s] %s", self._inst.id, self._inst.config.label, message)
 
 
 class RunningInstance:

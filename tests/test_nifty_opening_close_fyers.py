@@ -307,14 +307,15 @@ def test_opening_close_pins_one_pair_from_the_reference_for_every_entry(
     Depth(bid=0, ask=90.05, age_ms=0),
     Depth(bid=90.05, ask=float("nan"), age_ms=0),
 ], ids=["missing", "stale", "wide", "crossed", "one-sided", "nonfinite"])
-def test_opening_close_rejects_unusable_stream_book(
-    empty_client, monkeypatch, opening_close_fyers_session, book,
+def test_opening_close_skips_unusable_stream_book_and_trades_the_next_cross(
+    empty_client, monkeypatch, opening_close_fyers_session, book, fixed_dispatch_clock,
 ):
     auth, instance_id, broker, _, market_tick, warm_open, _ = opening_close_fyers_session
     fallbacks = []
+    stream_book = book
 
     async def streamed_book(*args, **kwargs):
-        return book
+        return stream_book
 
     async def fallback(*args, **kwargs):
         fallbacks.append(args)
@@ -325,20 +326,30 @@ def test_opening_close_rejects_unusable_stream_book(
     monkeypatch.setattr(broker, "get_quotes", fallback)
 
     async def session():
+        nonlocal stream_book
         reference = 25_800.0
         at = await warm_open(reference)
         await market_tick(at, reference + 0.05)
         assert await broker.get_orders() == []
         assert await broker.get_positions() == []
 
+        stream_book = broker.book
+        await market_tick(at + timedelta(seconds=1), reference + 0.10)
+        assert await broker.get_orders() == []
+        await market_tick(at + timedelta(seconds=2), reference - 0.05)
+        order, = await broker.get_orders()
+        assert order.side == Side.BUY and order.symbol == PE
+
     run(empty_client, session)
     assert fallbacks == []
     response = empty_client.get(f"/api/strategies/{instance_id}/signals", headers=auth)
     assert response.status_code == 200, response.text
-    signal, = response.json()
-    assert signal["side"] == Side.BUY
-    assert signal["outcome"] in {"rejected", "blocked"}
-    assert signal["order_id"] is None
+    signals = {signal["symbol"]: signal for signal in response.json()}
+    assert len(response.json()) == 2
+    assert signals[CE]["side"] == Side.BUY
+    assert signals[CE]["outcome"] in {"rejected", "blocked"}
+    assert signals[CE]["order_id"] is None
+    assert signals[PE]["outcome"] == "placed"
 
 
 def test_opening_close_flattens_when_a_fresh_streamed_bid_is_unavailable(

@@ -217,7 +217,8 @@ async def _load_nse_instruments() -> list[Instrument]:
     async with _nse_instruments_lock:
         if _nse_instruments is not None and _nse_instruments[0] == today:
             return _nse_instruments[1]
-        instruments = parse_nse_instruments(await _download_master(FYERS_NSE_MASTER))
+        master = await _download_master(FYERS_NSE_MASTER)
+        instruments = await asyncio.to_thread(parse_nse_instruments, master)
         if not instruments:
             raise RuntimeError("FYERS returned an empty NSE instrument list")
         _nse_instruments = today, instruments
@@ -864,7 +865,8 @@ class FyersBroker(Broker):
         today = datetime.now(IST).date()
         async with _options_lock:
             if _options is None or _options[0] != today:
-                _options = today, parse_option_contracts(await _download_master(FYERS_NSE_FO_MASTER))
+                master = await _download_master(FYERS_NSE_FO_MASTER)
+                _options = today, await asyncio.to_thread(parse_option_contracts, master)
         return [c for c in _options[1].get(name, []) if c.expiry >= today]
 
     async def get_option_greeks(

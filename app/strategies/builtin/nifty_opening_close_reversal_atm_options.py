@@ -1,6 +1,7 @@
 """Trade the fixed opening-close signal with a single ATM call or put."""
 
 import asyncio
+import logging
 from datetime import date, datetime, time, timedelta
 from math import isfinite
 from time import monotonic_ns
@@ -27,6 +28,8 @@ from app.strategies.builtin.nifty_previous_candle_reversal_atm_options import AT
 
 NIFTY_SPOT = "NSE:NIFTY50-INDEX"
 OPENING_LAST_MINUTE = 9 * 60 + 19
+CONTRACT_WARMUP_START = time(9, 0)
+CONTRACT_RETRY_INTERVAL = timedelta(seconds=30)
 SPOT_TIMEOUT = timedelta(seconds=5)
 MAX_QUEUE_AGE_NS = 1_000_000_000
 LOCAL_DISPATCH_TARGET_MS = 2.0
@@ -267,7 +270,9 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
                 f"a spread within {p.max_spread_pct:g}%",
                 "Use the streamed best bid for exits when fresh, with protected fallback pricing",
                 "Verify the live FYERS intraday position before placing a sell",
-                f"A missed feed, failed entry or close taking over {p.max_close_seconds:g} seconds "
+                "Skip a crossing if the day's option contracts are unavailable or its entry ends flat. "
+                "Evaluate the next crossing on its own",
+                f"A missed feed, incomplete fill or close taking over {p.max_close_seconds:g} seconds "
                 "halts entries and attempts to flatten any exposure",
             ]},
         ]
@@ -279,6 +284,8 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         self._replay = OpeningCloseReversalReplay(self.ctx, self.params.replay_path)
         self.legs: _OpeningCloseATMOptions | None = None
         self._contracts_day: date | None = None
+        self._contracts_task: asyncio.Task[None] | None = None
+        self._contracts_retry_at: datetime | None = None
         self._day: date | None = None
         self._new_session()
         if hasattr(self.ctx, "option_contracts"):
@@ -299,6 +306,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
             self.legs.clear_pair()
         self._opening_minute: int | None = None
         self._reference: float | None = None
+        self._options_ready = False
         self._cross_prices: tuple[float, float] | None = None
         self._opening_close: float | None = None
         self._last_tick_at: datetime | None = None
@@ -329,14 +337,41 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         await self.legs.load_contracts(day)
         self._contracts_day = day
 
+    def _schedule_contract_refresh(self, now: datetime) -> None:
+        if (
+            self._contracts_day == now.date()
+            or not CONTRACT_WARMUP_START <= now.time() < live_square_off(now.date())
+            or (self._contracts_task is not None and not self._contracts_task.done())
+            or (self._contracts_retry_at is not None and now < self._contracts_retry_at)
+        ):
+            return
+        self._contracts_retry_at = now + CONTRACT_RETRY_INTERVAL
+        self._contracts_task = asyncio.create_task(
+            self._refresh_contracts(now.date()), name="nifty-opening-close-contract-refresh",
+        )
+
+    async def _refresh_contracts(self, day: date) -> None:
+        try:
+            await self._load_contracts(day)
+        except Exception as exc:
+            self.ctx.log(f"Could not refresh the {day} option contracts: {exc}")
+
     def _halt(self, reason: str) -> None:
         if not self._halted:
             self._exit_reason = reason
-            self.ctx.log(f"Opening-close reversal halted: {reason}")
+            self.ctx.log(f"Opening-close reversal halted: {reason}", level=logging.WARNING)
         self._halted = True
         self._direction = 0
         self._entry_spot = None
         self._trailing_stop = None
+
+    def _skip_entry(self, reason: str) -> None:
+        self.ctx.log(f"Opening-close reversal skipped an entry: {reason}", level=logging.WARNING)
+        self._exit_reason = reason
+        self._direction = 0
+        self._entry_spot = None
+        self._trailing_stop = None
+        self._entry_trigger_ns = None
 
     def _square_off(self, cutoff: time) -> None:
         if not self._finished:
@@ -352,8 +387,10 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
             return
         now = tick.at.astimezone(IST)
         if now.time() < MARKET_OPEN:
+            self._schedule_contract_refresh(now)
             return
         self._start_day(now.date())
+        self._settle_entry()
         cutoff = live_square_off(now.date())
         if now.time() >= cutoff:
             self._square_off(cutoff)
@@ -367,10 +404,11 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
             ):
                 self._halt("missing, delayed, or invalid NIFTY spot ticks")
             else:
-                await self._observe_spot(tick.price, now, tick.received_ns or monotonic_ns())
+                self._observe_spot(tick.price, now, tick.received_ns or monotonic_ns())
         await self._drive_execution(now)
 
-    async def _observe_spot(self, spot: float, now: datetime, received_ns: int) -> None:
+    def _observe_spot(self, spot: float, now: datetime, received_ns: int) -> None:
+        self._schedule_contract_refresh(now)
         if now.time() < REFERENCE_READY:
             minute = now.hour * 60 + now.minute
             if self._opening_minute is None:
@@ -378,8 +416,6 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
                 if now - opened > SPOT_TIMEOUT:
                     self._halt("the opening five-minute reference was not observed")
                     return
-            if self._contracts_day != now.date():
-                await self._load_contracts(now.date())
             self._opening_minute = minute
             self._opening_close = spot
         elif self._reference is None:
@@ -388,19 +424,34 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
 
         self._last_tick_at = now
         if self._cross_prices is not None:
-            self._signal(spot, received_ns, self._cross_prices)
+            self._prepare_entry_options()
+            if not self._halted:
+                self._signal(spot, received_ns, self._cross_prices)
 
-    def _capture_reference(self) -> bool:
+    def _opening_reference(self) -> float | None:
         reference = self._opening_close
         if self._opening_minute != OPENING_LAST_MINUTE or reference is None:
             self._halt("the opening five-minute reference was not observed")
-            return False
-        if not self.legs.pin_pair(reference):
-            self._halt("no valid call and put pair was listed in the nearest expiry")
+            return None
+        return reference
+
+    def _capture_reference(self) -> bool:
+        reference = self._opening_reference()
+        if reference is None:
             return False
         self._reference = reference
         self._cross_prices = opening_close_cross_prices(reference)
         return True
+
+    def _prepare_entry_options(self) -> None:
+        if not self._options_ready and self._reference is not None and self._contracts_day == self._day:
+            self._options_ready = self._select_entry_options()
+
+    def _select_entry_options(self) -> bool:
+        if self.legs.pin_pair(self._reference):
+            return True
+        self._halt("no valid call and put pair was listed in the nearest expiry")
+        return False
 
     def _signal(self, spot: float, received_ns: int, cross_prices: tuple[float, float]) -> None:
         sell_at, buy_at = cross_prices
@@ -416,6 +467,13 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
 
         if side and side != self._last_side:
             self._last_side = side
+            if not self._options_ready:
+                self._skip_entry("the current session option contracts are still loading")
+                return
+            if self._entry_requested and self.ctx.order_pending:
+                if self._direction and side != self._entry_requested:
+                    self._skip_entry("a new crossing arrived while the previous ATM entry was pending")
+                return
             self._direction = side
             self._entry_spot = spot
             self._trailing_stop = None
@@ -431,6 +489,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         if self.legs is None:
             return
         now = now.astimezone(IST)
+        self._schedule_contract_refresh(now)
         if now.time() < MARKET_OPEN:
             return
         self._start_day(now.date())
@@ -439,9 +498,27 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
             self._square_off(cutoff)
         elif self._last_tick_at is not None and now - self._last_tick_at > SPOT_TIMEOUT:
             self._halt("NIFTY spot feed stopped")
-        elif now.time() >= REFERENCE_READY and not self._halted and self._reference is None:
-            self._capture_reference()
+        elif now.time() >= REFERENCE_READY and not self._halted:
+            if self._reference is not None or self._capture_reference():
+                self._prepare_entry_options()
         await self._drive_execution(now)
+
+    def _settle_entry(self) -> None:
+        if not self._entry_requested or self.ctx.order_pending:
+            return
+        legs = self.legs
+        if (
+            not self._finished and not self._halted
+            and self._entry_requested * legs.position != legs.expected_lot
+        ):
+            if self.ctx.position or getattr(self.ctx, "positions", {}):
+                self._halt("the ATM entry became terminal with an incomplete or unexpected fill")
+            else:
+                self._skip_entry("the ATM entry ended without a fill")
+                legs.clear_held()
+        self._entry_requested = 0
+        self._entry_started = None
+        self._retry_at = None
 
     async def _drive_execution(self, now: datetime) -> None:
         legs = self.legs
@@ -456,24 +533,17 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
                 self._finished or self._entry_requested != self._direction
                 or (self._entry_started is not None and now - self._entry_started > timeout)
             ):
-                if not self._finished:
-                    self._halt("the ATM entry was still pending after its signal or deadline changed")
+                if not self._finished and not self._halted and self._direction:
+                    self._skip_entry("the ATM entry was still pending after its signal or deadline changed")
                 if self._retry_at is None or now >= self._retry_at:
                     self._retry_at = now + EXIT_RETRY
                     await self.ctx.cancel_pending_entry(self._exit_reason)
             if self.ctx.order_pending:
                 return
 
+        self._settle_entry()
         position = legs.position
         actual = (position > 0) - (position < 0)
-        if self._entry_requested:
-            if not self._finished and not self._halted and (
-                actual != self._entry_requested or legs.actual_units != legs.expected_lot
-            ):
-                self._halt("the ATM entry failed or became terminal without one complete lot")
-            self._entry_requested = 0
-            self._entry_started = None
-            self._retry_at = None
 
         if actual and (actual != self._direction or self._close_started is not None):
             if self._retry_at is not None and now < self._retry_at:
@@ -527,14 +597,9 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         )
         # A definitive result is available immediately for a synchronous broker. Pending and
         # unknown outcomes are handled by the runner's terminal-order wakeup or next clock.
-        if not self.ctx.order_pending:
-            if legs.position * self._entry_requested <= 0 or legs.actual_units != legs.expected_lot:
-                self._halt("the ATM entry failed or became terminal without one complete lot")
-                if self.ctx.position:
-                    await self._drive_execution(now)
-            else:
-                self._entry_requested = 0
-                self._entry_started = None
+        self._settle_entry()
+        if self._halted and self.ctx.position:
+            await self._drive_execution(now)
 
     def submission_recovery_state(self) -> dict:
         return {
@@ -550,6 +615,9 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         return self._close_started is not None and bool(self._direction) and not (self._halted or self._finished)
 
     async def on_stop(self) -> None:
+        if task := self._contracts_task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         if self.legs is not None:
             now = datetime.now(IST)
             self._square_off(live_square_off(now.date()))
