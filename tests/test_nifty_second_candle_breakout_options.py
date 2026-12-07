@@ -1645,7 +1645,7 @@ def test_open_gap_is_buffered_while_a_transient_history_request_recovers():
     assert live_entry(ctx) == ("BUY", 112.0)
 
 
-def test_buffered_entry_path_waits_for_completed_minute_and_matches_tester():
+def test_buffered_entry_path_applies_live_stop_before_minute_closes():
     class DelayedReferenceCtx(LiveStrategyCtx):
         def __init__(self):
             super().__init__()
@@ -1668,10 +1668,6 @@ def test_buffered_entry_path_waits_for_completed_minute_and_matches_tester():
     asyncio.run(strategy.on_clock(at("09:25").replace(second=6)))
 
     assert live_entry(ctx) == ("BUY", 110.0)
-    assert ctx.exit_calls == []
-
-    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 90.0, at("09:26"))))
-
     assert len(ctx.exit_calls) == 1
     assert "SL 93.00" in ctx.exit_calls[0][0]
     assert ctx.position == 0
@@ -1816,27 +1812,44 @@ def test_checkpoint_restores_best_price_active_trail_and_tightened_stop():
     assert restarted.exit_calls == []
 
 
-def test_intraminute_ticks_do_not_trail_or_exit_then_completed_path_stops_once():
+def test_live_short_trail_exits_then_takes_next_armed_cross():
+    strategy, ctx = make_live()
+    prime_live_trade(strategy, ctx, direction=-1, entry=25735, minute="12:29")
+    strategy.reference_low = 25735
+    strategy.reference_high = 25789.2
+    strategy._entry_filled_minute = at("12:29")
+    strategy._last_completed_minute = at("12:29")
+
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 25722.15, at("12:30").replace(second=10))))
+    assert strategy.stop == pytest.approx(25727.15)
+    assert not ctx.exit_calls
+
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 25735.70, at("12:30").replace(second=58))))
+    assert len(ctx.exit_calls) == 1
+    assert "trailing SL 25727.15 hit on live NIFTY tick" in ctx.exit_calls[0][0]
+    assert ctx.position == 0
+    assert strategy._last_exit_minute == at("12:30")
+
+    ctx.history_candles = [candle("12:30", 25735.30, 25736.40, 25722.15, 25735.70)]
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 25735.65, at("12:31"))))
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 25733.95, at("12:31").replace(second=1))))
+    assert len(ctx.exit_calls) == 1
+    assert live_entry(ctx) == ("SELL", 25735.0)
+
+
+def test_live_risk_minute_is_not_replayed_in_a_different_ohlc_order():
     strategy, ctx = make_live()
     prime_live_trade(strategy, ctx, minute="09:59")
-    strategy._entry_filled_minute = at("09:59")
     strategy._last_completed_minute = at("09:59")
+    for price, second in ((110.0, 0), (100.0, 5), (122.0, 50)):
+        asyncio.run(strategy.on_tick(Tick(ctx.symbol, price, at("10:00").replace(second=second))))
+    assert strategy.stop == 117
+    assert not ctx.exit_calls
 
-    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 122.0, at("10:00").replace(second=10))))
-    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 100.0, at("10:00").replace(second=50))))
-
-    assert strategy.stop == 93
-    assert ctx.exit_calls == []
-
-    # The same prices become actionable only after the complete one-minute OHLC is published.
-    # Neither resting SL93 nor TP310 is reachable, so bearish O-H-L-C may create
-    # the dynamic E+7 trail at 117 before the fall crosses it.
-    ctx.history_candles = [candle("10:00", 114.9, 122, 100, 105)]
-    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 100.0, at("10:01"))))
-
-    assert len(ctx.exit_calls) == 1
-    assert "117.00" in ctx.exit_calls[0][0]
-    assert ctx.position == 0
+    ctx.history_candles = [candle("10:00", 110, 122, 100, 122)]
+    asyncio.run(strategy.on_clock(at("10:01")))
+    assert not ctx.exit_calls
+    assert strategy.stop == 117
 
 
 def test_reconnect_applies_older_completed_stop_before_current_target_tick():
