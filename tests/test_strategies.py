@@ -1254,15 +1254,23 @@ def test_terminal_order_update_cancels_its_option_repricing_task(options, monkey
     assert modify_calls == 0
 
 
-def test_entry_is_cancelled_rather_than_chase_too_far(options):
+def test_entry_is_cancelled_rather_than_chase_too_far(options, monkeypatch):
+    monkeypatch.setattr(settings, "option_entry_max_reprices", 10_000)
     quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
     BOOK["ask"] = 190.0
     SCRIPT.append(("buy", None, "entry", OPT))
     tick(quiet)
-    BOOK["ask"] = 205.0  # 206.05 would be 7.9% above 190.95
-    wait(quiet)
+
+    async def move_ask_and_wait_for_chase():
+        chase = runner._chase_by_order[(ACCOUNT, running.pending_order_id)]
+        BOOK["ask"] = 205.0  # 206.05 would be 7.9% above 190.95
+        await asyncio.wait_for(asyncio.shield(chase), timeout=5)
+
+    run(quiet, move_ask_and_wait_for_chase)
     assert option_orders(quiet) == [("BUY", 190.95, "CANCELLED")]
-    assert quiet.app.state.strategy_runner.running[inst["id"]].pending_order_id is None
+    assert running.pending_order_id is None
     assert instance(quiet, inst["id"])["position"] == 0
     SCRIPT.append(("buy", None, "again", OPT))  # free to place another order
     tick(quiet)
