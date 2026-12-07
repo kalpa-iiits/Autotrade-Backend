@@ -154,6 +154,16 @@ class LiveOptionContext:
     async def cancel_pending_entry(self, _reason):
         self.order_pending = False
 
+    async def sync_execution(self):
+        return True
+
+    async def cancel_pending_close(self, _reason):
+        self.order_pending = False
+
+    async def close_position(self, symbol, quantity, reason):
+        assert self.positions[symbol] == quantity > 0
+        await self.sell(quantity, reason, symbol)
+
     async def save_strategy_state(self, state):
         self.strategy_state = dict(state)
 
@@ -719,6 +729,100 @@ def test_equality_reversal_closes_the_call_before_opening_the_put():
         ("SELL", "NFO:NIFTY26D0325000CE"),
         ("BUY", "NFO:NIFTY26D0325000PE"),
     ]
+
+
+@pytest.mark.parametrize(("spot", "kind", "strike"), [
+    (24_948, "PE", 24_950),
+    (25_040, "CE", 25_050),
+])
+def test_timed_out_close_retries_only_residual_and_resumes_after_sync(spot, kind, strike):
+    class RecoveryContext(LiveOptionContext):
+        sync_available = True
+        cancel_attempts = 0
+
+        async def sync_execution(self):
+            return self.sync_available and await super().sync_execution()
+
+        async def cancel_pending_close(self, _reason):
+            self.cancel_attempts += 1  # no terminal acknowledgement yet
+
+    async def scenario():
+        ctx = RecoveryContext(defer_closes=True)
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, 60)
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await strategy.on_start()
+        await seed_0915_candle(strategy, ctx, start)
+        entry_at = start + timedelta(minutes=1)
+        await send_tick(strategy, ctx, 25_000, entry_at)
+
+        close_at = entry_at + timedelta(seconds=54)
+        await send_tick(strategy, ctx, 24_989.75, close_at)
+        await strategy.on_clock(close_at + timedelta(seconds=3))
+        assert ctx.order_pending and len(ctx.orders) == 2
+        await send_tick(strategy, ctx, 24_990, close_at + timedelta(seconds=5))
+        await send_tick(strategy, ctx, 24_990, close_at + timedelta(seconds=6))
+        assert ctx.cancel_attempts == 2 and len(ctx.orders) == 2
+
+        # The broker cancelled the original close after filling 45 of the 65 units.
+        ctx.order_pending = ctx.defer_closes = False
+        ctx.position = 20
+        await strategy.on_clock(close_at + timedelta(seconds=7))
+        assert ctx.position == 0 and len(ctx.orders) == 3
+
+        ctx.sync_available = False
+        await strategy.on_clock(close_at + timedelta(seconds=9))
+        assert len(ctx.orders) == 3
+        ctx.sync_available = True
+        await send_tick(strategy, ctx, spot, close_at + timedelta(seconds=11))
+        await strategy.on_stop()
+        assert not ctx.strategy_state["halted"]
+        assert [(o["side"], o["quantity"], o["symbol"]) for o in ctx.orders] == [
+            ("BUY", 65, contract("CE", 25_000).symbol),
+            ("SELL", 65, contract("CE", 25_000).symbol),
+            ("SELL", 20, contract("CE", 25_000).symbol),
+            ("BUY", 65, contract(kind, strike).symbol),
+        ]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure", ["missing", "rejected", "partial"])
+def test_failed_entry_recovers_and_waits_for_next_signal(failure):
+    class FailedFirstEntryContext(LiveOptionContext):
+        attempts = 0
+
+        async def buy(self, quantity, *args, **kwargs):
+            self.attempts += 1
+            if self.attempts == 1:
+                if failure == "missing":
+                    return None
+                if failure == "rejected":
+                    return SimpleNamespace(outcome="rejected", message="broker rejected entry")
+                quantity = 25
+            return await super().buy(quantity, *args, **kwargs)
+
+    async def scenario():
+        ctx = FailedFirstEntryContext()
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, 60)
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await strategy.on_start()
+        await seed_0915_candle(strategy, ctx, start)
+        entry_at = start + timedelta(minutes=1)
+        await send_tick(strategy, ctx, 25_000, entry_at)
+        await strategy.on_clock(entry_at + timedelta(seconds=3))
+        assert ctx.attempts == 1 and ctx.position == 0
+        if failure == "partial":
+            assert [(o["side"], o["quantity"]) for o in ctx.orders] == [("BUY", 25), ("SELL", 25)]
+        else:
+            assert not ctx.orders
+
+        await send_tick(strategy, ctx, 24_989.75, entry_at + timedelta(seconds=5))
+        await strategy.on_stop()
+        assert ctx.attempts == 2
+        assert ctx.position == 65 and ctx.held_symbol == contract("PE", 25_000).symbol
+        assert not ctx.strategy_state["halted"]
+
+    asyncio.run(scenario())
 
 
 def test_a_reversed_state_cannot_reverse_again_inside_the_same_minute():

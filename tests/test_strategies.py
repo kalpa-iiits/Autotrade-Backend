@@ -381,6 +381,41 @@ def option_orders(client):
     return [(o["side"], o["limit_price"], o["status"]) for o in reversed(history)]
 
 
+def test_execution_sync_replays_a_missed_close_and_blocks_stale_recovery_orders(options):
+    client, inst = options()
+    runner = client.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    service = runtime(client).service
+    broker = service.broker
+
+    SCRIPT.append(("buy", 1, "entry", OPT))
+    tick(client)
+    assert running.positions == {OPT: 1}
+
+    BOOK["bid"] = 220
+    SCRIPT.append(("sell", 1, "close", OPT))
+    tick(client)
+    close_id, = running.pending_order_ids
+    service.name = "fyers"  # test the live reconciliation gate with deterministic broker state
+
+    async def fill_without_socket_update():
+        async with broker._lock:
+            broker._fill(broker.orders[close_id], 200)
+
+    run(client, fill_without_socket_update)
+    assert running.positions == {OPT: 1} and close_id in running.pending_order_ids
+    assert run(client, running.strategy.ctx.sync_execution)
+    assert not running.positions and not running.pending_order_ids
+
+    run(client, running.strategy.ctx.close_position, OPT, 1, "stale recovery close")
+    assert len(option_orders(client)) == 2
+    assert signals(client, inst["id"])[0]["outcome"] == "blocked"
+
+    running.positions[OPT] = 1
+    assert not run(client, running.strategy.ctx.sync_execution)
+    running.positions.clear()
+
+
 def wait(client, seconds=0.15):
     run(client, asyncio.sleep, seconds)
 

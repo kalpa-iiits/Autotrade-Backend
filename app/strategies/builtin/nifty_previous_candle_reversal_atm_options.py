@@ -40,6 +40,7 @@ PENETRATION_POINTS = 0.25
 ONE_MINUTE = timedelta(minutes=1)
 OPEN_EDGE = timedelta(seconds=2)
 EXIT_RETRY = timedelta(milliseconds=250)
+RECOVERY_SYNC_INTERVAL = timedelta(seconds=2)
 ATM_PRESELECT_PER_KIND = 3
 
 
@@ -369,9 +370,10 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 f"{p.max_spread_pct:g}% of midpoint",
             ]},
             {"kind": "risk", "title": "Controlled execution recovery", "conditions": [
-                f"If the old leg is not flat within {p.max_close_seconds:g} seconds, stop new "
-                "entries and keep trying to flatten",
-                "A missing, rejected, or partial entry halts the session and emergency-flattens",
+                f"If the old leg is still open after {p.max_close_seconds:g} seconds, sync broker "
+                "trades, replace stalled closes after cancellation is confirmed, and resume once flat",
+                "After a missing, rejected, or partial entry, sync broker trades and close any "
+                "remaining strategy positions before taking the next valid signal",
                 "The runner supplies protected marketable limits, maximum chase distance, daily "
                 "order limits, connectivity gates, and trigger/submit/ack/fill telemetry",
             ]},
@@ -385,6 +387,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
     async def on_start(self) -> None:
         self._started_at = datetime.now(IST)
         self._bar_duration = timedelta(seconds=self.bar_seconds)
+        self._close_timeout = timedelta(seconds=self.params.max_close_seconds)
         if hasattr(self.ctx, "option_contracts"):
             self.ctx = ATMOptionLegs(
                 self.ctx,
@@ -404,6 +407,8 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         self._pending_direction = 0
         self._transition_started_at: datetime | None = None
         self._last_action_at: datetime | None = None
+        self._recovery_reason: str | None = None
+        self._last_recovery_sync_at: datetime | None = None
         self._session_started = False
         self._finished = False
         self._halted = False
@@ -439,7 +444,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             pending = bool(getattr(self.ctx, "order_pending", False))
             self._last_checkpoint = self._checkpoint() if restored else None
             if (
-                restored and not actual and not pending
+                restored and not actual and not self.ctx.positions and not pending
                 and getattr(self.ctx, "manual_start", False)
                 and self.day == self._started_at.date()
                 and MARKET_OPEN < self._started_at.time() < SQUARE_OFF
@@ -449,7 +454,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 restored = False
             # A restart creates an unknowable live-tick gap. Contain broker exposure instead of
             # pretending the exact always-in signal remained observable while the process was down.
-            if actual or pending:
+            if actual or self.ctx.positions or pending:
                 self._halt(
                     "recovered option exposure/order after a process gap; flattening and "
                     "disabling this session"
@@ -551,6 +556,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             or not self._session_started
             or self._finished
             or self._halted
+            or self._recovery_reason is not None
             or self.day is None
             or (self._previous_bar is None and (
                 direction != 1 or self._late_entry_at is None
@@ -561,6 +567,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             or self._transition_started_at is None
             or self._last_action_at is None
             or bool(self.ctx.position)
+            or bool(self.ctx.positions)
             or bool(getattr(self.ctx, "order_pending", False))
             or not isinstance(expected_lot, int)
             or expected_lot <= 0
@@ -717,6 +724,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             or getattr(self.ctx, "order_pending", False)
             or self._pending_action is not None
             or self._transition_started_at is not None
+            or self._recovery_reason is not None
         )
         if exposure or (
             self._checkpoint_task is not None and not self._checkpoint_task.done()
@@ -750,6 +758,8 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         self._pending_direction = 0
         self._transition_started_at = None
         self._last_action_at = None
+        self._recovery_reason = None
+        self._last_recovery_sync_at = None
         self._session_started = False
         self._finished = False
         self._halted = False
@@ -764,20 +774,6 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         self._halt_reason = reason
         self._target_direction = 0
 
-    def _execution_matches_target(self) -> bool:
-        if not isinstance(self.ctx, ATMOptionLegs):
-            return True
-        actual = _direction(self.ctx.position)
-        if (
-            actual != self._target_direction
-            or getattr(self.ctx, "order_pending", False)
-            or self._pending_action is not None
-        ):
-            return False
-        if actual and self.ctx.expected_lot is not None:
-            return self.ctx.actual_units == self.ctx.expected_lot
-        return True
-
     async def on_tick(self, tick: Tick) -> None:
         now = tick.at.astimezone(IST)
         if now.time() < MARKET_OPEN:
@@ -791,13 +787,18 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             return
         if self.day != now.date():
             if isinstance(self.ctx, ATMOptionLegs) and (
-                self.ctx.position or getattr(self.ctx, "order_pending", False)
+                self.ctx.positions or getattr(self.ctx, "order_pending", False)
             ):
                 self._halt("overnight option exposure found; flattening")
                 self._target_direction = 0
                 await self._drive_execution(now)
                 await self._save_checkpoint()
                 return
+            if self._recovery_reason is not None:
+                self._target_direction = 0
+                await self._drive_execution(now)
+                if self._recovery_reason is not None:
+                    return
             self._reset_day(now.date())
 
         if now.time() >= SQUARE_OFF:
@@ -805,8 +806,16 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             return
         if isinstance(self.ctx, ATMOptionLegs):
             self.ctx.schedule_preselection(float(tick.price), now.date())
-            await self._drive_execution(now)
+            await self._drive_execution(now, advance_recovery=False)
 
+        await self._observe_live_tick(tick, now, late_start)
+        if self._recovery_reason is not None:
+            # Apply any new reversal from this tick before reopening a recovered position.
+            await self._drive_execution(now)
+            if self._recovery_reason is None:
+                await self._save_checkpoint()
+
+    async def _observe_live_tick(self, tick: Tick, now: datetime, late_start: bool) -> None:
         if self._halted or self._finished:
             await self._save_checkpoint()
             return
@@ -851,11 +860,6 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 await self._drive_execution(now)
                 await self._save_checkpoint()
                 return
-            if self._session_started and not self._execution_matches_target():
-                self._halt("an option transition remained incomplete at the next candle")
-                await self._drive_execution(now)
-                await self._save_checkpoint()
-                return
             # A candle joined mid-bar cannot supply the next complete reference.
             if self._late_entry_at is None or self._late_entry_at - previous_start <= OPEN_EDGE:
                 self._previous_bar = self._current_bar
@@ -893,7 +897,8 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         self.logical_direction = next_direction
         self._target_direction = next_direction
         self._last_reversal_bar = bar_start
-        self._transition_started_at = now
+        if self._transition_started_at is None:
+            self._transition_started_at = now
         trace = getattr(self.ctx, "start_execution_trace", None)
         if trace is not None:
             trace("exit")
@@ -937,12 +942,66 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         await self._save_checkpoint()
         await asyncio.sleep(0)
 
-    async def _drive_execution(self, now: datetime, *, trace_started: bool = False) -> None:
+    def _begin_execution_recovery(self, reason: str, *, skip_entry: bool = False) -> None:
+        if self._recovery_reason is None:
+            self.ctx.log(f"controlled recovery: {reason}")
+            self._recovery_reason = reason
+        if skip_entry:
+            self._target_direction = 0
+
+    async def _recover_execution(self, now: datetime, reason: str) -> bool:
+        last_sync = self._last_recovery_sync_at
+        if last_sync is not None and now - last_sync < RECOVERY_SYNC_INTERVAL:
+            return False
+        self._last_recovery_sync_at = now
+        if not await self.ctx.sync_execution():
+            return False
+        if self.ctx.order_pending:
+            close_started_at = self._last_action_at or self._transition_started_at
+            if close_started_at is not None and now - close_started_at >= self._close_timeout:
+                await self.ctx.cancel_pending_close(reason)
+            return False
+
+        # The runner reprices any live protective close. After it becomes terminal, submit
+        # only the remaining quantity of one owned position at a time.
+        positions = self.ctx.positions
+        if positions:
+            symbol, quantity = next(iter(positions.items()))
+            self._last_action_at = now
+            await self.ctx.close_position(
+                symbol, quantity, SQUARE_OFF_REASON if self._finished else reason,
+            )
+            return False
+
+        self.ctx.clear_held()
+        self._pending_action = None
+        self._pending_direction = 0
+        self._last_action_at = None
+        self._transition_started_at = now if self._target_direction else None
+        self._recovery_reason = None
+        self._last_recovery_sync_at = None
+        self.ctx.log("execution recovery complete: broker and ledger confirm strategy is flat")
+        return True
+
+    async def _drive_execution(
+        self, now: datetime, *, trace_started: bool = False, advance_recovery: bool = True,
+    ) -> None:
         """Advance close -> confirmed flat -> reselect ATM -> open, never concurrently."""
         if not isinstance(self.ctx, ATMOptionLegs):
             return
         now = now.astimezone(IST)
         for _ in range(6):
+            if (
+                self._pending_action == "exit"
+                and self._transition_started_at is not None
+                and now - self._transition_started_at >= self._close_timeout
+            ):
+                self._begin_execution_recovery("old option close timed out; syncing and retrying")
+            if self._recovery_reason is not None:
+                if not advance_recovery or not await self._recover_execution(now, self._recovery_reason):
+                    return
+                trace_started = False
+
             actual = _direction(self.ctx.position)
             pending = bool(getattr(self.ctx, "order_pending", False))
 
@@ -978,50 +1037,49 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 if (
                     actual == requested == self._target_direction
                     and self.ctx.expected_lot is not None
-                    and self.ctx.actual_units == self.ctx.expected_lot
+                    and self.ctx.positions == {self.ctx.held: self.ctx.expected_lot}
                 ):
                     self._transition_started_at = None
                     self._last_action_at = None
                     return
-                if actual:
-                    self._halt(
-                        "ATM entry became terminal with a partial or wrong-contract position; "
-                        "emergency flattening"
-                    )
-                    continue
-                self._halt("ATM entry was rejected, cancelled, or unfilled")
-                return
+                self._begin_execution_recovery(
+                    "ATM entry did not fill the requested lot; syncing and closing residuals",
+                    skip_entry=self._target_direction == requested,
+                )
+                continue
 
             if self._pending_action == "exit":
                 self._pending_action = None
                 self._pending_direction = 0
-                if not actual:
+                if not self.ctx.positions:
                     self.ctx.clear_held()
                     self._last_action_at = None
                     if self._target_direction and not self._halted and not self._finished:
                         continue
                     self._transition_started_at = None
                     return
+                self._begin_execution_recovery("option close left a residual position")
+                continue
+
+            positions = self.ctx.positions
+            if positions and (len(positions) != 1 or self.ctx.held not in positions
+                              or positions[self.ctx.held] <= 0):
+                self._begin_execution_recovery("unexpected strategy positions; syncing and closing")
+                continue
 
             if actual and actual == self._target_direction:
                 if (
                     self.ctx.expected_lot is not None
                     and self.ctx.actual_units != self.ctx.expected_lot
                 ):
-                    self._halt("live option quantity is not exactly one exchange lot")
+                    self._begin_execution_recovery(
+                        "live option quantity differs from one exchange lot", skip_entry=True,
+                    )
                     continue
                 self._transition_started_at = None
                 return
 
             if actual:
-                elapsed = (
-                    (now - self._transition_started_at).total_seconds()
-                    if self._transition_started_at is not None else 0.0
-                )
-                if self._target_direction and elapsed > self.params.max_close_seconds:
-                    self._halt(
-                        f"old option leg was not flat within {self.params.max_close_seconds:g}s"
-                    )
                 if (
                     self._last_action_at is not None
                     and now - self._last_action_at < EXIT_RETRY
@@ -1053,8 +1111,10 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                     trace()
             spot = self.ctx.last_price
             if not spot:
-                self._halt("no live NIFTY price was available for ATM selection")
-                return
+                self._begin_execution_recovery(
+                    "no live NIFTY price was available for ATM selection", skip_entry=True,
+                )
+                continue
             self._pending_action = "entry"
             self._pending_direction = self._target_direction
             self._last_action_at = now

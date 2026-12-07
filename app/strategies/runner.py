@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import case, func, literal, or_, select, update
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.brokers import OrderError
 from app.brokers.base import Depth, OptionContract, OptionGreeks
@@ -404,6 +405,13 @@ class StrategyContext:
         for order_id in order_ids:
             await self._runner._cancel_unfilled(self._inst, order_id, reason)
 
+    async def cancel_pending_close(self, reason: str) -> None:
+        """Cancel an identified protective close before attempting a replacement."""
+        async with self._inst.lock:
+            for order_id in tuple(self._inst.pending_order_ids):
+                if self._runner._order_closing.get((self._inst.account_id, order_id)) is True:
+                    await self._runner._cancel_unfilled(self._inst, order_id, reason)
+
     @property
     def strategy_state(self) -> dict:
         """Last durable strategy checkpoint loaded when this instance started."""
@@ -433,6 +441,10 @@ class StrategyContext:
     async def save_strategy_state(self, state: dict) -> None:
         """Persist a decision-state checkpoint. This is for transitions, not market ticks."""
         await self._runner.save_strategy_state(self._inst, state)
+
+    async def sync_execution(self) -> bool:
+        """Replay missed broker fills and verify the strategy's execution state."""
+        return await self._runner.sync_execution(self._inst)
 
     def start_execution_trace(self, phase: str = "entry", *, flat_ns: int | None = None) -> None:
         """Mark a live entry/exit decision without performing I/O on the hot path."""
@@ -470,6 +482,13 @@ class StrategyContext:
         return await self._runner.request(
             self._inst, Side.SELL, quantity or self._sized(reason), reason, symbol, product,
             option_price_guard, option_entry_limits=option_entry_limits,
+        )
+
+    async def close_position(self, symbol: str, quantity: int, reason: str) -> None:
+        """Close a signed strategy position, rechecking that the order reduces exposure."""
+        side = Side.SELL if quantity > 0 else Side.BUY
+        await self._runner.request(
+            self._inst, side, abs(quantity), reason, symbol, Product.INTRADAY, reduce_only=True,
         )
 
     async def basket(self, legs: list[dict], reason: str | None = None) -> list[StrategySignal]:
@@ -3728,6 +3747,7 @@ class StrategyRunner:
                       containment_parent_order_id: str | None = None,
                       containment_parent_client_order_id: str | None = None,
                       *, option_entry_limits: OptionEntryLimits | None = None,
+                      reduce_only: bool = False,
                       ) -> StrategySignal | None:
         """Place an order on `symbol` (default the configured instrument) and record it.
 
@@ -3761,7 +3781,9 @@ class StrategyRunner:
                     price=price, reason=(reason or "")[:512] or None,
                     timings=lineage_timings,
                 )
-                if blocked := self._check(
+                if reduce_only and not self._is_closing_order(inst, symbol, side, quantity):
+                    signal.outcome, signal.message = "blocked", "Position changed before recovery close"
+                elif blocked := self._check(
                     inst,
                     side,
                     quantity,
@@ -3778,7 +3800,7 @@ class StrategyRunner:
                     await self._place(
                         inst, side, quantity, signal, product, option_price_guard,
                         force_closing=force_closing, closing=closing,
-                        option_entry_limits=option_entry_limits,
+                        option_entry_limits=option_entry_limits, reduce_only=reduce_only,
                     )
                 if symbol != inst.symbol and side == Side.BUY and signal.outcome == "placed":
                     inst.held_symbol = symbol
@@ -4428,7 +4450,8 @@ class StrategyRunner:
                      option_price_guard: float | None = None,
                      force_closing: bool = False,
                      closing: bool | None = None, *,
-                     option_entry_limits: OptionEntryLimits | None = None) -> None:
+                     option_entry_limits: OptionEntryLimits | None = None,
+                     reduce_only: bool = False) -> None:
         service = self.service(inst.account_id)
         signal.broker = service.name
         order_type, limit_price = OrderType.MARKET, None
@@ -4723,6 +4746,8 @@ class StrategyRunner:
             )
 
         def mark_dispatch(at_ns: int) -> None:
+            if reduce_only and not self._is_closing_order(inst, signal.symbol, side, quantity):
+                raise OrderError("Position changed before recovery close dispatch")
             trace = inst.execution_trace
             if trace is not None:
                 trace.mark("broker_dispatch", at_ns=at_ns)
@@ -4746,7 +4771,9 @@ class StrategyRunner:
                 on_prepared=remember_prepared,
                 submit_before=limits.submit_before if limits is not None else None,
                 dispatch_before_ns=deadline_ns,
-                on_dispatch=mark_dispatch if best_age_ms is not None or dispatch_target_ms is not None else None,
+                on_dispatch=mark_dispatch if (
+                    reduce_only or best_age_ms is not None or dispatch_target_ms is not None
+                ) else None,
                 dispatch_first=dispatch_first,
                 on_cancelled_result=retain_cancelled_result,
             )
@@ -5286,9 +5313,30 @@ class StrategyRunner:
         signal.id = intent_id
         signal.timings = dict(signal.timings or {}) | durable_timings
 
+    async def sync_execution(self, inst: RunningInstance) -> bool:
+        service = self.service(inst.account_id)
+        if service is None or not service.connected:
+            return False
+        async with inst.lock:
+            await service.resync()
+            if not service.connected or service.last_resync_error or not service.records_reliable():
+                return False
+            if inst.unknown_submission_ids:
+                return False
+            if service.name != "paper":
+                try:
+                    await self._reconcile_broker_state(inst.config, service, running=inst)
+                except (StrategyError, SQLAlchemyError) as exc:
+                    log.warning("Strategy %s: execution recovery waiting for sync: %s", inst.id, exc)
+                    return False
+            return (
+                service.connected and not inst.unknown_submission_ids and service.records_reliable()
+            )
+
     async def _reconcile_broker_state(
         self, config: StrategyInstance, service: BrokerService,
         snapshot: tuple[list, list] | list | None = None,
+        *, running: RunningInstance | None = None,
     ) -> None:
         """Require recorded strategy execution state to match live broker truth.
 
@@ -5323,16 +5371,17 @@ class StrategyRunner:
         owned_ids: set[str] = set()
         recorded_open: set[str] = set()
         instance_symbols: set[str] = set()
+        owned_positions: dict[str, int] = {}
         terminal = {status.value for status in TERMINAL}
         for owner, symbol, order_id, side, filled, order_status in rows:
             all_owned_ids.add(order_id)
             quantity = filled or 0
-            expected[symbol] = expected.get(symbol, 0) + (
-                quantity if side == Side.BUY.value else -quantity
-            )
+            delta = quantity if side == Side.BUY.value else -quantity
+            expected[symbol] = expected.get(symbol, 0) + delta
             if owner == config.id:
                 instance_symbols.add(symbol)
                 owned_ids.add(order_id)
+                owned_positions[symbol] = owned_positions.get(symbol, 0) + delta
                 if order_status not in terminal:
                     recorded_open.add(order_id)
 
@@ -5368,6 +5417,11 @@ class StrategyRunner:
             mismatches.append(
                 f"open orders: database {sorted(recorded_open)}, broker {sorted(broker_open)}"
             )
+        if running is not None and (
+            running.positions != {symbol: qty for symbol, qty in owned_positions.items() if qty}
+            or running.pending_order_ids != recorded_open
+        ):
+            mismatches.append("running positions or orders differ from the synchronized ledger")
         unmatched_open = sorted(
             order.id for order in orders
             if order.status not in TERMINAL
