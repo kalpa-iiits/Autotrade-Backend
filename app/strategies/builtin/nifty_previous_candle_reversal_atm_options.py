@@ -2,9 +2,11 @@
 
 The signal is an always-in NIFTY spot state machine on session-aligned candles.
 The first candle starts at 09:15 IST and supplies the reference for the initial
-LONG at the second candle's open. Every later boundary comes from the immediately
-preceding completed candle. Live execution maps LONG to one ATM call and SHORT to
-one ATM put. A reversal closes the held option before opening the opposite option.
+LONG at the second candle's open. A fresh late live start enters LONG on its first
+tick and waits for a fully observed candle to set the reversal boundary. Every
+boundary comes from the immediately preceding completed candle. Live execution maps
+LONG to one ATM call and SHORT to one ATM put. A reversal closes the held option
+before opening the opposite option.
 
 The live hot path keeps candle state and the option catalogue in memory, pre-subscribes
 nearby ATM contracts, and opts into the runner's streamed-BBO pricing and monotonic
@@ -309,7 +311,8 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
     checkpoint_version = 1
     name = "nifty_previous_candle_reversal_atm_options"
     description = (
-        "Start LONG at the second NIFTY candle's open. Reverse 0.25 points beyond the prior "
+        "Start LONG at the second NIFTY candle's open, or on the first live tick after a late "
+        "start. Reverse 0.25 points beyond the prior "
         "candle extreme and trade one ATM CE/PE lot after the old leg closes. Candles start "
         "from 09:15 IST on the selected timeframe."
     )
@@ -344,8 +347,11 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
     def rules(cls, p: "NiftyPreviousCandleReversalATMOptions.Params") -> list[dict]:
         return [
             {"kind": "filter", "title": "NIFTY previous-candle signal", "conditions": [
-                "The first candle starts at 09:15 IST on the selected timeframe and is reference-only",
-                "Enter the initial LONG at the second candle's open (09:16 IST on 1m)",
+                "For an on-time start, the first candle starts at 09:15 IST and is reference-only",
+                "For an on-time start, enter LONG at the second candle's open (09:16 IST on 1m)",
+                "A fresh live start or a manual restart while flat after 09:15 IST buys the initial "
+                f"ATM call on the first live tick before {SQUARE_OFF:%H:%M} IST",
+                "After a late start, reversals wait for a complete reference candle",
                 "LONG boundary = immediately previous candle low - 0.25 points",
                 "SHORT boundary = immediately previous candle high + 0.25 points",
                 "Equality is a hit; a gap is detected from the first live tick of the candle",
@@ -377,6 +383,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         ]
 
     async def on_start(self) -> None:
+        self._started_at = datetime.now(IST)
         self._bar_duration = timedelta(seconds=self.bar_seconds)
         if hasattr(self.ctx, "option_contracts"):
             self.ctx = ATMOptionLegs(
@@ -392,6 +399,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         self._current_bar: _LiveBar | None = None
         self._last_tick_at: datetime | None = None
         self._last_reversal_bar: datetime | None = None
+        self._late_entry_at: datetime | None = None
         self._pending_action: str | None = None
         self._pending_direction = 0
         self._transition_started_at: datetime | None = None
@@ -430,6 +438,15 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             actual = _direction(self.ctx.position)
             pending = bool(getattr(self.ctx, "order_pending", False))
             self._last_checkpoint = self._checkpoint() if restored else None
+            if (
+                restored and not actual and not pending
+                and getattr(self.ctx, "manual_start", False)
+                and self.day == self._started_at.date()
+                and MARKET_OPEN < self._started_at.time() < SQUARE_OFF
+            ):
+                # A manual activation while flat starts a new signal sequence from live ticks.
+                self._reset_day(self._started_at.date())
+                restored = False
             # A restart creates an unknowable live-tick gap. Contain broker exposure instead of
             # pretending the exact always-in signal remained observable while the process was down.
             if actual or pending:
@@ -452,6 +469,18 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 self._target_direction = 0
                 await self._save_checkpoint()
             else:
+                if (
+                    restored and self.day == self._started_at.date()
+                    and MARKET_OPEN < self._started_at.time() < SQUARE_OFF
+                    and not self._session_started and not self._finished
+                    and (not self._halted or self._halt_reason in {
+                        "the complete 09:15 reference candle was not observed",
+                        "a full minute of NIFTY ticks is missing from the candle",
+                        "a complete NIFTY candle was not observed",
+                        "the initial entry at the second candle open was missed",
+                    })
+                ):
+                    self._reset_day(self._started_at.date())
                 # Contract metadata is needed only for a future clean entry. Recovery already
                 # has the exact held symbol; never let this network call delay cancellation or
                 # flattening of live broker exposure.
@@ -523,7 +552,10 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             or self._finished
             or self._halted
             or self.day is None
-            or self._previous_bar is None
+            or (self._previous_bar is None and (
+                direction != 1 or self._late_entry_at is None
+                or self._late_entry_at != self._transition_started_at
+            ))
             or self._current_bar is None
             or self._last_tick_at is None
             or self._transition_started_at is None
@@ -713,6 +745,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         self._current_bar = None
         self._last_tick_at = None
         self._last_reversal_bar = None
+        self._late_entry_at = None
         self._pending_action = None
         self._pending_direction = 0
         self._transition_started_at = None
@@ -749,6 +782,13 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         now = tick.at.astimezone(IST)
         if now.time() < MARKET_OPEN:
             return
+        late_start = (
+            isinstance(self.ctx, ATMOptionLegs)
+            and now.date() == self._started_at.date()
+            and MARKET_OPEN < self._started_at.time() < SQUARE_OFF
+        )
+        if late_start and now < self._started_at:
+            return
         if self.day != now.date():
             if isinstance(self.ctx, ATMOptionLegs) and (
                 self.ctx.position or getattr(self.ctx, "order_pending", False)
@@ -773,13 +813,16 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
 
         bar_start = self._bar_start(now)
         if self._current_bar is None:
-            if bar_start.time() != MARKET_OPEN or now - bar_start > OPEN_EDGE:
+            if not late_start and (bar_start.time() != MARKET_OPEN or now - bar_start > OPEN_EDGE):
                 self._halt("the complete 09:15 reference candle was not observed")
                 await self._drive_execution(now)
                 await self._save_checkpoint()
                 return
             self._current_bar = _LiveBar.from_tick(bar_start, tick.price)
             self._last_tick_at = now
+            if late_start:
+                self._late_entry_at = now
+                await self._enter_initial_long(now)
             return
 
         last_tick = self._last_tick_at
@@ -813,7 +856,10 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 await self._drive_execution(now)
                 await self._save_checkpoint()
                 return
-            self._previous_bar = self._current_bar
+            # A candle joined mid-bar cannot supply the next complete reference.
+            if self._late_entry_at is None or self._late_entry_at - previous_start <= OPEN_EDGE:
+                self._previous_bar = self._current_bar
+            self._late_entry_at = None
             self._current_bar = _LiveBar.from_tick(bar_start, tick.price)
             self._last_tick_at = now
             if not self._session_started:
@@ -821,18 +867,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                     self._halt("the initial entry at the second candle open was missed")
                     await self._save_checkpoint()
                     return
-                self.logical_direction = 1
-                self._target_direction = 1
-                self._session_started = True
-                self._transition_started_at = now
-                trace = getattr(self.ctx, "start_execution_trace", None)
-                if trace is not None:
-                    trace()
-                await self._drive_execution(now, trace_started=True)
-                # Keep the trigger path free of checkpoint I/O until the crash-safe runner has
-                # prepared/submitted the order.
-                await self._save_checkpoint()
-                await asyncio.sleep(0)
+                await self._enter_initial_long(now)
         else:
             self._current_bar.add(tick.price)
             self._last_tick_at = now
@@ -867,6 +902,19 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             f"{tick.price:.2f}; previous-candle trigger {trigger:.2f}"
         )
         await self._drive_execution(now, trace_started=True)
+        await self._save_checkpoint()
+        await asyncio.sleep(0)
+
+    async def _enter_initial_long(self, now: datetime) -> None:
+        self.logical_direction = 1
+        self._target_direction = 1
+        self._session_started = True
+        self._transition_started_at = now
+        trace = getattr(self.ctx, "start_execution_trace", None)
+        if trace is not None:
+            trace()
+        await self._drive_execution(now, trace_started=True)
+        # Let the crash-safe runner prepare the submission before checkpoint I/O.
         await self._save_checkpoint()
         await asyncio.sleep(0)
 

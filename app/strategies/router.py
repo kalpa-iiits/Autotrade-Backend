@@ -600,7 +600,7 @@ async def start_instance(request: Request, instance_id: int, user: User = Depend
     runner = _runner(request)
     await _get(instance_id, user)
     try:
-        await runner.start(instance_id)
+        await runner.start(instance_id, manual_start=True)
     except StrategyError as e:
         raise HTTPException(status.HTTP_409_CONFLICT, str(e))
     return _instance_dict(await _get(instance_id, user), runner)

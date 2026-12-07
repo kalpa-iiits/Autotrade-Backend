@@ -9,6 +9,7 @@ import pytest
 from app.brokers.base import Candle, OptionContract
 from app.strategies.backtest import Simulation
 from app.strategies.base import TIMEFRAMES, Tick
+from app.strategies.builtin import nifty_previous_candle_reversal_atm_options as reversal
 from app.strategies.builtin.nifty_previous_candle_reversal_atm_options import (
     ATMOptionLegs,
     NiftyPreviousCandleReversalATMOptions,
@@ -577,6 +578,114 @@ def test_live_enters_the_initial_atm_call_at_the_0916_open():
         ("BUY", "NFO:NIFTY26D0325000CE", 65),
     ]
     assert ctx.traces and ctx.traces[0] == "entry"
+
+
+@pytest.mark.parametrize("timeframe,reopened", [("1m", False), ("5m", True)])
+def test_late_start_buys_first_tick_and_waits_for_a_complete_reversal_reference(
+    monkeypatch, timeframe, reopened,
+):
+    bar_start = datetime(2026, 12, 3, 10, 15, tzinfo=IST)
+    started_at = bar_start + timedelta(seconds=30)
+    bar_duration = timedelta(seconds=TIMEFRAMES[timeframe])
+    clock_at = started_at
+
+    class StartClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock_at.astimezone(tz)
+
+    class SnapshotContext(LiveOptionContext):
+        async def buy(self, *args, **kwargs):
+            snapshot = strategy.submission_recovery_state()
+            if not self.orders:
+                assert snapshot["previous_bar"] is None
+                assert snapshot["current_bar"]["start"] == bar_start.isoformat()
+                assert snapshot["target_direction"] == 1
+            return await super().buy(*args, **kwargs)
+
+    async def scenario():
+        nonlocal clock_at
+        if reopened:
+            clock_at = started_at.replace(hour=9, minute=14)
+            first_run = NiftyPreviousCandleReversalATMOptions(params(), ctx, TIMEFRAMES[timeframe])
+            await first_run.on_start()
+            await send_tick(first_run, ctx, 25_000, started_at)
+            await first_run.on_stop()
+            assert ctx.strategy_state["halted"] and not ctx.orders
+            clock_at = started_at
+        await strategy.on_start()
+        assert not ctx.orders
+        await send_tick(strategy, ctx, 25_000, started_at)
+        assert [(order["side"], order["symbol"][-2:]) for order in ctx.orders] == [("BUY", "CE")]
+        assert ctx.entry_fill_at == started_at
+
+        next_bar = bar_start + bar_duration
+        minute = bar_start
+        while minute < next_bar:
+            await send_tick(strategy, ctx, 24_990, minute + timedelta(seconds=59))
+            minute += timedelta(minutes=1)
+
+        # The opening tick crosses the partial startup candle's low. Only the
+        # next complete candle can establish a reversal boundary.
+        await send_tick(strategy, ctx, 24_980, next_bar)
+        assert len(ctx.orders) == 1
+        while minute < next_bar + bar_duration:
+            await send_tick(strategy, ctx, 24_985, minute + timedelta(seconds=59))
+            minute += timedelta(minutes=1)
+        await send_tick(strategy, ctx, 24_979.75, minute)
+        await strategy.on_stop()
+
+    monkeypatch.setattr(reversal, "datetime", StartClock)
+    ctx = SnapshotContext()
+    strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, TIMEFRAMES[timeframe])
+    asyncio.run(scenario())
+    assert [(order["side"], order["symbol"][-2:]) for order in ctx.orders] == [
+        ("BUY", "CE"), ("SELL", "CE"), ("BUY", "PE"),
+    ]
+
+
+@pytest.mark.parametrize("manual_start", [True, False])
+def test_flat_same_day_restart_after_a_put_entry(monkeypatch, manual_start):
+    open_at = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+    started_at = open_at
+
+    class StartClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return started_at.astimezone(tz)
+
+    async def scenario():
+        nonlocal started_at
+        previous_ctx = LiveOptionContext()
+        previous = NiftyPreviousCandleReversalATMOptions(params(), previous_ctx, 60)
+        await previous.on_start()
+        await seed_0915_candle(previous, previous_ctx, open_at)
+        await send_tick(previous, previous_ctx, 25_000, open_at + timedelta(minutes=1))
+        await send_tick(previous, previous_ctx, 24_989.75, open_at + timedelta(minutes=1, seconds=10))
+        await previous.on_stop()
+        assert previous_ctx.strategy_state["logical_direction"] == -1
+
+        started_at = open_at.replace(hour=14, minute=30, second=30)
+        ctx = LiveOptionContext()
+        ctx.strategy_state = previous_ctx.strategy_state
+        ctx.manual_start = manual_start
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, 60)
+        await strategy.on_start()
+        await send_tick(strategy, ctx, 24_900, started_at - timedelta(seconds=1))
+        assert not ctx.orders
+        await send_tick(strategy, ctx, 25_052, started_at + timedelta(seconds=1))
+        await strategy.on_stop()
+        return ctx
+
+    monkeypatch.setattr(reversal, "datetime", StartClock)
+    ctx = asyncio.run(scenario())
+    if manual_start:
+        assert [(order["side"], order["symbol"]) for order in ctx.orders] == [
+            ("BUY", contract("CE", 25_050).symbol),
+        ]
+    else:
+        assert not ctx.orders
+        assert ctx.strategy_state["halted"]
 
 
 def test_equality_reversal_closes_the_call_before_opening_the_put():

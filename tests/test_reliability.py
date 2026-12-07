@@ -267,9 +267,9 @@ def test_concurrent_starts_run_one_instance(deploy):
     created = []
     original = runner._start
 
-    async def counting(instance_id):
+    async def counting(instance_id, *, manual_start=False):
         before = instance_id in runner.running
-        await original(instance_id)
+        await original(instance_id, manual_start=manual_start)
         if not before and instance_id in runner.running:
             created.append(runner.running[instance_id])
 

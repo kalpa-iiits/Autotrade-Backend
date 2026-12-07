@@ -284,9 +284,12 @@ def sized_quantity(config: StrategyInstance, price: float | None, lot: int = 1) 
 class StrategyContext:
     """What a running strategy can see and do."""
 
-    def __init__(self, runner: "StrategyRunner", inst: "RunningInstance") -> None:
+    def __init__(
+        self, runner: "StrategyRunner", inst: "RunningInstance", *, manual_start: bool = False,
+    ) -> None:
         self._runner = runner
         self._inst = inst
+        self.manual_start = manual_start
 
     @property
     def symbol(self) -> str:
@@ -2461,9 +2464,9 @@ class StrategyRunner:
 
         task.add_done_callback(finished)
 
-    async def start(self, instance_id: int) -> None:
+    async def start(self, instance_id: int, *, manual_start: bool = False) -> None:
         async with self._start_locks.setdefault(instance_id, asyncio.Lock()):
-            await self._start(instance_id)
+            await self._start(instance_id, manual_start=manual_start)
         self._retries.pop(instance_id, None)
 
     async def _recover_durable_unknown_submissions(
@@ -2528,7 +2531,7 @@ class StrategyRunner:
                 }
         await self._refresh_durable_unknown_symbols()
 
-    async def _start(self, instance_id: int) -> None:
+    async def _start(self, instance_id: int, *, manual_start: bool = False) -> None:
         if instance_id in self.running:
             return
         if instance_id in self._stopping:
@@ -2607,7 +2610,8 @@ class StrategyRunner:
             auxiliary_recovery_order_ids,
             auxiliary_positions,
         )
-        inst.strategy = dep.strategy(dep.params, StrategyContext(self, inst), TIMEFRAMES[config.timeframe])
+        context = StrategyContext(self, inst, manual_start=manual_start)
+        inst.strategy = dep.strategy(dep.params, context, TIMEFRAMES[config.timeframe])
         try:
             await inst.strategy.on_start()
         except StrategyError:
