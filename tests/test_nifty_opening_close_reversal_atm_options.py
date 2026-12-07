@@ -6,16 +6,17 @@ from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
+from pydantic import ValidationError
 
 from app.brokers.base import Candle, OptionContract
-from app.core.config import OpeningCloseRecovery
+from app.core.config import OpeningCloseRecovery, Settings
 from app.orders.schemas import Product
 from app.strategies.base import Tick
 from app.strategies.builtin import nifty_opening_close_reversal_atm_options as opening_close
 from app.strategies.builtin.nifty_opening_close_reversal_atm_options import (
     NiftyOpeningCloseReversalATMOptions,
 )
-from app.strategies.runner import StrategyContext
+from app.strategies.runner import StrategyContext, StrategyRunner
 from tests.conftest import ACCOUNT, AUTH, runtime
 
 
@@ -31,9 +32,11 @@ PE = "NSE:NIFTY26D0325000PE"
 
 
 def test_opening_close_startup_permission_is_scoped_and_consumed_once():
-    runner = SimpleNamespace(_opening_close_recovery=OpeningCloseRecovery(instance_id=11, trading_day=START.date()))
     regular_key = "nifty-opening-close-reversal-atm-options"
     immediate_key = "nifty-immediate-100-reversal-atm-options"
+    regular = OpeningCloseRecovery(instance_id=11, trading_day=START.date())
+    immediate = OpeningCloseRecovery(instance_id=12, trading_day=START.date(), deployment_key=immediate_key)
+    runner = StrategyRunner(SimpleNamespace(), Settings(_env_file=None, opening_close_recoveries=[regular, immediate]))
 
     def context(instance_id, key):
         return StrategyContext(runner, SimpleNamespace(id=instance_id, config=SimpleNamespace(deployment_key=key)))
@@ -42,6 +45,19 @@ def test_opening_close_startup_permission_is_scoped_and_consumed_once():
     assert context(11, immediate_key).take_opening_close_recovery_day() is None
     assert context(11, regular_key).take_opening_close_recovery_day() == START.date()
     assert context(11, regular_key).take_opening_close_recovery_day() is None
+    assert context(12, immediate_key).take_opening_close_recovery_day() == START.date()
+    assert context(12, immediate_key).take_opening_close_recovery_day() is None
+
+    runner = StrategyRunner(SimpleNamespace(), Settings(_env_file=None, opening_close_recovery=regular))
+    assert context(11, regular_key).take_opening_close_recovery_day() == START.date()
+    assert context(12, immediate_key).take_opening_close_recovery_day() is None
+
+    with pytest.raises(ValidationError, match="duplicate instance IDs"):
+        Settings(_env_file=None, opening_close_recoveries=[regular, regular])
+    with pytest.raises(ValidationError, match="duplicate instance IDs"):
+        Settings(_env_file=None, opening_close_recovery=regular, opening_close_recoveries=[regular])
+    with pytest.raises(ValidationError, match="singular opening-close recovery requires the regular deployment"):
+        Settings(_env_file=None, opening_close_recovery=immediate)
 
 
 class OptionContext:

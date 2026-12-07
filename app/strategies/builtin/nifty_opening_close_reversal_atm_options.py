@@ -345,6 +345,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         self._start_day(day)
         if self._halted:
             return
+        history_requested_at = datetime.now(IST)
         try:
             async with asyncio.timeout(5):
                 candles = await self.ctx.history("1", days=0)
@@ -375,9 +376,13 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         if self._capture_reference():
             self._waiting_for_live_baseline = True
             self.ctx.log(
-                f"Recovered the {day} 09:20 NIFTY reference {self._reference:.2f} from FYERS; "
-                "waiting for a fresh live baseline", level=logging.WARNING,
+                f"Recovered the {day} 09:20 NIFTY reference {self._opening_close:.2f} from FYERS",
+                level=logging.WARNING,
             )
+            self._recover_activation(candles, ready, history_requested_at)
+
+    def _recover_activation(self, candles: list[Candle], ready: datetime, history_requested_at: datetime) -> None:
+        """Allow a strategy with a separate activation level to recover it before trading."""
 
     async def _load_contracts(self, day: date) -> None:
         await self.legs.load_contracts(day)

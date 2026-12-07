@@ -1,22 +1,149 @@
 import asyncio
 from dataclasses import replace
-from datetime import time, timedelta
+from datetime import datetime, time, timedelta, timezone
+from time import monotonic_ns
+from unittest.mock import AsyncMock
 
 import pytest
 
+from app.brokers.base import Candle, OptionContract
 from app.orders.schemas import Product, Side
 from app.strategies.backtest import Simulation
-from app.strategies.builtin.nifty_immediate_100_reversal_atm_options import NiftyImmediate100ReversalATMOptions
+from app.strategies.builtin import nifty_opening_close_reversal_atm_options as opening_close
+from app.strategies.builtin.nifty_immediate_100_reversal_atm_options import (
+    NiftyImmediate100ReversalATMOptions,
+    _first_historical_touch,
+)
 from app.strategies.deployments import DEPLOYMENTS
 from tests.conftest import run
 from tests.test_nifty_opening_close_fyers import CE, NIFTY, opening_close_fyers_session
 from tests.test_nifty_opening_close_reversal_atm_options import (
+    LOT,
     REFERENCE_READY,
     OptionContext,
     observe_opening_candle,
     send_tick,
 )
 from tests.test_nifty_opening_close_reversal_replay import SYMBOL, session
+
+
+ACTIVATION_LEVELS = (24_900.0, 25_100.0)
+
+
+def history_candle(minute, open_price=25_000.0, high=25_050.0, low=24_950.0):
+    start = (REFERENCE_READY + timedelta(minutes=minute)).astimezone(timezone.utc)
+    return Candle(start, open_price, high, low, open_price)
+
+
+@pytest.mark.parametrize(("open_price", "high", "low", "expected"), [
+    (25_000.0, 25_099.95, 24_900.05, None),
+    (25_000.0, 25_100.0, 24_900.05, 25_100.0),
+    (25_000.0, 25_099.95, 24_900.0, 24_900.0),
+    (25_100.0, 25_110.0, 24_890.0, 25_100.0),
+    (24_899.95, 25_110.0, 24_890.0, 24_900.0),
+], ids=["no-touch", "upper-touch", "lower-touch", "opens-at-upper", "opens-below-lower"])
+def test_first_historical_touch_uses_only_completed_post_reference_minutes(open_price, high, low, expected):
+    candles = [
+        history_candle(-1, high=25_110.0, low=24_890.0),
+        history_candle(0),
+        history_candle(1, open_price, high, low),
+        history_candle(2, high=25_110.0, low=24_890.0),
+    ]
+    through = REFERENCE_READY + timedelta(minutes=2)
+    assert _first_historical_touch(candles, REFERENCE_READY, through, ACTIVATION_LEVELS) == expected
+
+
+@pytest.mark.parametrize(
+    "minutes", [(0, 2), (0, 0, 1, 2), (1, 0, 2), (0, 1)],
+    ids=["gap", "duplicate", "out-of-order", "missing-last-completed"],
+)
+def test_first_historical_touch_rejects_incomplete_or_unordered_rows(minutes):
+    candles = [history_candle(minute) for minute in minutes]
+    through = REFERENCE_READY + timedelta(minutes=3)
+    with pytest.raises(ValueError):
+        _first_historical_touch(candles, REFERENCE_READY, through, ACTIVATION_LEVELS)
+
+
+def test_first_historical_touch_cannot_order_both_levels_inside_one_candle():
+    candles = [history_candle(0), history_candle(1, high=25_110.0, low=24_890.0)]
+    through = REFERENCE_READY + timedelta(minutes=2)
+    with pytest.raises(ValueError):
+        _first_historical_touch(candles, REFERENCE_READY, through, ACTIVATION_LEVELS)
+
+
+def test_first_historical_touch_is_fixed_before_any_later_data_gap():
+    candles = [history_candle(0, high=25_100.0), history_candle(2, low=24_900.0)]
+    through = REFERENCE_READY + timedelta(minutes=3)
+    assert _first_historical_touch(candles, REFERENCE_READY, through, ACTIVATION_LEVELS) == 25_100.0
+
+
+@pytest.mark.parametrize(("historical_touch", "activated_level"), [
+    (25_100.0, 25_100.0),
+    (None, 24_900.0),
+], ids=["historical-touch-takes-precedence", "first-buffered-live-touch"])
+def test_midday_immediate_recovery_bridges_to_a_fresh_cross(monkeypatch, historical_touch, activated_level):
+    through = REFERENCE_READY + timedelta(minutes=2)
+    resumed_at = through - timedelta(seconds=4)
+
+    class StartupDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return resumed_at.astimezone(tz)
+
+    monkeypatch.setattr(opening_close, "datetime", StartupDateTime)
+
+    async def scenario():
+        ctx = OptionContext()
+        ctx.take_opening_close_recovery_day = lambda: resumed_at.date()
+        ctx.history = AsyncMock(return_value=[history_candle(minute) for minute in range(-5, 1)])
+        opening_contracts = ctx.option_contracts
+
+        async def contracts_with_offsets():
+            return [
+                *await opening_contracts(),
+                *(OptionContract(f"NSE:NIFTY26D03{strike:.0f}{kind}", kind, strike, ctx.session_day, LOT)
+                  for strike in ACTIVATION_LEVELS for kind in ("CE", "PE")),
+            ]
+
+        ctx.option_contracts = contracts_with_offsets
+        strategy = NiftyImmediate100ReversalATMOptions(NiftyImmediate100ReversalATMOptions.Params(), ctx)
+        overlap_started = asyncio.Event()
+        release_overlap = asyncio.Event()
+
+        async def load_overlap(history_through, levels):
+            assert history_through == through
+            assert levels == ACTIVATION_LEVELS
+            overlap_started.set()
+            await release_overlap.wait()
+            return historical_touch, None
+
+        async def live_print(at, price):
+            await send_tick(strategy, ctx, at, price, received_ns=monotonic_ns())
+
+        monkeypatch.setattr(strategy, "_load_activation_overlap", load_overlap)
+        await strategy.on_start()
+        try:
+            ctx.history.assert_awaited_once_with("1", days=0)
+            await live_print(resumed_at, 25_000.0)
+            assert not overlap_started.is_set()
+            await live_print(through, 24_899.95)
+            await asyncio.wait_for(overlap_started.wait(), timeout=1)
+            await live_print(through + timedelta(seconds=1), 25_100.05)
+            assert ctx.orders == []
+
+            release_overlap.set()
+            await asyncio.sleep(0)
+            await live_print(through + timedelta(seconds=2), activated_level - 0.05)
+            await live_print(through + timedelta(seconds=3), activated_level + 0.05)
+            await live_print(through + timedelta(seconds=4), activated_level + 0.10)
+            assert ctx.orders == []
+
+            await live_print(through + timedelta(seconds=5), activated_level - 0.05)
+            assert ctx.orders == [("BUY", f"NSE:NIFTY26D03{activated_level:.0f}PE", LOT)]
+        finally:
+            await strategy.on_stop()
+
+    asyncio.run(scenario())
 
 
 def test_immediate_100_and_opening_close_trade_independently_on_the_same_fyers_account(

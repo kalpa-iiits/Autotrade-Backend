@@ -4,7 +4,7 @@ from datetime import date
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ENV_PREFIX = "AUTOTRADE_"
@@ -15,6 +15,9 @@ class OpeningCloseRecovery(BaseModel):
 
     instance_id: PositiveInt
     trading_day: date
+    deployment_key: Literal[
+        "nifty-opening-close-reversal-atm-options", "nifty-immediate-100-reversal-atm-options"
+    ] = "nifty-opening-close-reversal-atm-options"
 
 
 class Settings(BaseSettings):
@@ -108,8 +111,10 @@ class Settings(BaseSettings):
     # Seconds between clock events for each running strategy (Strategy.on_clock), sent even
     # when no ticks arrive, so a dropped feed or quiet market can't delay a timed square-off.
     strategy_clock_interval: float = Field(5.0, gt=0)
-    # One explicit startup recovery for a flat NIFTY opening-close instance on the given IST date.
+    # Explicit startup recovery for flat NIFTY instances on the given IST date.
+    # The singular format is retained for the regular opening-close deployment.
     opening_close_recovery: OpeningCloseRecovery | None = None
+    opening_close_recoveries: list[OpeningCloseRecovery] = Field(default_factory=list)
     # Strategies order options with limit orders, never market ones: brokers cap or refuse
     # market orders on options (Kite needs market protection, Fyers caps them and may refuse
     # them on later expiries). Priced from market depth: buys at the best ask + this %, sells
@@ -135,6 +140,25 @@ class Settings(BaseSettings):
     # 60 checks at 0.5s preserves the previous roughly 30-second entry chase window.
     option_entry_max_reprices: int = Field(60, ge=0)
     option_entry_max_chase_pct: float = Field(5.0, ge=0)
+
+    @field_validator("opening_close_recovery")
+    @classmethod
+    def validate_legacy_opening_close_recovery(cls, recovery: OpeningCloseRecovery | None) -> OpeningCloseRecovery | None:
+        if recovery is not None and recovery.deployment_key != "nifty-opening-close-reversal-atm-options":
+            raise ValueError("The singular opening-close recovery requires the regular deployment")
+        return recovery
+
+    @field_validator("opening_close_recoveries")
+    @classmethod
+    def validate_opening_close_recoveries(
+        cls, recoveries: list[OpeningCloseRecovery], info: ValidationInfo,
+    ) -> list[OpeningCloseRecovery]:
+        instance_ids = [recovery.instance_id for recovery in recoveries]
+        if legacy := info.data.get("opening_close_recovery"):
+            instance_ids.append(legacy.instance_id)
+        if len(instance_ids) != len(set(instance_ids)):
+            raise ValueError("Opening-close recovery settings contain duplicate instance IDs")
+        return recoveries
 
 
 def obsolete_settings(env_file: str = ".env") -> list[str]:

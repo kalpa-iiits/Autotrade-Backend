@@ -1,6 +1,39 @@
 """Fail-closed validation used both at startup and by the deployment pipeline."""
 
+import asyncio
+
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import create_async_engine
+
 from app.core.config import production_config_errors, settings
+from app.orders.models import OrderRecord
+from app.orders.schemas import OrderStatus
+from app.strategies.models import StrategySignal
+from app.trades.models import Position
+
+
+async def _opening_close_recovery_blockers() -> list[str]:
+    timings = StrategySignal.timings
+    statement = select(
+        select(Position.id).where(Position.status == "OPEN").exists(),
+        select(OrderRecord.id).where(OrderRecord.status == OrderStatus.OPEN.value).exists(),
+        select(StrategySignal.id).where(
+            StrategySignal.outcome == "blocked",
+            or_(
+                timings["unknown_client_order_id"].as_string() != "",
+                timings["stopped_open_recovery_at"].as_string() != "",
+                timings["recovery_manual_required"].as_boolean().is_(True),
+            ),
+        ).exists(),
+    )
+    engine = create_async_engine(settings.database_url, hide_parameters=True)
+    try:
+        async with asyncio.timeout(10), engine.connect() as connection:
+            flags = (await connection.execute(statement)).one()
+    finally:
+        await engine.dispose()
+    names = ("open positions", "open orders", "unresolved order submissions")
+    return [name for name, found in zip(names, flags) if found]
 
 
 def validate_production() -> None:
@@ -9,6 +42,13 @@ def validate_production() -> None:
         errors.insert(0, "AUTOTRADE_ENVIRONMENT must be production")
     if errors:
         raise RuntimeError("Unsafe production configuration:\n- " + "\n- ".join(errors))
+    if settings.opening_close_recoveries:
+        try:
+            blockers = asyncio.run(_opening_close_recovery_blockers())
+        except Exception:
+            raise RuntimeError("Could not verify the production ledger is flat for opening-close recovery") from None
+        if blockers:
+            raise RuntimeError("Opening-close recovery deployment blocked by " + ", ".join(blockers))
 
 
 if __name__ == "__main__":

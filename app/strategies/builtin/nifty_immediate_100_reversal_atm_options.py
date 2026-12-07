@@ -1,7 +1,10 @@
 """Independent NIFTY ATM strategy activated by the first ±100-point move."""
 
 import asyncio
+import logging
+from collections import Counter
 from datetime import datetime
+from math import isfinite
 
 from app.brokers.base import Candle
 from app.strategies.base import MARKET_OPEN
@@ -30,6 +33,36 @@ def _touched_level(price: float, levels: tuple[float, float]) -> float | None:
         return upper
     if price <= lower:
         return lower
+    return None
+
+
+def _first_historical_touch(
+    candles: list[Candle], start: datetime, through: datetime, levels: tuple[float, float],
+) -> float | None:
+    """Resolve the first touch from ordered, completed minutes before the handoff."""
+    rows = [c for c in candles if c.start.tzinfo is not None and start <= c.start < through]
+    counts = Counter(c.start for c in rows)
+    expected = start
+    lower, upper = levels
+    for candle in rows:
+        if candle.start != expected or counts[candle.start] != 1:
+            raise ValueError("FYERS activation candles were incomplete or out of order")
+        if any(value is None or not isfinite(value) or value <= 0
+               for value in (candle.open, candle.high, candle.low, candle.close)) or not (
+            candle.low <= min(candle.open, candle.close) <= max(candle.open, candle.close) <= candle.high
+        ):
+            raise ValueError("FYERS activation candle contained invalid prices")
+        opening_touch = _touched_level(candle.open, levels)
+        if opening_touch is not None:
+            return opening_touch
+        touched_upper, touched_lower = candle.high >= upper, candle.low <= lower
+        if touched_upper and touched_lower:
+            raise ValueError("the first FYERS activation candle touched both levels with an inside open")
+        if touched_upper or touched_lower:
+            return upper if touched_upper else lower
+        expected += ONE_MINUTE
+    if expected != through:
+        raise ValueError("FYERS did not return all completed activation candles")
     return None
 
 
@@ -102,6 +135,10 @@ class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
         super()._new_session()
         self._offset_strikes: dict[float, float] = {}
         self._waiting_for_offset = True
+        self._recovering_live_activation = False
+        self._activation_live_through: datetime | None = None
+        self._activation_recovery_task: asyncio.Task[tuple[float | None, str | None]] | None = None
+        self._buffered_activation: float | None = None
 
     def _capture_reference(self) -> bool:
         opening = self._opening_reference()
@@ -113,6 +150,79 @@ class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
         self._reference = opening
         self._cross_prices = _activation_levels(opening)
         return True
+
+    def _recover_activation(self, candles: list[Candle], ready: datetime, history_requested_at: datetime) -> None:
+        through = history_requested_at.replace(second=0, microsecond=0)
+        try:
+            reference = _first_historical_touch(candles, ready, through, self._cross_prices)
+        except ValueError as exc:
+            self._halt(str(exc))
+            return
+        if reference is None:
+            self._recovering_live_activation = True
+            return
+        self._restore_activation(reference)
+
+    async def _load_activation_overlap(
+        self, through: datetime, levels: tuple[float, float],
+    ) -> tuple[float | None, str | None]:
+        """Read the completed overlap in a startup-only task while live ticks continue."""
+        try:
+            await asyncio.sleep(1)
+            async with asyncio.timeout(5):
+                candles = await self.ctx.history("1", days=0)
+            ready = datetime.combine(through.date(), REFERENCE_READY, IST)
+            return _first_historical_touch(candles, ready, through, levels), None
+        except ValueError as exc:
+            return None, str(exc)
+        except Exception as exc:
+            return None, f"FYERS activation history was unavailable ({type(exc).__name__})"
+
+    def _observe_activation_overlap(self, spot: float, levels: tuple[float, float]) -> None:
+        now = self._last_tick_at
+        if self._activation_live_through is None:
+            # The first live minute may have started before the subscription was ready.
+            self._activation_live_through = now.replace(second=0, microsecond=0) + ONE_MINUTE
+        through = self._activation_live_through
+        if now < through:
+            return
+        if self._buffered_activation is None:
+            self._buffered_activation = _touched_level(spot, levels)
+        task = self._activation_recovery_task
+        if task is None:
+            self._activation_recovery_task = asyncio.create_task(
+                self._load_activation_overlap(through, levels), name="nifty-immediate-100-startup-overlap",
+            )
+            return
+        if not task.done():
+            return
+        self._recovering_live_activation = False
+        reference, error = task.result()
+        if error is not None:
+            self._halt(error)
+            return
+        reference = reference if reference is not None else self._buffered_activation
+        if reference is not None:
+            self._restore_activation(reference)
+        else:
+            self._waiting_for_live_baseline = False
+            self.ctx.log(
+                f"FYERS ±100 recovery armed; waiting for the first live touch of {levels[0]:.2f} or {levels[1]:.2f}",
+                level=logging.WARNING,
+            )
+
+    def _restore_activation(self, reference: float) -> None:
+        if self._activate_offset(reference):
+            self.ctx.log(
+                f"FYERS ±100 recovery selected the first activation at {reference:.2f}; waiting for a fresh live baseline",
+                level=logging.WARNING,
+            )
+
+    def _activate_offset(self, reference: float) -> bool:
+        self._waiting_for_offset = False
+        self._reference = reference
+        self._cross_prices = opening_close_cross_prices(reference)
+        return not self._options_ready or self._pin_active_offset()
 
     def _select_entry_options(self) -> bool:
         opening = self._opening_close
@@ -140,15 +250,16 @@ class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
         return True
 
     def _signal(self, spot: float, received_ns: int, cross_prices: tuple[float, float]) -> None:
+        if self._recovering_live_activation:
+            self._observe_activation_overlap(spot, cross_prices)
+            return
         if self._waiting_for_offset:
             reference = _touched_level(spot, cross_prices)
             if reference is None:
                 return
-            self._waiting_for_offset = False
-            self._reference = reference
-            cross_prices = self._cross_prices = opening_close_cross_prices(reference)
-            if self._options_ready and not self._pin_active_offset():
+            if not self._activate_offset(reference):
                 return
+            cross_prices = self._cross_prices
         super()._signal(spot, received_ns, cross_prices)
         if self._exit_reason == "Opposite cross of the 09:20 NIFTY spot reference":
             self._exit_reason = "Opposite cross of the immediate ±100 NIFTY spot reference"
@@ -160,6 +271,12 @@ class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
         legs._watch_pair(symbols)
         legs._prime_task = asyncio.create_task(legs._prime_books(symbols), name="nifty-immediate-100-bbo-warmup")
         self.ctx.log(f"Pinned ATM strike {strike:g} for {pair['CE'].expiry:%d %b} from the immediate ±100 reference {reference:.2f}")
+
+    async def on_stop(self) -> None:
+        if task := self._activation_recovery_task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await super().on_stop()
 
     @classmethod
     def backtest_assumptions(cls, params: NiftyOpeningCloseReversalATMOptions.Params) -> tuple[str, ...]:

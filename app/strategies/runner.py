@@ -618,13 +618,11 @@ class StrategyContext:
         return await broker.get_history(self.symbol, resolution, today - timedelta(days=days), today)
 
     def take_opening_close_recovery_day(self) -> date | None:
-        recovery = self._runner._opening_close_recovery
-        if (
-            recovery is None or recovery.instance_id != self._inst.id
-            or self._inst.config.deployment_key != "nifty-opening-close-reversal-atm-options"
-        ):
+        recoveries = self._runner._opening_close_recoveries
+        recovery = recoveries.get(self._inst.id)
+        if recovery is None or recovery.deployment_key != self._inst.config.deployment_key:
             return None
-        self._runner._opening_close_recovery = None
+        del recoveries[self._inst.id]
         return recovery.trading_day
 
     def log(self, message: str, *, level: int = logging.INFO) -> None:
@@ -735,7 +733,11 @@ class StrategyRunner:
         self._stopped_entry_cancel_orders: dict[tuple[int, str], Order] = {}
         self._reconcile_task: asyncio.Task | None = None
         self._start_locks: dict[int, asyncio.Lock] = {}  # a retry and a manual start never overlap
-        self._opening_close_recovery = settings.opening_close_recovery
+        self._opening_close_recoveries = {
+            recovery.instance_id: recovery for recovery in settings.opening_close_recoveries
+        }
+        if legacy := settings.opening_close_recovery:
+            self._opening_close_recoveries[legacy.instance_id] = legacy
         # Two strategies on one account/symbol must not snapshot the same durable position
         # baseline and dispatch conflicting unknown intents concurrently.
         self._symbol_submission_locks: dict[tuple[int, str], asyncio.Lock] = {}
