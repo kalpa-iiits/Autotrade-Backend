@@ -1,12 +1,20 @@
 import base64
 import os
+from datetime import date
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ENV_PREFIX = "AUTOTRADE_"
+
+
+class OpeningCloseRecovery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    instance_id: PositiveInt
+    trading_day: date
 
 
 class Settings(BaseSettings):
@@ -100,6 +108,8 @@ class Settings(BaseSettings):
     # Seconds between clock events for each running strategy (Strategy.on_clock), sent even
     # when no ticks arrive, so a dropped feed or quiet market can't delay a timed square-off.
     strategy_clock_interval: float = Field(5.0, gt=0)
+    # One explicit startup recovery for a flat NIFTY opening-close instance on the given IST date.
+    opening_close_recovery: OpeningCloseRecovery | None = None
     # Strategies order options with limit orders, never market ones: brokers cap or refuse
     # market orders on options (Kite needs market protection, Fyers caps them and may refuse
     # them on later expiries). Priced from market depth: buys at the best ask + this %, sells

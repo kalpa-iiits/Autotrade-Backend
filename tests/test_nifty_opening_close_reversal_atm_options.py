@@ -1,18 +1,21 @@
 import asyncio
 from datetime import datetime, timedelta
+from time import monotonic_ns
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from app.brokers.base import OptionContract
+from app.brokers.base import Candle, OptionContract
+from app.core.config import OpeningCloseRecovery
 from app.orders.schemas import Product
 from app.strategies.base import Tick
 from app.strategies.builtin import nifty_opening_close_reversal_atm_options as opening_close
 from app.strategies.builtin.nifty_opening_close_reversal_atm_options import (
     NiftyOpeningCloseReversalATMOptions,
 )
+from app.strategies.runner import StrategyContext
 from tests.conftest import ACCOUNT, AUTH, runtime
 
 
@@ -25,6 +28,20 @@ REFERENCE = 25_000.0
 LOT = 65
 CE = "NSE:NIFTY26D0325000CE"
 PE = "NSE:NIFTY26D0325000PE"
+
+
+def test_opening_close_startup_permission_is_scoped_and_consumed_once():
+    runner = SimpleNamespace(_opening_close_recovery=OpeningCloseRecovery(instance_id=11, trading_day=START.date()))
+    regular_key = "nifty-opening-close-reversal-atm-options"
+    immediate_key = "nifty-immediate-100-reversal-atm-options"
+
+    def context(instance_id, key):
+        return StrategyContext(runner, SimpleNamespace(id=instance_id, config=SimpleNamespace(deployment_key=key)))
+
+    assert context(12, regular_key).take_opening_close_recovery_day() is None
+    assert context(11, immediate_key).take_opening_close_recovery_day() is None
+    assert context(11, regular_key).take_opening_close_recovery_day() == START.date()
+    assert context(11, regular_key).take_opening_close_recovery_day() is None
 
 
 class OptionContext:
@@ -133,9 +150,9 @@ class OptionContext:
         self.logs.append(message)
 
 
-async def send_tick(strategy, ctx, at, price):
+async def send_tick(strategy, ctx, at, price, *, received_ns=None):
     ctx.last_price = price
-    await strategy.on_tick(Tick(SYMBOL, price, at))
+    await strategy.on_tick(Tick(SYMBOL, price, at, received_ns=received_ns))
 
 
 async def observe_opening_candle(strategy, ctx, *, omit_middle=False, start=START):
@@ -147,6 +164,93 @@ async def observe_opening_candle(strategy, ctx, *, omit_middle=False, start=STAR
         if second == 0:
             await asyncio.sleep(0)
     assert ctx.orders == []
+
+
+@pytest.fixture
+def midday_recovery(monkeypatch):
+    resumed_at = START + timedelta(hours=1)
+
+    class StartupDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return resumed_at.astimezone(tz)
+
+    monkeypatch.setattr(opening_close, "datetime", StartupDateTime)
+    closes = [24_990.0, 24_995.0, 25_000.0, 25_005.0, 25_010.0, 24_980.0]
+    candles = [
+        Candle(START + timedelta(minutes=index), close, close + 1, close - 1, close)
+        for index, close in enumerate(closes)
+    ]
+    ctx = OptionContext()
+    ctx.opening_close_recovery_day = START.date()
+    ctx.history = AsyncMock(return_value=candles)
+
+    def take_recovery_day():
+        day = ctx.opening_close_recovery_day
+        ctx.opening_close_recovery_day = None
+        return day
+
+    ctx.take_opening_close_recovery_day = take_recovery_day
+    return ctx, resumed_at, candles
+
+
+@pytest.mark.parametrize("first_tick_neutral", [False, True])
+def test_midday_recovery_seeds_live_side_and_trades_only_a_later_cross(midday_recovery, first_tick_neutral):
+    async def scenario():
+        ctx, resumed_at, candles = midday_recovery
+        reference = candles[4].close
+        strategy = NiftyOpeningCloseReversalATMOptions(NiftyOpeningCloseReversalATMOptions.Params(), ctx)
+        await strategy.on_start()
+        try:
+            ctx.history.assert_awaited_once_with("1", days=0)
+            await strategy.on_clock(resumed_at)
+            first_price = reference if first_tick_neutral else reference + 0.05
+            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=1), first_price,
+                            received_ns=monotonic_ns())
+            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=2), reference + 0.10,
+                            received_ns=monotonic_ns())
+            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=3), reference - 0.03,
+                            received_ns=monotonic_ns())
+            assert ctx.orders == []
+
+            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=4), reference - 0.05,
+                            received_ns=monotonic_ns())
+            assert ctx.orders == [("BUY", PE, LOT)]
+        finally:
+            await strategy.on_stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("invalid_input", ["missing", "duplicate", "out_of_order", "stale_date"])
+def test_midday_recovery_requires_a_complete_ordered_window_for_today(midday_recovery, invalid_input):
+    async def scenario():
+        ctx, resumed_at, candles = midday_recovery
+        reference = candles[4].close
+        if invalid_input == "missing":
+            del candles[2]
+        elif invalid_input == "duplicate":
+            candles.insert(2, candles[2])
+        elif invalid_input == "out_of_order":
+            candles[2], candles[3] = candles[3], candles[2]
+        else:
+            ctx.opening_close_recovery_day -= timedelta(days=1)
+        strategy = NiftyOpeningCloseReversalATMOptions(NiftyOpeningCloseReversalATMOptions.Params(), ctx)
+        await strategy.on_start()
+        try:
+            if invalid_input == "stale_date":
+                ctx.history.assert_not_awaited()
+            else:
+                ctx.history.assert_awaited_once_with("1", days=0)
+            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=1), reference + 0.05,
+                            received_ns=monotonic_ns())
+            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=2), reference - 0.05,
+                            received_ns=monotonic_ns())
+            assert ctx.orders == []
+        finally:
+            await strategy.on_stop()
+
+    asyncio.run(scenario())
 
 
 def test_trails_each_spot_entry_in_memory_and_waits_for_the_opposite_cross():

@@ -295,11 +295,18 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
                 max_spread_pct=self.params.max_spread_pct,
             )
             self._entry_requested = int(bool(getattr(self.ctx, "entry_order_pending", False)))
-            if self.ctx.position or self.ctx.order_pending:
-                self._day = datetime.now(IST).date()
+            now = datetime.now(IST)
+            if self.ctx.position or self.ctx.order_pending or getattr(self.ctx, "positions", {}):
+                self._day = now.date()
                 self._halt("recovered option exposure after a feed gap")
             else:
-                await self._load_contracts(datetime.now(IST).date())
+                await self._load_contracts(now.date())
+                take_recovery_day = getattr(self.ctx, "take_opening_close_recovery_day", None)
+                if (
+                    REFERENCE_READY <= now.time() < live_square_off(now.date())
+                    and take_recovery_day is not None and take_recovery_day() == now.date()
+                ):
+                    await self._recover_opening_reference(now.date())
 
     def _new_session(self) -> None:
         if self.legs is not None:
@@ -312,6 +319,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         self._last_tick_at: datetime | None = None
         self._dropped_ticks = getattr(self.ctx, "dropped_ticks", 0)
         self._last_side = 0
+        self._waiting_for_live_baseline = False
         self._direction = 0
         self._entry_spot: float | None = None
         self._trailing_stop: float | None = None
@@ -332,6 +340,44 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
             self._halt("carried option exposure into a new session")
             return
         self._new_session()
+
+    async def _recover_opening_reference(self, day: date) -> None:
+        self._start_day(day)
+        if self._halted:
+            return
+        try:
+            async with asyncio.timeout(5):
+                candles = await self.ctx.history("1", days=0)
+        except (OrderError, TimeoutError) as exc:
+            self._halt(f"FYERS opening history was unavailable ({type(exc).__name__})")
+            return
+        now = datetime.now(IST)
+        if now.date() != day or now.time() >= live_square_off(day):
+            self._halt("the session became ineligible while loading the FYERS reference")
+            return
+        if self.ctx.position or self.ctx.order_pending or getattr(self.ctx, "positions", {}):
+            self._halt("position or order exposure appeared while loading the FYERS reference")
+            return
+        opened = datetime.combine(day, MARKET_OPEN, IST)
+        ready = datetime.combine(day, REFERENCE_READY, IST)
+        expected = [opened + timedelta(minutes=minute) for minute in range(5)]
+        opening = [
+            candle for candle in candles
+            if candle.start.tzinfo is not None and opened <= candle.start < ready
+        ]
+        if [candle.start for candle in opening] != expected or any(
+            candle.close is None or not isfinite(candle.close) or candle.close <= 0 for candle in opening
+        ):
+            self._halt("FYERS did not return all five valid opening candles in order")
+            return
+        self._opening_minute = OPENING_LAST_MINUTE
+        self._opening_close = opening[-1].close
+        if self._capture_reference():
+            self._waiting_for_live_baseline = True
+            self.ctx.log(
+                f"Recovered the {day} 09:20 NIFTY reference {self._reference:.2f} from FYERS; "
+                "waiting for a fresh live baseline", level=logging.WARNING,
+            )
 
     async def _load_contracts(self, day: date) -> None:
         await self.legs.load_contracts(day)
@@ -456,6 +502,15 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
     def _signal(self, spot: float, received_ns: int, cross_prices: tuple[float, float]) -> None:
         sell_at, buy_at = cross_prices
         side = (spot >= buy_at) - (spot <= sell_at)
+        if self._waiting_for_live_baseline:
+            if side:
+                self._last_side = side
+                self._waiting_for_live_baseline = False
+                self.ctx.log(
+                    f"FYERS reference recovery armed at live spot {spot:.2f}; waiting for the next crossing",
+                    level=logging.WARNING,
+                )
+            return
         stop = self._trailing_stop
         stop_hit = stop is not None and self._direction * (spot - stop) <= 0
         if stop_hit:
