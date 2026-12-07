@@ -1188,14 +1188,21 @@ class StrategyRunner:
             inst.id: inst for (account, _), inst in self._order_instances.items()
             if account == account_id and inst.pending_order_ids
         })
-        instances.update({
-            pending.instance.id: pending.instance
+        submissions = [
+            pending
             for (account, _), pending in self._pending_submissions.items()
             if account == account_id
-        })
+        ]
+        instances.update({pending.instance.id: pending.instance for pending in submissions})
         symbols = {
             inst.symbol for inst in instances.values()
         }
+        symbols.update(
+            pending.request.symbol
+            for pending in submissions
+            if pending.instance.strategy is not None
+            and pending.instance.strategy.low_latency_option_pricing
+        )
         symbols.update(
             inst.held_symbol
             for inst in instances.values()
@@ -3731,6 +3738,7 @@ class StrategyRunner:
         )
         async with submission_lock:
             async with inst.lock:
+                preselected = symbol in inst.preselected_option_symbols
                 # Do not fetch an option LTP up front: pricing checks executable depth first and
                 # requests LTP only as its fallback.
                 price = (inst.last_price if symbol == inst.symbol else
@@ -3771,7 +3779,7 @@ class StrategyRunner:
                 if symbol != inst.symbol and side == Side.BUY and signal.outcome == "placed":
                     inst.held_symbol = symbol
                     if inst.strategy and inst.strategy.low_latency_option_pricing:
-                        if not (inst.strategy.fast_reversal_ledger and symbol in inst.preselected_option_symbols):
+                        if not preselected:
                             self._subscribe_option(inst, symbol)
                 if inst.execution_trace is not None:
                     signal.timings = inst.execution_trace.snapshot()
@@ -4099,7 +4107,6 @@ class StrategyRunner:
         if service is None or not service.connected or service.broker is None:
             return True
         added = sorted(selected - previous)
-        removed = sorted((previous - selected) - service.watched_symbols())
         try:
             if added:
                 await service.broker.subscribe(added)
@@ -4113,6 +4120,8 @@ class StrategyRunner:
                 inst.id, added, exc_info=True,
             )
             return False
+        # A crossing can turn a retiring contract into a held option while subscribe awaits.
+        removed = sorted((previous - selected) - service.watched_symbols())
         try:
             if removed:
                 await service.broker.unsubscribe(removed)
@@ -4476,9 +4485,12 @@ class StrategyRunner:
                     priced.age_ms is not None and 0 <= priced.age_ms <= limits.max_quote_age_ms
                     and priced.bid is not None and priced.ask is not None
                     and 0 < priced.bid <= priced.ask
-                    and priced.ask - priced.bid <= max(
-                        limits.max_spread_points,
-                        (priced.ask + priced.bid) / 2 * limits.max_spread_pct / 100,
+                    and (
+                        limits.max_spread_pct is None
+                        or priced.ask - priced.bid <= max(
+                            limits.max_spread_points,
+                            (priced.ask + priced.bid) / 2 * limits.max_spread_pct / 100,
+                        )
                     )
                 ):
                     self._mark_execution_stage(inst, "pricing_failed")
@@ -4501,7 +4513,7 @@ class StrategyRunner:
                 signal.outcome = "rejected"
                 signal.message = (
                     "No fresh two-sided option BBO; order not sent"
-                    if best_age_ms is not None and not closing else
+                    if not closing and (best_age_ms is not None or (limits and limits.stream_only)) else
                     "No executable ask/bid depth or LTP; option order not sent"
                 )
                 return

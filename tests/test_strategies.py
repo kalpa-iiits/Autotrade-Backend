@@ -1,12 +1,14 @@
 import asyncio
 from collections import deque
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 from sqlalchemy import select
 
+from app.brokers.base import Depth
 from app.core.config import settings
 from app.main import app
 from app.orders.schemas import Order, OrderStatus, OrderType, Product, Side
@@ -130,6 +132,50 @@ def latency(client, instance_id):
 
 def instance(client, instance_id):
     return client.get(f"/api/strategies/{instance_id}", headers=AUTH).json()
+
+
+def test_second_candle_bbo_is_owner_scoped_and_reads_only_cached_stream_depth(deploy, monkeypatch):
+    key = "nifty-second-candle-breakout-options"
+    client = deploy(dep(key), dep("other"))
+    strategy = start_strategy(client, key)
+    route = f"/api/strategies/{strategy['id']}/bbo"
+    live = client.app.state.strategy_runner.running[strategy["id"]]
+    live.strategy.reference_high, live.strategy.reference_low = 25_810, 25_780
+    live.strategy.long_armed = live.strategy.short_armed = True
+    call, put = "NSE:NIFTY26D0825800CE", "NSE:NIFTY26D0825800PE"
+    live.preselected_option_symbols = {call, put}
+    broker = runtime(client).service.broker
+    streamed = AsyncMock(side_effect=lambda symbol: Depth(90.0, 90.05, "stream", 12.5) if symbol == call else None)
+    monkeypatch.setattr(broker, "get_stream_depth", streamed)
+    depth = AsyncMock(side_effect=AssertionError("diagnostics must not request broker REST depth"))
+    subscribe = AsyncMock(side_effect=AssertionError("diagnostics must not subscribe"))
+    monkeypatch.setattr(broker, "get_depth", depth)
+    monkeypatch.setattr(broker, "subscribe", subscribe)
+
+    other, _ = add_user(client, "other-bbo-user", paper=False)
+    assert client.get(route).status_code == 401
+    assert client.get(route, headers=other).status_code == 404
+    assert client.get(f"/api/strategies/{by_key(client, 'other')['id']}/bbo", headers=AUTH).status_code == 404
+    streamed.assert_not_called()
+
+    result = client.get(route, headers=AUTH)
+    assert result.status_code == 200, result.text
+    assert result.headers["cache-control"] == "no-store"
+    data = result.json()
+    assert data["runtime_active"] and data["long_armed"] and data["short_armed"]
+    assert (data["reference_high"], data["reference_low"]) == (25_810, 25_780)
+    assert data["legs"]["CE"] == {
+        "symbol": call, "subscription_requested": True, "has_two_sided_bbo": True,
+        "bid": 90.0, "ask": 90.05, "age_ms": 12.5, "source": "stream",
+    }
+    assert data["legs"]["PE"] == {
+        "symbol": put, "subscription_requested": True, "has_two_sided_bbo": False,
+        "bid": None, "ask": None, "age_ms": None, "source": None,
+    }
+    live.preselected_option_symbols = {call}
+    assert client.get(route, headers=AUTH).json()["legs"]["PE"] is None
+    depth.assert_not_called()
+    subscribe.assert_not_called()
 
 
 # ---------- defined in code ----------

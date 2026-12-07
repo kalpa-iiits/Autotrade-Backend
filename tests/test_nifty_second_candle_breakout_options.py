@@ -64,13 +64,18 @@ class OptionCtx:
         self.entry_order_pending = False
         self.entry_orders_available = True
         self.calls: list[tuple[str, int, str, str | None]] = []
+        self.entry_limits = []
         self.logs: list[str] = []
 
     async def option_contracts(self):
         return option_chain()
 
-    async def buy(self, quantity=None, reason=None, symbol=None, product=None, max_price=None):
+    async def preselect_option_symbols(self, symbols):
+        return True
+
+    async def buy(self, quantity=None, reason=None, symbol=None, product=None, max_price=None, *, option_entry_limits=None):
         self.calls.append(("BUY", quantity, symbol, reason))
+        self.entry_limits.append(option_entry_limits)
         self.position += quantity
         self.held_symbol = symbol
 
@@ -91,7 +96,7 @@ class GreeksOptionCtx(OptionCtx):
 def fixed_option_day(monkeypatch):
     import app.strategies.builtin.nifty_second_candle_breakout_options as module
 
-    class Now:
+    class Now(datetime):
         @staticmethod
         def now(tz=None):
             return datetime(2026, 12, 1, 12, 0, tzinfo=tz)
@@ -105,6 +110,8 @@ def test_option_signals_buy_half_delta_contracts_and_exit_the_held_symbol(monkey
     async def scenario():
         ctx = GreeksOptionCtx()
         legs = HalfDeltaOptionLegs(ctx)
+        legs.warm_option_snapshot()
+        await legs._snapshot_task
         await legs.buy(reason="long reference-high cross")
         assert legs.position == 130
         await legs.exit("target +200")
@@ -122,6 +129,7 @@ def test_option_signals_buy_half_delta_contracts_and_exit_the_held_symbol(monkey
     ]
     assert "delta +0.510" in ctx.calls[0][3]
     assert "delta -0.490" in ctx.calls[2][3]
+    assert all(limits.stream_only for limits in ctx.entry_limits)
 
 
 def test_option_snapshot_warmup_is_single_flight_and_reused_at_entry(monkeypatch):
@@ -159,16 +167,20 @@ def test_option_snapshot_warmup_is_single_flight_and_reused_at_entry(monkeypatch
     assert ctx.calls[0][:3] == ("BUY", 130, "NSE:NIFTY011225000CE")
 
 
-def test_thirty_second_option_snapshot_is_reused_without_broker_call(monkeypatch):
+def test_fresh_option_snapshot_is_reused_while_background_refresh_is_pending(monkeypatch):
     fixed_option_day(monkeypatch)
 
     class CountingCtx(GreeksOptionCtx):
         def __init__(self):
             super().__init__()
             self.greek_calls = 0
+            self.refresh_started = asyncio.Event()
 
         async def option_greeks(self, expiry):
             self.greek_calls += 1
+            if self.greek_calls == 2:
+                self.refresh_started.set()
+                await asyncio.Future()
             return await super().option_greeks(expiry)
 
     async def scenario():
@@ -176,22 +188,19 @@ def test_thirty_second_option_snapshot_is_reused_without_broker_call(monkeypatch
         legs = HalfDeltaOptionLegs(ctx)
         legs.warm_option_snapshot()
         await legs._snapshot_task
-        snapshot = legs._option_snapshot
-        assert snapshot is not None
-        legs._option_snapshot = type(snapshot)(
-            snapshot.contracts,
-            snapshot.greeks_by_expiry,
-            snapshot.loaded_at - 29.9,
-            {
-                expiry: observed - 29.9
-                for expiry, observed in snapshot.loaded_at_by_expiry.items()
-            },
-        )
-        await legs.buy(reason="30-second cached long cross")
+        loop = asyncio.get_running_loop()
+        original_time = loop.time
+        monkeypatch.setattr(loop, "time", lambda: original_time() + 30.1)
+        legs.warm_option_snapshot()
+        refresh = legs._snapshot_task
+        await asyncio.wait_for(ctx.refresh_started.wait(), timeout=0.5)
+        await asyncio.wait_for(legs.buy(reason="fresh cached long cross during refresh"), timeout=0.5)
+        assert refresh is not None and not refresh.done()
+        await legs.stop_option_snapshot_warmup()
         return ctx
 
     ctx = asyncio.run(scenario())
-    assert ctx.greek_calls == 1
+    assert ctx.greek_calls == 2  # initial warmup and the already-running background refresh
     assert ctx.calls[0][:3] == ("BUY", 130, "NSE:NIFTY011225000CE")
 
 
@@ -205,6 +214,7 @@ def test_option_snapshot_presubscribes_selected_call_and_put_and_cleans_up(monke
 
         async def preselect_option_symbols(self, symbols):
             self.preselected.append(set(symbols))
+            return True
 
     async def scenario():
         ctx = SubscriptionCtx()
@@ -221,7 +231,109 @@ def test_option_snapshot_presubscribes_selected_call_and_put_and_cleans_up(monke
     ]
 
 
-def test_stale_option_snapshot_is_refreshed_before_entry(monkeypatch):
+def test_strike_rotation_publishes_new_pair_before_retiring_old_books(monkeypatch):
+    fixed_option_day(monkeypatch)
+    old_call = "NSE:NIFTY011225000CE"
+    new_call = "NSE:NIFTY011224950CE"
+    new_put = "NSE:NIFTY011225050PE"
+    old_pair = {old_call, "NSE:NIFTY011225000PE"}
+    new_pair = {new_call, new_put}
+
+    class RotatingCtx(GreeksOptionCtx):
+        def __init__(self):
+            super().__init__()
+            self.preselected = []
+            self.add_started = asyncio.Event()
+            self.finish_add = asyncio.Event()
+            self.cleanup_started = asyncio.Event()
+            self.finish_cleanup = asyncio.Event()
+
+        async def option_greeks(self, expiry):
+            if self.preselected:
+                return [
+                    OptionGreeks(new_call, "CE", 24_950, expiry, 0.5, bid=110, ask=111),
+                    OptionGreeks(new_put, "PE", 25_050, expiry, -0.5, bid=110, ask=111),
+                ]
+            return await super().option_greeks(expiry)
+
+        async def preselect_option_symbols(self, symbols):
+            self.preselected.append(set(symbols))
+            if symbols == old_pair | new_pair:
+                self.add_started.set()
+                await self.finish_add.wait()
+            elif symbols == new_pair:
+                self.cleanup_started.set()
+                await self.finish_cleanup.wait()
+            return True
+
+    async def scenario():
+        ctx = RotatingCtx()
+        legs = HalfDeltaOptionLegs(ctx)
+        legs.warm_option_snapshot()
+        await legs._snapshot_task
+        loop = asyncio.get_running_loop()
+        original_time = loop.time
+        monkeypatch.setattr(loop, "time", lambda: original_time() + 30.1)
+        legs.warm_option_snapshot()
+        refresh = legs._snapshot_task
+
+        await asyncio.wait_for(ctx.add_started.wait(), timeout=0.5)
+        assert ctx.preselected == [old_pair, old_pair | new_pair]
+        await asyncio.wait_for(legs.buy(reason="cross while new books are added"), timeout=0.5)
+        await legs.exit("flat before the next cross")
+        assert [row[:3] for row in ctx.calls] == [("BUY", 130, old_call), ("SELL", 130, old_call)]
+
+        ctx.finish_add.set()
+        await asyncio.wait_for(ctx.cleanup_started.wait(), timeout=0.5)
+        assert ctx.preselected == [old_pair, old_pair | new_pair, new_pair]
+        await asyncio.wait_for(legs.buy(reason="cross while old books are retired"), timeout=0.5)
+        assert ctx.calls[-1][:3] == ("BUY", 130, new_call)
+        assert refresh is not None and not refresh.done()
+
+        ctx.finish_cleanup.set()
+        await asyncio.wait_for(refresh, timeout=0.5)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("subscription_ok", [True, False], ids=["confirmed", "failed"])
+def test_trigger_requires_successful_background_preselection(monkeypatch, subscription_ok):
+    fixed_option_day(monkeypatch)
+
+    class SubscriptionCtx(GreeksOptionCtx):
+        def __init__(self):
+            super().__init__()
+            self.subscribe_started = asyncio.Event()
+            self.release_subscription = asyncio.Event()
+
+        async def preselect_option_symbols(self, symbols):
+            self.subscribe_started.set()
+            await self.release_subscription.wait()
+            return subscription_ok
+
+    async def scenario():
+        ctx = SubscriptionCtx()
+        legs = HalfDeltaOptionLegs(ctx)
+        legs.warm_option_snapshot()
+        warm_task = legs._snapshot_task
+        assert warm_task is not None
+        await asyncio.wait_for(ctx.subscribe_started.wait(), timeout=0.5)
+
+        await asyncio.wait_for(legs.buy(reason="cross while subscription is pending"), timeout=0.5)
+        assert ctx.calls == []
+        ctx.release_subscription.set()
+        await asyncio.wait_for(asyncio.gather(warm_task, return_exceptions=True), timeout=0.5)
+        assert ctx.calls == []
+
+        await legs.buy(reason="fresh cross after subscription completed")
+        return ctx
+
+    ctx = asyncio.run(scenario())
+    expected = [("BUY", 130, "NSE:NIFTY011225000CE")] if subscription_ok else []
+    assert [row[:3] for row in ctx.calls] == expected
+
+
+def test_stale_option_snapshot_waits_for_background_refresh_before_a_later_entry(monkeypatch):
     fixed_option_day(monkeypatch)
 
     class CountingCtx(GreeksOptionCtx):
@@ -244,19 +356,18 @@ def test_stale_option_snapshot_is_refreshed_before_entry(monkeypatch):
         legs.warm_option_snapshot()
         assert legs._snapshot_task is not None
         await legs._snapshot_task
-        snapshot = legs._option_snapshot
-        assert snapshot is not None
-        legs._option_snapshot = type(snapshot)(
-            snapshot.contracts,
-            snapshot.greeks_by_expiry,
-            snapshot.loaded_at - OPTION_SNAPSHOT_FRESH_SECONDS - 1.0,
-            {
-                expiry: observed - OPTION_SNAPSHOT_FRESH_SECONDS - 1.0
-                for expiry, observed in snapshot.loaded_at_by_expiry.items()
-            },
-        )
-        legs._snapshot_refresh_started_at = None
+        loop = asyncio.get_running_loop()
+        original_time = loop.time
+        monkeypatch.setattr(loop, "time", lambda: original_time() + OPTION_SNAPSHOT_FRESH_SECONDS + 1)
         await legs.buy(reason="stale-cache long cross")
+        assert ctx.calls == []
+        assert ctx.contract_calls == ctx.greek_calls == 1
+        assert any("live option snapshot unavailable" in message for message in ctx.logs)
+
+        legs.warm_option_snapshot()
+        await legs._snapshot_task
+        assert ctx.calls == []
+        await legs.buy(reason="new long cross after background refresh")
         return ctx
 
     ctx = asyncio.run(scenario())
@@ -265,7 +376,7 @@ def test_stale_option_snapshot_is_refreshed_before_entry(monkeypatch):
     assert ctx.calls[0][:3] == ("BUY", 130, "NSE:NIFTY011225000CE")
 
 
-def test_background_option_warming_has_a_daily_budget_but_trigger_can_refresh(monkeypatch):
+def test_stale_entry_does_not_bypass_the_background_option_warm_budget(monkeypatch):
     import app.strategies.builtin.nifty_second_candle_breakout_options as module
 
     fixed_option_day(monkeypatch)
@@ -295,23 +406,16 @@ def test_background_option_warming_has_a_daily_budget_but_trigger_can_refresh(mo
     async def scenario():
         ctx = CountingCtx()
         legs = HalfDeltaOptionLegs(ctx)
+        loop = asyncio.get_running_loop()
+        original_time = loop.time
+        age_offset = 0
+        monkeypatch.setattr(loop, "time", lambda: original_time() + age_offset)
         for expected in (1, 2):
-            legs._snapshot_refresh_started_at = None
             legs.warm_option_snapshot()
             await legs._snapshot_task
             assert ctx.greek_calls == expected
-            snapshot = legs._option_snapshot
-            legs._option_snapshot = type(snapshot)(
-                snapshot.contracts,
-                snapshot.greeks_by_expiry,
-                snapshot.loaded_at - OPTION_SNAPSHOT_FRESH_SECONDS - 1.0,
-                {
-                    expiry: observed - OPTION_SNAPSHOT_FRESH_SECONDS - 1.0
-                    for expiry, observed in snapshot.loaded_at_by_expiry.items()
-                },
-            )
+            age_offset += OPTION_SNAPSHOT_FRESH_SECONDS + 1
 
-        legs._snapshot_refresh_started_at = None
         legs.warm_option_snapshot()  # budget exhausted: no third background broker request
         assert ctx.greek_calls == 2
 
@@ -319,11 +423,12 @@ def test_background_option_warming_has_a_daily_budget_but_trigger_can_refresh(mo
         return ctx
 
     ctx = asyncio.run(scenario())
-    assert ctx.greek_calls == 3
-    assert ctx.calls[0][:3] == ("BUY", 130, "NSE:NIFTY011225000CE")
+    assert ctx.greek_calls == 2
+    assert ctx.calls == []
+    assert any("live option snapshot unavailable" in message for message in ctx.logs)
 
 
-def test_real_trigger_cancels_inflight_warm_permit_and_uses_unmetered_path(monkeypatch):
+def test_cold_trigger_skips_without_cancelling_a_pending_warm_permit(monkeypatch):
     fixed_option_day(monkeypatch)
 
     class BlockingWarmCtx(GreeksOptionCtx):
@@ -346,18 +451,20 @@ def test_real_trigger_cancels_inflight_warm_permit_and_uses_unmetered_path(monke
         legs.warm_option_snapshot()
         warm_task = legs._snapshot_task
         assert warm_task is not None
-        await ctx.warm_started.wait()
-        await legs.buy(reason="trigger while warm permit is blocked")
-        await asyncio.sleep(0)
+        await asyncio.wait_for(ctx.warm_started.wait(), timeout=0.5)
+        await asyncio.wait_for(legs.buy(reason="trigger while warm permit is blocked"), timeout=0.5)
+        assert not warm_task.done()
+        await legs.stop_option_snapshot_warmup()
         return ctx, warm_task
 
     ctx, warm_task = asyncio.run(scenario())
     assert warm_task.cancelled()
-    assert ctx.direct_calls == 1
-    assert ctx.calls[0][:3] == ("BUY", 130, "NSE:NIFTY011225000CE")
+    assert ctx.direct_calls == 0
+    assert ctx.calls == []
+    assert any("live option snapshot unavailable" in message for message in ctx.logs)
 
 
-def test_real_trigger_reuses_inflight_dispatched_warm_request(monkeypatch):
+def test_cold_trigger_skips_while_dispatched_warm_request_continues(monkeypatch):
     fixed_option_day(monkeypatch)
 
     class DispatchedWarmCtx(GreeksOptionCtx):
@@ -384,14 +491,17 @@ def test_real_trigger_reuses_inflight_dispatched_warm_request(monkeypatch):
         legs.warm_option_snapshot()
         warm_task = legs._snapshot_task
         assert warm_task is not None
-        await ctx.request_dispatched.wait()
+        await asyncio.wait_for(ctx.request_dispatched.wait(), timeout=0.5)
 
-        entry = asyncio.create_task(legs.buy(reason="trigger during physical warm request"))
-        await asyncio.sleep(0)
-        assert not warm_task.cancelled()
+        await asyncio.wait_for(legs.buy(reason="trigger during physical warm request"), timeout=0.5)
+        assert not warm_task.done()
+        assert ctx.calls == []
         assert ctx.direct_calls == 0
         ctx.release_response.set()
-        await entry
+        await asyncio.wait_for(warm_task, timeout=0.5)
+        assert ctx.calls == []
+
+        await legs.buy(reason="later valid crossing")
         return ctx, warm_task
 
     ctx, warm_task = asyncio.run(scenario())
@@ -439,55 +549,35 @@ def test_distinct_call_put_expiries_refresh_greeks_in_parallel(monkeypatch):
     assert set(snapshot.greeks_by_expiry) == {call_expiry, put_expiry}
 
 
-@pytest.mark.parametrize(
-    ("entry_method", "required_expiry", "expected_symbol"),
-    [
-        ("buy", date(2026, 12, 3), "NSE:NIFTY031225000CE"),
-        ("sell", date(2026, 12, 10), "NSE:NIFTY101225000PE"),
-    ],
-)
-def test_cold_trigger_fetches_only_its_split_expiry(
-    monkeypatch, entry_method, required_expiry, expected_symbol,
-):
+@pytest.mark.parametrize("entry_method", ["buy", "sell"])
+def test_cold_trigger_never_fetches_option_data_or_subscribes(monkeypatch, entry_method):
     fixed_option_day(monkeypatch)
-    call_expiry = date(2026, 12, 3)
-    put_expiry = date(2026, 12, 10)
 
-    class SplitTriggerCtx(OptionCtx):
-        def __init__(self):
-            super().__init__()
-            self.requested_expiries = []
-
+    class ColdCtx(OptionCtx):
         async def option_contracts(self):
-            return [
-                OptionContract("NSE:NIFTY031225000CE", "CE", 25_000, call_expiry, 65),
-                OptionContract("NSE:NIFTY101225000PE", "PE", 25_000, put_expiry, 65),
-            ]
+            pytest.fail("A cold trigger fetched option contracts")
 
         async def option_greeks(self, expiry):
-            self.requested_expiries.append(expiry)
-            if expiry != required_expiry:
-                await asyncio.Future()  # unrelated expiry must never hold up this trigger
-            kind = "CE" if expiry == call_expiry else "PE"
-            return [OptionGreeks(
-                expected_symbol, kind, 25_000, expiry,
-                0.5 if kind == "CE" else -0.5, bid=100, ask=101,
-            )]
+            pytest.fail("A cold trigger fetched option Greeks")
+
+        async def preselect_option_symbols(self, symbols):
+            pytest.fail("A cold trigger subscribed to option quotes")
 
     async def scenario():
-        ctx = SplitTriggerCtx()
+        ctx = ColdCtx()
         legs = HalfDeltaOptionLegs(ctx)
         await asyncio.wait_for(
-            getattr(legs, entry_method)(reason="cold split-expiry trigger"), timeout=0.2,
+            getattr(legs, entry_method)(reason="cold trigger"), timeout=0.5,
         )
+        assert legs._snapshot_task is legs._contracts_task is None
         return ctx
 
     ctx = asyncio.run(scenario())
-    assert ctx.requested_expiries == [required_expiry]
-    assert ctx.calls[0][:3] == ("BUY", 130, expected_symbol)
+    assert ctx.calls == []
+    assert any("live option snapshot unavailable" in message for message in ctx.logs)
 
 
-def test_trigger_awaits_only_its_dispatched_split_expiry(monkeypatch):
+def test_trigger_skips_without_waiting_for_a_split_expiry_warmup(monkeypatch):
     fixed_option_day(monkeypatch)
     call_expiry = date(2026, 12, 3)
     put_expiry = date(2026, 12, 10)
@@ -497,6 +587,7 @@ def test_trigger_awaits_only_its_dispatched_split_expiry(monkeypatch):
             super().__init__()
             self.started = {call_expiry: asyncio.Event(), put_expiry: asyncio.Event()}
             self.release_call = asyncio.Event()
+            self.release_put = asyncio.Event()
             self.direct_expiries = []
 
         async def option_contracts(self):
@@ -520,8 +611,9 @@ def test_trigger_awaits_only_its_dispatched_split_expiry(monkeypatch):
             self.started[expiry].set()
             if expiry == call_expiry:
                 await self.release_call.wait()
-                return self.rows(expiry)
-            await asyncio.Future()  # unrelated PE request remains slow
+            else:
+                await self.release_put.wait()
+            return self.rows(expiry)
 
         async def option_greeks(self, expiry):
             self.direct_expiries.append(expiry)
@@ -533,17 +625,23 @@ def test_trigger_awaits_only_its_dispatched_split_expiry(monkeypatch):
         legs.warm_option_snapshot()
         warm_task = legs._snapshot_task
         assert warm_task is not None
-        await asyncio.gather(*(started.wait() for started in ctx.started.values()))
+        await asyncio.wait_for(asyncio.gather(*(started.wait() for started in ctx.started.values())), timeout=0.5)
 
-        entry = asyncio.create_task(legs.buy(reason="CE trigger during split warm requests"))
-        await asyncio.sleep(0)
+        await asyncio.wait_for(legs.buy(reason="CE trigger before its snapshot is ready"), timeout=0.5)
+        assert ctx.calls == []
+        assert not warm_task.done()
         ctx.release_call.set()
-        await asyncio.wait_for(entry, timeout=0.2)
-        await asyncio.sleep(0)
+        await asyncio.wait_for(legs.buy(reason="CE trigger while the PE refresh is pending"), timeout=0.5)
+        assert ctx.calls == []
+        assert not warm_task.done()  # the unrelated PE request stayed in flight
+
+        ctx.release_put.set()
+        await asyncio.wait_for(warm_task, timeout=0.5)
+        await asyncio.wait_for(legs.buy(reason="fresh CE trigger with prepared snapshot"), timeout=0.5)
         return ctx, warm_task
 
     ctx, warm_task = asyncio.run(scenario())
-    assert warm_task.cancelled()
+    assert warm_task.done() and not warm_task.cancelled()
     assert ctx.direct_expiries == []
     assert ctx.calls[0][:3] == ("BUY", 130, "NSE:NIFTY031225000CE")
 
@@ -593,7 +691,7 @@ def test_one_expiry_failure_preserves_other_side_and_allows_its_entry(
     assert ctx.calls[0][:3] == ("BUY", 130, expected_symbol)
 
 
-def test_trigger_bypasses_warm_quota_when_partial_snapshot_has_only_opposite_side(monkeypatch):
+def test_trigger_does_not_bypass_warm_quota_when_only_the_other_side_is_prepared(monkeypatch):
     fixed_option_day(monkeypatch)
     call_expiry = date(2026, 12, 3)
     put_expiry = date(2026, 12, 10)
@@ -636,11 +734,14 @@ def test_trigger_bypasses_warm_quota_when_partial_snapshot_has_only_opposite_sid
         warm = await legs._snapshot_task
         assert set(warm.greeks_by_expiry) == {put_expiry}
         await legs.buy(reason="CE trigger after partial warm quota")
+        assert ctx.calls == []
+        assert any("live option snapshot unavailable" in message for message in ctx.logs)
+        await legs.sell(reason="later PE trigger with prepared data")
         return ctx
 
     ctx = asyncio.run(scenario())
-    assert ctx.direct_expiries == [call_expiry]
-    assert ctx.calls[0][:3] == ("BUY", 130, "NSE:NIFTY031225000CE")
+    assert ctx.direct_expiries == []
+    assert ctx.calls[0][:3] == ("BUY", 130, "NSE:NIFTY101225000PE")
 
 
 def test_option_snapshot_still_fails_when_every_expiry_request_fails(monkeypatch):
@@ -661,6 +762,9 @@ def test_option_snapshot_still_fails_when_every_expiry_request_fails(monkeypatch
     async def scenario():
         ctx = FailedExpiryCtx()
         legs = HalfDeltaOptionLegs(ctx)
+        legs.warm_option_snapshot()
+        with pytest.raises(OrderError, match="option chain unavailable"):
+            await legs._snapshot_task
         await legs.buy(reason="trigger while every expiry is unavailable")
         return ctx, legs
 
@@ -703,34 +807,48 @@ def test_strategy_stop_cancels_inflight_option_snapshot_warmup():
     assert task.cancelled()
 
 
-def test_option_snapshot_warms_only_near_an_armed_boundary():
+def test_option_snapshot_presubscribes_as_soon_as_armed_even_far_from_boundaries(monkeypatch):
+    fixed_option_day(monkeypatch)
+
     async def scenario():
-        class BlockingCtx(LiveStrategyCtx):
+        class WarmCtx(LiveStrategyCtx):
+            def __init__(self):
+                super().__init__()
+                self.preselected = []
+
             async def option_contracts(self):
-                await asyncio.Future()
+                return option_chain()
 
             async def option_greeks(self, expiry):
                 return option_greeks()
 
+            async def preselect_option_symbols(self, symbols):
+                self.preselected.append(set(symbols))
+                return True
+
+        ctx = WarmCtx()
         strategy = NiftySecondCandleBreakoutOptions(
-            NiftySecondCandleBreakoutOptions.Params(), BlockingCtx(), 60,
+            NiftySecondCandleBreakoutOptions.Params(), ctx, 60,
         )
         await strategy.on_start()
-        strategy.reference_high = 120.0
-        strategy.reference_low = 80.0
-        strategy._minute_prices = [100.0]
-        strategy._warm_option_snapshot(at("09:25"))
-        assert strategy.ctx._snapshot_task is None
+        try:
+            strategy.reference_high = 25_200.0
+            strategy.reference_low = 24_800.0
+            strategy._minute_prices = [25_000.0]
+            strategy.long_armed = strategy.short_armed = False
+            strategy._warm_option_snapshot(at("09:25"))
+            assert strategy.ctx._snapshot_task is None
 
-        strategy._minute_prices = [112.0]
-        strategy._warm_option_snapshot(at("09:25").replace(second=1))
-        task = strategy.ctx._snapshot_task
-        assert task is not None
-        await strategy.on_stop()
-        return task
+            strategy.long_armed = strategy.short_armed = True
+            strategy._warm_option_snapshot(at("09:25").replace(second=1))
+            task = strategy.ctx._snapshot_task
+            assert task is not None
+            await asyncio.wait_for(task, timeout=0.5)
+            assert ctx.preselected == [{"NSE:NIFTY011225000CE", "NSE:NIFTY011225000PE"}]
+        finally:
+            await strategy.on_stop()
 
-    task = asyncio.run(scenario())
-    assert task.cancelled()
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("with_empty_chain", [False, True])
@@ -746,12 +864,17 @@ def test_option_entry_is_strictly_skipped_without_live_greeks(monkeypatch, with_
 
     async def scenario():
         ctx = EmptyGreeksCtx() if with_empty_chain else NoGreeksCtx()
-        await HalfDeltaOptionLegs(ctx).buy(reason="long reference-high cross")
+        legs = HalfDeltaOptionLegs(ctx)
+        if with_empty_chain:
+            legs.warm_option_snapshot()
+            await legs._snapshot_task
+        await legs.buy(reason="long reference-high cross")
         return ctx
 
     ctx = asyncio.run(scenario())
     assert ctx.calls == []
-    assert any("greek" in message.lower() and "skip" in message.lower() for message in ctx.logs)
+    assert any("skipped" in message and ("Greeks" in message or "snapshot unavailable" in message)
+               for message in ctx.logs)
 
 
 class ReplayCtx:
@@ -1214,6 +1337,69 @@ class LiveStrategyCtx:
 
     def log(self, message):
         self.logs.append(message)
+
+
+def test_live_cold_cross_is_not_replayed_when_snapshot_warms(monkeypatch):
+    fixed_option_day(monkeypatch)
+
+    class DelayedOptionCtx(GreeksOptionCtx):
+        symbol = "NSE:NIFTY50-INDEX"
+
+        def __init__(self):
+            super().__init__()
+            self.history_candles = reference_minutes()
+            self.warm_started = asyncio.Event()
+            self.release_warmup = asyncio.Event()
+            self.contract_calls = 0
+            self.chain_calls = 0
+
+        async def history(self, resolution="1", days=1):
+            return self.history_candles
+
+        async def option_contracts(self):
+            self.contract_calls += 1
+            return await super().option_contracts()
+
+        async def option_greeks(self, expiry):
+            self.chain_calls += 1
+            return await super().option_greeks(expiry)
+
+        async def warm_option_greeks(self, expiry, daily_limit, request_started=None):
+            self.warm_started.set()
+            await self.release_warmup.wait()
+            return await self.option_greeks(expiry)
+
+    async def scenario():
+        ctx = DelayedOptionCtx()
+        strategy = NiftySecondCandleBreakoutOptions(NiftySecondCandleBreakoutOptions.Params(), ctx, 60)
+        await strategy.on_start()
+        try:
+            await strategy.on_tick(Tick(ctx.symbol, 100.0, at("09:25")))
+            await asyncio.wait_for(ctx.warm_started.wait(), timeout=0.5)
+            warm_task = strategy.ctx._snapshot_task
+            assert warm_task is not None
+
+            await asyncio.wait_for(strategy.on_tick(Tick(ctx.symbol, 112.0, at("09:25").replace(second=1))),
+                                   timeout=0.5)
+            assert ctx.calls == []
+            assert ctx.contract_calls == 1 and ctx.chain_calls == 0
+            assert not warm_task.done()
+            assert any("live option snapshot unavailable" in message for message in ctx.logs)
+
+            ctx.release_warmup.set()
+            await asyncio.wait_for(warm_task, timeout=0.5)
+            await strategy.on_tick(Tick(ctx.symbol, 113.0, at("09:25").replace(second=2)))
+            assert ctx.calls == []
+
+            ctx.history_candles = [*ctx.history_candles, candle("09:25", 100, 113, 98, 100)]
+            await strategy.on_tick(Tick(ctx.symbol, 100.0, at("09:26")))
+            await strategy.on_tick(Tick(ctx.symbol, 94.0, at("09:26").replace(second=1)))
+            assert [row[:3] for row in ctx.calls] == [("BUY", 130, "NSE:NIFTY011225000PE")]
+            assert ctx.contract_calls == ctx.chain_calls == 1
+        finally:
+            await strategy.on_stop()
+
+    asyncio.run(scenario())
 
 
 def test_live_entry_submits_before_checkpoint_persistence():

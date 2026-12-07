@@ -62,7 +62,7 @@ class OptionEntryLimits:
     """Two-sided quote requirements and last submission time for a new option entry."""
 
     max_quote_age_ms: float
-    max_spread_pct: float
+    max_spread_pct: float | None  # None accepts any valid two-sided book.
     submit_before: datetime
     max_spread_points: float = 0.0
     stream_only: bool = False

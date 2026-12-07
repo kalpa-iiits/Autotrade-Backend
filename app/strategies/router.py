@@ -12,7 +12,7 @@ from decimal import Decimal
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field, TypeAdapter
 from sqlalchemy import func, select
 
@@ -466,6 +466,58 @@ async def stop_all(request: Request, user: User = Depends(require_user)):
 @router.get("/{instance_id}")
 async def get_instance(request: Request, instance_id: int, user: User = Depends(require_user)):
     return _instance_dict(await _get(instance_id, user), _runner(request))
+
+
+@router.get("/{instance_id}/bbo")
+async def second_candle_bbo(
+    request: Request, response: Response, instance_id: int, user: User = Depends(require_user),
+):
+    """Inspect Second-Candle preselection and cached streaming books without opening a subscription."""
+    row = await _get(instance_id, user)
+    if row.deployment_key != "nifty-second-candle-breakout-options":
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No BBO diagnostics for this strategy")
+
+    runner = _runner(request)
+    live = runner.running.get(row.id)
+    strategy = live.strategy if live is not None else None
+    service = runner.service(row.account_id)
+    broker = service.broker if service is not None else None
+    legs: dict[str, dict | None] = {"CE": None, "PE": None}
+    if live is not None:
+        for symbol in sorted(live.preselected_option_symbols):
+            kind = symbol[-2:]
+            if kind not in legs:
+                continue
+            depth = await broker.get_stream_depth(symbol) if broker is not None else None
+            legs[kind] = {
+                "symbol": symbol,
+                "subscription_requested": True,
+                "has_two_sided_bbo": depth is not None and 0 < depth.bid <= depth.ask,
+                "bid": depth.bid if depth is not None else None,
+                "ask": depth.ask if depth is not None else None,
+                "age_ms": depth.age_ms if depth is not None else None,
+                "source": (depth.source or "stream") if depth is not None else None,
+            }
+
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "instance_id": row.id,
+        "account_id": row.account_id,
+        "deployment_key": row.deployment_key,
+        "symbol": row.symbol,
+        "status": row.status,
+        "runtime_active": live is not None,
+        "observed_at": datetime.now(IST),
+        "session_day": getattr(strategy, "day", None),
+        "reference_high": getattr(strategy, "reference_high", None),
+        "reference_low": getattr(strategy, "reference_low", None),
+        "long_armed": getattr(strategy, "long_armed", None),
+        "short_armed": getattr(strategy, "short_armed", None),
+        "last_price": live.last_price if live is not None else None,
+        "position": live.position if live is not None else None,
+        "order_pending": bool(live.pending_order_ids or live.unknown_submission_ids) if live is not None else None,
+        "legs": legs,
+    }
 
 
 @router.patch("/{instance_id}")
