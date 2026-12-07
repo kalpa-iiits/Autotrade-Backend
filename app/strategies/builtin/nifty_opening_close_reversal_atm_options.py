@@ -36,6 +36,7 @@ LOCAL_DISPATCH_TARGET_MS = 2.0
 ENTRY_DISPATCH_MS = 50
 ENTRY_DISPATCH_NS = ENTRY_DISPATCH_MS * 1_000_000
 EXIT_RETRY = timedelta(milliseconds=500)
+FYERS_POSITION_UPDATE_GRACE = timedelta(seconds=2)
 FYERS_CUTOFF_CHANGE = date(2026, 12, 7)
 LEGACY_LIVE_SQUARE_OFF = time(15, 24)
 LIVE_SQUARE_OFF = time(15, 19)
@@ -47,6 +48,14 @@ LIVE_SQUARE_OFF_NOTE = (
 
 def live_square_off(day: date) -> time:
     return LEGACY_LIVE_SQUARE_OFF if day < FYERS_CUTOFF_CHANGE else LIVE_SQUARE_OFF
+
+
+class _FyersPositionMismatch(OrderError):
+    def __init__(self, symbol: str, expected: int, actual: int) -> None:
+        super().__init__(f"FYERS reports {actual} intraday units of {symbol}, expected {expected}")
+        self.symbol = symbol
+        self.expected = expected
+        self.actual = actual
 
 
 class _OpeningCloseATMOptions(ATMOptionLegs):
@@ -184,7 +193,7 @@ class _OpeningCloseATMOptions(ATMOptionLegs):
         except Exception as exc:
             raise OrderError(f"Could not verify the FYERS intraday position for {held}") from exc
         if actual != owned:
-            raise OrderError(f"FYERS reports {actual} intraday units of {held}, expected {owned}")
+            raise _FyersPositionMismatch(held, owned, actual)
         if self._ctx.position != owned or self._ctx.order_pending:
             raise OrderError(f"Option ownership changed while verifying {held}")
         return await self._ctx.sell(owned, reason, symbol=held, product=Product.INTRADAY)
@@ -209,6 +218,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
     best_option_quote_age_ms = float(ENTRY_DISPATCH_MS)
     clock_interval = 0.25
     required_execution_broker = "fyers"
+    retry_zero_position_after_fill = True
     backtest_note = (
         "Gross P&L from a NIFTY spot replay of complete 1-minute sessions. "
         "The default intraminute path is open–high–low–close. "
@@ -582,6 +592,23 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         self._entry_started = None
         self._retry_at = None
 
+    def _can_retry_fyers_position(self, mismatch: _FyersPositionMismatch) -> bool:
+        if (
+            not self.retry_zero_position_after_fill or mismatch.actual != 0
+            or self._finished or self._halted or self.ctx.order_pending
+            or self.ctx.position != mismatch.expected or mismatch.expected != self.legs.expected_lot
+            or getattr(self.ctx, "positions", {}) != {mismatch.symbol: mismatch.expected}
+        ):
+            return False
+        filled_at = getattr(self.ctx, "entry_fill_at", None)
+        if filled_at is None or filled_at.utcoffset() is None or self._close_started is None:
+            return False
+        now = datetime.now(IST)
+        return (
+            timedelta(0) <= now - filled_at < FYERS_POSITION_UPDATE_GRACE
+            and now - self._close_started < timedelta(seconds=self.params.max_close_seconds)
+        )
+
     async def _drive_execution(self, now: datetime) -> None:
         legs = self.legs
         timeout = timedelta(seconds=self.params.max_close_seconds)
@@ -624,7 +651,14 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
             try:
                 await legs.exit(self._exit_reason)
             except OrderError as exc:
-                self._halt(str(exc))
+                if isinstance(exc, _FyersPositionMismatch) and self._can_retry_fyers_position(exc):
+                    if self._close_started == now:
+                        self.ctx.log(
+                            f"Waiting for FYERS to report the newly filled intraday position in {exc.symbol}",
+                            level=logging.WARNING,
+                        )
+                else:
+                    self._halt(str(exc))
                 return
             if self.ctx.position or self.ctx.order_pending:
                 return

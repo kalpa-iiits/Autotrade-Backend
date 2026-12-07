@@ -121,6 +121,7 @@ class _Immediate100Replay(OpeningCloseReversalReplay):
 
 class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
     name = "nifty_immediate_100_reversal_atm_options"
+    retry_zero_position_after_fill = False
     description = (
         "Trade one NIFTY option lot at the first 100-point threshold touched from the 09:20 opening close. "
         f"Use a three-stage in-memory trailing stop on NIFTY spot. {LIVE_SQUARE_OFF_NOTE}."

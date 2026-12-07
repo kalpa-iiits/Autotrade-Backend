@@ -2,7 +2,7 @@ import asyncio
 from datetime import datetime, timedelta
 from time import monotonic_ns
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -746,6 +746,95 @@ def test_stop_flattens_a_held_option_without_waiting_for_the_next_spot_tick():
 
         assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT)]
         assert ctx.position == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.fixture
+def exit_wall_clock(monkeypatch):
+    clock = SimpleNamespace(now=REFERENCE_READY)
+
+    class ExitDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.now.astimezone(tz)
+
+    monkeypatch.setattr(opening_close, "datetime", ExitDateTime)
+    return clock
+
+
+@pytest.mark.parametrize("retry_via_clock", [True, False], ids=["clock", "spot-tick"])
+def test_recent_fill_with_zero_fyers_position_can_reverse_after_confirmation(exit_wall_clock, retry_via_clock):
+    async def scenario():
+        ctx = OptionContext()
+        position_quantity = AsyncMock(wraps=ctx.fyers_position_quantity)
+        ctx.fyers_position_quantity = position_quantity
+        strategy = NiftyOpeningCloseReversalATMOptions(NiftyOpeningCloseReversalATMOptions.Params(), ctx)
+        await strategy.on_start()
+        try:
+            await observe_opening_candle(strategy, ctx)
+            await send_tick(strategy, ctx, REFERENCE_READY, REFERENCE + 0.05)
+            ctx.entry_fill_at = REFERENCE_READY
+            ctx.reported_position = 0
+            crossing = REFERENCE_READY + timedelta(milliseconds=250)
+            exit_wall_clock.now = crossing
+            await send_tick(strategy, ctx, crossing, REFERENCE - 0.05)
+            position_quantity.assert_awaited_once_with(CE, Product.INTRADAY)
+            assert ctx.orders == [("BUY", CE, LOT)]
+            assert not strategy._halted
+
+            ctx.reported_position = None
+            exit_wall_clock.now = crossing + timedelta(milliseconds=499)
+            await strategy.on_clock(exit_wall_clock.now)
+            assert position_quantity.await_count == 1
+            assert ctx.orders == [("BUY", CE, LOT)]
+
+            ctx.flat_confirmed_ns = monotonic_ns()
+            exit_wall_clock.now = crossing + timedelta(milliseconds=500)
+            if retry_via_clock:
+                await strategy.on_clock(exit_wall_clock.now)
+            else:
+                await send_tick(strategy, ctx, exit_wall_clock.now, REFERENCE - 1)
+            assert position_quantity.await_args_list == [call(CE, Product.INTRADAY)] * 2
+            assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT), ("BUY", PE, LOT)]
+            assert ctx.flat_trace_origins == [ctx.flat_confirmed_ns]
+            assert ctx.entry_limits[-1].dispatch_before_ns == ctx.flat_confirmed_ns + 50_000_000
+        finally:
+            await strategy.on_stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reported_quantity", [0, LOT - 1], ids=["persistent-zero", "nonzero-mismatch"])
+def test_recent_fill_position_mismatch_halts_when_not_transient(exit_wall_clock, reported_quantity):
+    async def scenario():
+        ctx = OptionContext()
+        strategy = NiftyOpeningCloseReversalATMOptions(NiftyOpeningCloseReversalATMOptions.Params(), ctx)
+        await strategy.on_start()
+        try:
+            await observe_opening_candle(strategy, ctx)
+            await send_tick(strategy, ctx, REFERENCE_READY, REFERENCE + 0.05)
+            ctx.entry_fill_at = REFERENCE_READY
+            ctx.reported_position = reported_quantity
+            exit_wall_clock.now = REFERENCE_READY + timedelta(milliseconds=250)
+            await send_tick(strategy, ctx, exit_wall_clock.now, REFERENCE - 0.05)
+            assert ctx.orders == [("BUY", CE, LOT)]
+            if reported_quantity == 0:
+                assert not strategy._halted
+                exit_wall_clock.now = REFERENCE_READY + timedelta(seconds=2, milliseconds=1)
+                await strategy.on_clock(exit_wall_clock.now)
+
+            assert strategy._halted
+            assert ctx.orders == [("BUY", CE, LOT)]
+            assert ctx.position == LOT
+
+            ctx.reported_position = None
+            exit_wall_clock.now += timedelta(milliseconds=500)
+            await strategy.on_clock(exit_wall_clock.now)
+            assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT)]
+            assert ctx.position == 0
+        finally:
+            await strategy.on_stop()
 
     asyncio.run(scenario())
 
