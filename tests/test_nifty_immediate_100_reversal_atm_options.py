@@ -35,6 +35,14 @@ def history_candle(minute, open_price=25_000.0, high=25_050.0, low=24_950.0):
     return Candle(start, open_price, high, low, open_price)
 
 
+async def add_offset_contracts(ctx):
+    ctx.option_contracts = AsyncMock(return_value=[
+        *await ctx.option_contracts(),
+        *(OptionContract(f"NSE:NIFTY26D03{strike:.0f}{kind}", kind, strike, ctx.session_day, LOT)
+          for strike in ACTIVATION_LEVELS for kind in ("CE", "PE")),
+    ])
+
+
 @pytest.mark.parametrize(("open_price", "high", "low", "expected"), [
     (25_000.0, 25_099.95, 24_900.05, None),
     (25_000.0, 25_100.0, 24_900.05, 25_100.0),
@@ -96,16 +104,7 @@ def test_midday_immediate_recovery_bridges_to_a_fresh_cross(monkeypatch, histori
         ctx = OptionContext()
         ctx.take_opening_close_recovery_day = lambda: resumed_at.date()
         ctx.history = AsyncMock(return_value=[history_candle(minute) for minute in range(-5, 1)])
-        opening_contracts = ctx.option_contracts
-
-        async def contracts_with_offsets():
-            return [
-                *await opening_contracts(),
-                *(OptionContract(f"NSE:NIFTY26D03{strike:.0f}{kind}", kind, strike, ctx.session_day, LOT)
-                  for strike in ACTIVATION_LEVELS for kind in ("CE", "PE")),
-            ]
-
-        ctx.option_contracts = contracts_with_offsets
+        await add_offset_contracts(ctx)
         strategy = NiftyImmediate100ReversalATMOptions(NiftyImmediate100ReversalATMOptions.Params(), ctx)
         overlap_started = asyncio.Event()
         release_overlap = asyncio.Event()
@@ -140,6 +139,110 @@ def test_midday_immediate_recovery_bridges_to_a_fresh_cross(monkeypatch, histori
 
             await live_print(through + timedelta(seconds=5), activated_level - 0.05)
             assert ctx.orders == [("BUY", f"NSE:NIFTY26D03{activated_level:.0f}PE", LOT)]
+        finally:
+            await strategy.on_stop()
+
+    asyncio.run(scenario())
+
+
+def test_spot_gap_restarts_immediate_activation_overlap(monkeypatch):
+    first_overlap = REFERENCE_READY + timedelta(minutes=1)
+    startup = first_overlap - timedelta(seconds=2)
+    next_overlap = first_overlap + timedelta(minutes=1)
+
+    class StartupDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return startup.astimezone(tz)
+
+    monkeypatch.setattr(opening_close, "datetime", StartupDateTime)
+
+    async def scenario():
+        ctx = OptionContext()
+        peers_flat = True
+        ctx.spot_feed_recovery_is_flat = lambda: peers_flat
+        ctx.take_opening_close_recovery_day = lambda: startup.date()
+        ctx.history = AsyncMock(return_value=[history_candle(minute) for minute in range(-5, 0)])
+        await add_offset_contracts(ctx)
+        strategy = NiftyImmediate100ReversalATMOptions(NiftyImmediate100ReversalATMOptions.Params(), ctx)
+        first_overlap_started = asyncio.Event()
+        first_overlap_cancelled = asyncio.Event()
+        load_requests = []
+
+        async def load_overlap(through, levels):
+            assert levels == ACTIVATION_LEVELS
+            load_requests.append(through)
+            if through == first_overlap:
+                first_overlap_started.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    first_overlap_cancelled.set()
+            assert through == next_overlap
+            return 25_100.0, None
+
+        async def live_print(at, price):
+            await send_tick(strategy, ctx, at, price, received_ns=monotonic_ns())
+
+        monkeypatch.setattr(strategy, "_load_activation_overlap", load_overlap)
+        await strategy.on_start()
+        try:
+            await live_print(startup, 25_000.0)
+            await live_print(first_overlap, 24_899.95)
+            await asyncio.wait_for(first_overlap_started.wait(), timeout=1)
+
+            await strategy.on_clock(first_overlap + timedelta(seconds=6))
+            await asyncio.wait_for(first_overlap_cancelled.wait(), timeout=1)
+            assert strategy._buffered_activation is None
+            assert ctx.orders == []
+
+            for second in range(7, 60, 4):
+                await live_print(first_overlap + timedelta(seconds=second), 25_000.0)
+            await live_print(next_overlap, 24_899.95)
+            await asyncio.sleep(0)
+            assert load_requests == [first_overlap, next_overlap]
+
+            peers_flat = False
+            await live_print(next_overlap + timedelta(seconds=1), 25_100.05)
+            assert strategy._recovering_live_activation
+            assert ctx.orders == []
+
+            peers_flat = True
+            await live_print(next_overlap + timedelta(seconds=2), 25_100.10)
+            await live_print(next_overlap + timedelta(seconds=3), 25_100.10)
+            assert ctx.orders == []
+
+            await live_print(next_overlap + timedelta(seconds=4), 25_099.95)
+            assert ctx.orders == [("BUY", "NSE:NIFTY26D0325100PE", LOT)]
+        finally:
+            await strategy.on_stop()
+
+    asyncio.run(scenario())
+
+
+def test_spot_gap_keeps_an_already_activated_offset_without_history():
+    async def scenario():
+        ctx = OptionContext()
+        ctx.history = AsyncMock()
+        await add_offset_contracts(ctx)
+        strategy = NiftyImmediate100ReversalATMOptions(NiftyImmediate100ReversalATMOptions.Params(), ctx)
+
+        async def live_print(seconds, price):
+            at = REFERENCE_READY + timedelta(seconds=seconds)
+            await send_tick(strategy, ctx, at, price, received_ns=monotonic_ns())
+
+        await strategy.on_start()
+        try:
+            await observe_opening_candle(strategy, ctx)
+            await live_print(0, 25_100.0)
+            await strategy.on_clock(REFERENCE_READY + timedelta(seconds=6))
+            await live_print(7, 24_899.95)
+            await live_print(8, 25_099.95)
+            assert ctx.orders == []
+
+            await live_print(9, 25_100.05)
+            assert ctx.orders == [("BUY", "NSE:NIFTY26D0325100CE", LOT)]
+            ctx.history.assert_not_awaited()
         finally:
             await strategy.on_stop()
 

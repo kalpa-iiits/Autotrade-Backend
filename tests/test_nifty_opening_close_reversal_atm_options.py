@@ -2,7 +2,7 @@ import asyncio
 from datetime import datetime, timedelta
 from time import monotonic_ns
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, Mock, call
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -435,6 +435,37 @@ def test_crossing_during_pending_entry_invalidates_the_working_entry(filled_unit
     asyncio.run(scenario())
 
 
+def test_full_fill_during_spot_pause_flattens_before_rearming():
+    async def scenario():
+        ctx = OptionContext(defer_entry=True)
+        ctx.cancel_pending_entry = AsyncMock()
+        strategy = NiftyOpeningCloseReversalATMOptions(NiftyOpeningCloseReversalATMOptions.Params(), ctx)
+        await strategy.on_start()
+        try:
+            await observe_opening_candle(strategy, ctx)
+            at = REFERENCE_READY
+            await send_tick(strategy, ctx, at, REFERENCE + 0.05)
+            assert ctx.order_pending
+            await send_tick(strategy, ctx, at + timedelta(milliseconds=250), REFERENCE - 0.05,
+                            received_ns=monotonic_ns() - 1_000_000_001)
+            ctx.cancel_pending_entry.assert_awaited_once()
+
+            ctx.complete_pending_entry(LOT)
+            ctx.defer_entry = False
+            await strategy.on_clock(at + timedelta(seconds=1))
+            assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT)]
+            assert ctx.position == 0
+
+            await send_tick(strategy, ctx, at + timedelta(seconds=2), REFERENCE + 0.05)
+            assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT)]
+            await send_tick(strategy, ctx, at + timedelta(seconds=3), REFERENCE - 0.05)
+            assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT), ("BUY", PE, LOT)]
+        finally:
+            await strategy.on_stop()
+
+    asyncio.run(scenario())
+
+
 def test_terminal_partial_entry_flattens_and_blocks_later_crosses():
     async def scenario():
         ctx = OptionContext(defer_entry=True)
@@ -568,6 +599,7 @@ def test_cutoff_clock_flattens_even_without_a_new_tick_and_contains_partial_fill
 def test_missing_ticks_disable_the_opening_reference_and_new_entries():
     async def scenario():
         ctx = OptionContext()
+        ctx.spot_feed_recovery_is_flat = Mock(return_value=True)
         strategy = NiftyOpeningCloseReversalATMOptions(
             NiftyOpeningCloseReversalATMOptions.Params(), ctx, 60,
         )
@@ -578,6 +610,8 @@ def test_missing_ticks_disable_the_opening_reference_and_new_entries():
             await send_tick(strategy, ctx, REFERENCE_READY + timedelta(seconds=1), 25_000.05)
             assert ctx.orders == []
             assert ctx.logs
+            assert strategy._halted and strategy._reference is None
+            ctx.spot_feed_recovery_is_flat.assert_not_called()
         finally:
             await strategy.on_stop()
 
@@ -706,9 +740,12 @@ def test_next_session_releases_the_previous_pair_and_pins_a_new_one():
     asyncio.run(scenario())
 
 
-def test_stale_spot_feed_flattens_open_exposure_and_blocks_new_entries():
+@pytest.mark.parametrize("disruption", ["clock-silence", "tick-gap", "aged-tick"])
+def test_stale_spot_feed_flattens_then_waits_for_a_fresh_cross(disruption):
     async def scenario():
-        ctx = OptionContext()
+        ctx = OptionContext(defer_close=True)
+        ctx.spot_feed_recovery_is_flat = Mock(return_value=True)
+        ctx.history = AsyncMock(side_effect=AssertionError("Spot feed recovery should not replay history"))
         strategy = NiftyOpeningCloseReversalATMOptions(
             NiftyOpeningCloseReversalATMOptions.Params(), ctx, 60,
         )
@@ -717,14 +754,83 @@ def test_stale_spot_feed_flattens_open_exposure_and_blocks_new_entries():
             await observe_opening_candle(strategy, ctx)
             await send_tick(strategy, ctx, REFERENCE_READY, 24_999.95)
             assert ctx.orders == [("BUY", PE, LOT)]
+            ctx.spot_feed_recovery_is_flat.assert_not_called()
 
-            await strategy.on_clock(REFERENCE_READY + timedelta(minutes=1))
+            if disruption == "aged-tick":
+                interrupted_at = REFERENCE_READY + timedelta(seconds=2)
+                await send_tick(strategy, ctx, interrupted_at, 25_000.05,
+                                received_ns=monotonic_ns() - 1_000_000_001)
+            else:
+                interrupted_at = REFERENCE_READY + timedelta(seconds=6)
+                if disruption == "clock-silence":
+                    await strategy.on_clock(interrupted_at)
+                else:
+                    await send_tick(strategy, ctx, interrupted_at, 25_000.05,
+                                    received_ns=monotonic_ns())
             assert ctx.orders == [("BUY", PE, LOT), ("SELL", PE, LOT)]
-            assert ctx.position == 0
+            assert ctx.position == LOT and ctx.order_pending
 
-            await send_tick(strategy, ctx, REFERENCE_READY + timedelta(minutes=1, seconds=1),
-                            25_000.05)
-            assert len(ctx.orders) == 2
+            await send_tick(strategy, ctx, interrupted_at + timedelta(seconds=1), 25_000.05,
+                            received_ns=monotonic_ns())
+            assert ctx.orders == [("BUY", PE, LOT), ("SELL", PE, LOT)]
+
+            ctx.complete_close()
+            ctx.spot_feed_recovery_is_flat.reset_mock()
+            ctx.spot_feed_recovery_is_flat.return_value = False
+            await send_tick(strategy, ctx, interrupted_at + timedelta(seconds=2), 24_999.95,
+                            received_ns=monotonic_ns())
+            assert ctx.spot_feed_recovery_is_flat.called
+            assert ctx.orders == [("BUY", PE, LOT), ("SELL", PE, LOT)]
+
+            ctx.spot_feed_recovery_is_flat.return_value = True
+            await send_tick(strategy, ctx, interrupted_at + timedelta(seconds=3), 25_000.05,
+                            received_ns=monotonic_ns())
+            await send_tick(strategy, ctx, interrupted_at + timedelta(seconds=4), 25_000.10,
+                            received_ns=monotonic_ns())
+            assert ctx.orders == [("BUY", PE, LOT), ("SELL", PE, LOT)]
+
+            await send_tick(strategy, ctx, interrupted_at + timedelta(seconds=5), 24_999.95,
+                            received_ns=monotonic_ns())
+            assert ctx.orders == [("BUY", PE, LOT), ("SELL", PE, LOT), ("BUY", PE, LOT)]
+            ctx.history.assert_not_awaited()
+        finally:
+            await strategy.on_stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("aged_tick", [False, True], ids=["tick-gap", "aged-tick"])
+def test_first_fresh_tick_after_flat_feed_interruption_is_a_baseline_only(aged_tick):
+    async def scenario():
+        ctx = OptionContext()
+        ctx.spot_feed_recovery_is_flat = Mock(return_value=True)
+        strategy = NiftyOpeningCloseReversalATMOptions(NiftyOpeningCloseReversalATMOptions.Params(), ctx)
+        await strategy.on_start()
+        try:
+            await observe_opening_candle(strategy, ctx)
+            await send_tick(strategy, ctx, REFERENCE_READY, REFERENCE, received_ns=monotonic_ns())
+            ctx.spot_feed_recovery_is_flat.assert_not_called()
+
+            if aged_tick:
+                stale_at = REFERENCE_READY + timedelta(seconds=2)
+                await send_tick(strategy, ctx, stale_at, REFERENCE - 0.05,
+                                received_ns=monotonic_ns() - 1_000_000_001)
+                ctx.spot_feed_recovery_is_flat.assert_not_called()
+                resumed_at = stale_at + timedelta(seconds=1)
+            else:
+                resumed_at = REFERENCE_READY + timedelta(seconds=6)
+
+            await send_tick(strategy, ctx, resumed_at, REFERENCE + 0.05, received_ns=monotonic_ns())
+            assert ctx.spot_feed_recovery_is_flat.called
+            assert ctx.orders == []
+
+            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=1), REFERENCE + 0.10,
+                            received_ns=monotonic_ns())
+            assert ctx.orders == []
+
+            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=2), REFERENCE - 0.05,
+                            received_ns=monotonic_ns())
+            assert ctx.orders == [("BUY", PE, LOT)]
         finally:
             await strategy.on_stop()
 

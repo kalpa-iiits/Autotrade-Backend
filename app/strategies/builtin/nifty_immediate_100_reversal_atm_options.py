@@ -164,10 +164,21 @@ class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
             return
         self._restore_activation(reference)
 
+    def _reset_spot_recovery(self) -> None:
+        """Recheck the first touch if spot updates stopped before the offset was fixed."""
+        if not self._waiting_for_offset:
+            return
+        if task := self._activation_recovery_task:
+            task.cancel()
+        self._activation_recovery_task = None
+        self._activation_live_through = None
+        self._buffered_activation = None
+        self._recovering_live_activation = True
+
     async def _load_activation_overlap(
         self, through: datetime, levels: tuple[float, float],
     ) -> tuple[float | None, str | None]:
-        """Read the completed overlap in a startup-only task while live ticks continue."""
+        """Read the completed overlap in a recovery task while live ticks continue."""
         try:
             await asyncio.sleep(1)
             async with asyncio.timeout(5):
@@ -195,7 +206,7 @@ class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
                 self._load_activation_overlap(through, levels), name="nifty-immediate-100-startup-overlap",
             )
             return
-        if not task.done():
+        if not task.done() or not self._spot_recovery_is_flat():
             return
         self._recovering_live_activation = False
         reference, error = task.result()

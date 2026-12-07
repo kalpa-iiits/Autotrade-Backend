@@ -282,8 +282,10 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
                 "Verify the live FYERS intraday position before placing a sell",
                 "Skip a crossing if the day's option contracts are unavailable or its entry ends flat. "
                 "Evaluate the next crossing on its own",
-                f"A missed feed, incomplete fill or close taking over {p.max_close_seconds:g} seconds "
-                "halts entries and attempts to flatten any exposure",
+                "A spot feed interruption pauses entries and attempts to flatten any exposure. "
+                "With a valid reference, fresh ticks and flat positions, resume from a new live baseline",
+                f"An incomplete fill or close taking over {p.max_close_seconds:g} seconds halts entries "
+                "and attempts to flatten any exposure",
             ]},
         ]
 
@@ -327,6 +329,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         self._cross_prices: tuple[float, float] | None = None
         self._opening_close: float | None = None
         self._last_tick_at: datetime | None = None
+        self._spot_recovery_pending = False
         self._dropped_ticks = getattr(self.ctx, "dropped_ticks", 0)
         self._last_side = 0
         self._waiting_for_live_baseline = False
@@ -384,7 +387,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         self._opening_minute = OPENING_LAST_MINUTE
         self._opening_close = opening[-1].close
         if self._capture_reference():
-            self._waiting_for_live_baseline = True
+            self._spot_recovery_pending = True
             self.ctx.log(
                 f"Recovered the {day} 09:20 NIFTY reference {self._opening_close:.2f} from FYERS",
                 level=logging.WARNING,
@@ -426,6 +429,41 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         self._entry_spot = None
         self._trailing_stop = None
 
+    def _pause_spot(self, reason: str) -> None:
+        if self._reference is None:
+            self._halt(reason)
+            return
+        self._last_tick_at = None
+        self._dropped_ticks = getattr(self.ctx, "dropped_ticks", 0)
+        if self._spot_recovery_pending:
+            return
+        self._spot_recovery_pending = True
+        self._direction = 0
+        self._entry_spot = None
+        self._entry_trigger_ns = None
+        self._trailing_stop = None
+        self._exit_reason = f"NIFTY spot feed interrupted: {reason}"
+        self._reset_spot_recovery()
+        self.ctx.log(f"{self._exit_reason}; paused for fresh ticks and flat positions", level=logging.WARNING)
+
+    def _reset_spot_recovery(self) -> None:
+        """Reset any extra activation state that depends on continuous spot data."""
+
+    def _spot_recovery_is_flat(self) -> bool:
+        if self.ctx.position or self.ctx.order_pending or getattr(self.ctx, "positions", {}):
+            return False
+        paired_strategies_are_flat = getattr(self.ctx, "spot_feed_recovery_is_flat", None)
+        return paired_strategies_are_flat is None or paired_strategies_are_flat()
+
+    def _resume_spot(self) -> bool:
+        if not self._spot_recovery_is_flat():
+            return False
+        self._spot_recovery_pending = False
+        self._waiting_for_live_baseline = True
+        self._last_side = 0
+        self.ctx.log("NIFTY spot feed resumed with flat positions; establishing a fresh baseline", level=logging.WARNING)
+        return True
+
     def _skip_entry(self, reason: str) -> None:
         self.ctx.log(f"Opening-close reversal skipped an entry: {reason}", level=logging.WARNING)
         self._exit_reason = reason
@@ -456,17 +494,32 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         if now.time() >= cutoff:
             self._square_off(cutoff)
         elif not self._halted and not self._finished:
-            last_tick = self._last_tick_at
-            if (
-                not isfinite(tick.price) or tick.price <= 0
-                or (last_tick is not None and not timedelta(0) <= now - last_tick <= SPOT_TIMEOUT)
-                or getattr(self.ctx, "dropped_ticks", 0) != self._dropped_ticks
-                or (tick.received_ns is not None and monotonic_ns() - tick.received_ns > MAX_QUEUE_AGE_NS)
-            ):
-                self._halt("missing, delayed, or invalid NIFTY spot ticks")
-            else:
-                self._observe_spot(tick.price, now, tick.received_ns or monotonic_ns())
+            self._process_spot_tick(tick, now)
         await self._drive_execution(now)
+
+    def _process_spot_tick(self, tick: Tick, now: datetime) -> None:
+        if not isfinite(tick.price) or tick.price <= 0:
+            self._pause_spot(f"invalid NIFTY spot price {tick.price!r}")
+            return
+        if tick.received_ns is not None:
+            queued_ns = monotonic_ns() - tick.received_ns
+            if queued_ns > MAX_QUEUE_AGE_NS:
+                self._pause_spot(f"NIFTY spot tick queued for {queued_ns / 1_000_000_000:.3f}s")
+                return
+        dropped_ticks = getattr(self.ctx, "dropped_ticks", 0)
+        if dropped_ticks != self._dropped_ticks:
+            self._pause_spot(f"runner dropped {dropped_ticks - self._dropped_ticks} NIFTY spot ticks")
+            return
+        if self._last_tick_at is not None:
+            elapsed = now - self._last_tick_at
+            if elapsed < timedelta(0):
+                self._pause_spot(f"out-of-order NIFTY spot timestamp ({elapsed.total_seconds():.3f}s)")
+                return
+            if elapsed > SPOT_TIMEOUT:
+                self._pause_spot(f"NIFTY spot tick gap of {elapsed.total_seconds():.3f}s")
+                if self._halted:
+                    return
+        self._observe_spot(tick.price, now, tick.received_ns or monotonic_ns())
 
     def _observe_spot(self, spot: float, now: datetime, received_ns: int) -> None:
         self._schedule_contract_refresh(now)
@@ -484,6 +537,8 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
                 return
 
         self._last_tick_at = now
+        if self._spot_recovery_pending and not self._resume_spot():
+            return
         if self._cross_prices is not None:
             self._prepare_entry_options()
             if not self._halted:
@@ -518,7 +573,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         sell_at, buy_at = cross_prices
         side = (spot >= buy_at) - (spot <= sell_at)
         if self._waiting_for_live_baseline:
-            if side:
+            if side and self._spot_recovery_is_flat():
                 self._last_side = side
                 self._waiting_for_live_baseline = False
                 self.ctx.log(
@@ -566,11 +621,12 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         cutoff = live_square_off(now.date())
         if now.time() >= cutoff:
             self._square_off(cutoff)
-        elif self._last_tick_at is not None and now - self._last_tick_at > SPOT_TIMEOUT:
-            self._halt("NIFTY spot feed stopped")
-        elif now.time() >= REFERENCE_READY and not self._halted:
-            if self._reference is not None or self._capture_reference():
-                self._prepare_entry_options()
+        elif not self._halted:
+            if self._last_tick_at is not None and (elapsed := now - self._last_tick_at) > SPOT_TIMEOUT:
+                self._pause_spot(f"no NIFTY spot ticks for {elapsed.total_seconds():.3f}s")
+            elif now.time() >= REFERENCE_READY:
+                if self._reference is not None or self._capture_reference():
+                    self._prepare_entry_options()
         await self._drive_execution(now)
 
     def _settle_entry(self) -> None:
@@ -579,10 +635,12 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         legs = self.legs
         if not self._finished and not self._halted:
             has_exposure = bool(self.ctx.position or getattr(self.ctx, "positions", {}))
+            expected_fill = self._entry_requested * legs.position == legs.expected_lot
             # Invalidating a pending entry clears its direction until the order settles.
             if has_exposure and self._direction != self._entry_requested:
-                self._halt("the invalidated ATM entry filled before cancellation")
-            elif self._entry_requested * legs.position != legs.expected_lot:
+                if not self._spot_recovery_pending or not expected_fill:
+                    self._halt("the invalidated ATM entry filled before cancellation")
+            elif not expected_fill:
                 if has_exposure:
                     self._halt("the ATM entry became terminal with an incomplete or unexpected fill")
                 else:

@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -10,6 +11,7 @@ from app.accounts import registry
 from app.brokers import base as broker_base
 from app.brokers.base import Broker, Depth, OptionContract
 from app.core import broker_service, db
+from app.core.config import Settings
 from app.orders.models import OrderRecord
 from app.orders.schemas import Order, OrderStatus, OrderType, Position, Product, Side
 from app.strategies import runner as strategy_runner
@@ -23,6 +25,58 @@ OPENING = datetime(2026, 12, 8, 9, 15, tzinfo=ZoneInfo("Asia/Kolkata"))
 CLOSING = OPENING.replace(hour=15, minute=19)
 CE = "NSE:NIFTY26D0825800CE"
 PE = "NSE:NIFTY26D0825800PE"
+
+
+def test_spot_feed_recovery_checks_only_matching_opening_close_peers():
+    regular = "nifty-opening-close-reversal-atm-options"
+    immediate = "nifty-immediate-100-reversal-atm-options"
+    runner = strategy_runner.StrategyRunner(SimpleNamespace(), Settings(_env_file=None))
+
+    def instance(instance_id, deployment_key, account_id=4, symbol=NIFTY):
+        return strategy_runner.RunningInstance(SimpleNamespace(
+            id=instance_id, account_id=account_id, symbol=symbol,
+            deployment_key=deployment_key, strategy_state={},
+        ))
+
+    recovering = instance(11, regular)
+    sibling = instance(12, immediate)
+    unrelated = [
+        instance(13, immediate, account_id=5),
+        instance(14, "other"),
+        instance(15, regular, symbol="NSE:BANKNIFTY-INDEX"),
+    ]
+    for peer in unrelated:
+        peer.position = 65
+    runner.running = {peer.id: peer for peer in [sibling, *unrelated]}
+    ctx = strategy_runner.StrategyContext(runner, recovering)
+    assert ctx.spot_feed_recovery_is_flat()
+
+    recovering.position = 65
+    assert not ctx.spot_feed_recovery_is_flat()
+    recovering.position = 0
+
+    sibling.positions[CE] = 65
+    assert not ctx.spot_feed_recovery_is_flat()
+    sibling.positions.clear()
+    sibling.pending_order_ids.add("pending")
+    assert not ctx.spot_feed_recovery_is_flat()
+    sibling.pending_order_ids.clear()
+
+    del runner.running[sibling.id]
+    runner._stopping[sibling.id] = sibling
+    sibling.unknown_submission_ids.add("unknown")
+    assert not ctx.spot_feed_recovery_is_flat()
+    sibling.unknown_submission_ids.clear()
+    del runner._stopping[sibling.id]
+
+    runner._pending_submissions[(4, "in-flight")] = SimpleNamespace(instance=sibling)
+    assert not ctx.spot_feed_recovery_is_flat()
+    runner._pending_submissions.clear()
+    runner._order_instances[(4, "retained")] = sibling
+    sibling.pending_order_ids.add("retained")
+    assert not ctx.spot_feed_recovery_is_flat()
+    sibling.pending_order_ids.clear()
+    assert ctx.spot_feed_recovery_is_flat()
 
 
 class FakeFyersBroker(Broker):

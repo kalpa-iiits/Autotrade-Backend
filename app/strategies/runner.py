@@ -32,6 +32,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from itertools import chain
 from math import isfinite
 from time import monotonic, monotonic_ns
 from typing import TYPE_CHECKING
@@ -624,6 +625,33 @@ class StrategyContext:
             return None
         del recoveries[self._inst.id]
         return recovery.trading_day
+
+    def spot_feed_recovery_is_flat(self) -> bool:
+        """Check ownership recorded in memory before rearming after a spot-feed pause."""
+        inst = self._inst
+        runner = self._runner
+
+        def shares_spot(peer: RunningInstance) -> bool:
+            return peer is inst or (
+                peer.account_id == inst.account_id
+                and peer.symbol == inst.symbol
+                and peer.config.deployment_key in {
+                    "nifty-opening-close-reversal-atm-options",
+                    "nifty-immediate-100-reversal-atm-options",
+                }
+            )
+
+        peers = chain(
+            (inst,), runner.running.values(), runner._stopping.values(), runner._order_instances.values(),
+        )
+        if any(
+            shares_spot(peer)
+            and (peer.position or peer.positions or peer.pending_order_ids or peer.unknown_submission_ids)
+            for peer in peers
+        ):
+            return False
+        # An order may be dispatched before its first broker update creates a pending order ID.
+        return not any(shares_spot(submission.instance) for submission in runner._pending_submissions.values())
 
     def log(self, message: str, *, level: int = logging.INFO) -> None:
         log.log(level, "[strategy %s %s] %s", self._inst.id, self._inst.config.label, message)
