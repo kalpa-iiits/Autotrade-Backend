@@ -92,17 +92,10 @@ DEPLOYMENTS: list[Deployment] = [
     ),
     Deployment(
         key="nifty-second-candle-breakout-options",
-        label="NIFTY Second-Candle Breakout · SL17/+5/Trail5/TP200 · 0.50 Delta Options",
+        label="NIFTY Second-Candle Breakout · 09:16/SL5/+20 BE/+80 Lock50/TP440 · 0.50 Delta Options",
         strategy=NiftySecondCandleBreakoutOptions,
         symbol="NSE:NIFTY50-INDEX",
         timeframe="1m",
-        params=NiftySecondCandleBreakoutOptions.Params(
-            stop_points=17,
-            trail_activation_points=5,
-            trail_distance_points=5,
-            target_points=200,
-            target_abs_delta=0.50,
-        ),
         quantity=65,
         max_order_qty=1_800,
         max_position=1_800,
