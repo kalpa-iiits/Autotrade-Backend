@@ -19,7 +19,7 @@ from tests.conftest import run
 from tests.test_nifty_opening_close_fyers import CE, NIFTY, opening_close_fyers_session
 from tests.test_nifty_opening_close_reversal_atm_options import (
     LOT,
-    REFERENCE_READY,
+    START,
     OptionContext,
     observe_opening_candle,
     send_tick,
@@ -27,6 +27,7 @@ from tests.test_nifty_opening_close_reversal_atm_options import (
 from tests.test_nifty_opening_close_reversal_replay import SYMBOL, session
 
 
+REFERENCE_READY = START + timedelta(minutes=5)
 ACTIVATION_LEVELS = (24_900.0, 25_100.0)
 
 
@@ -267,7 +268,7 @@ def test_immediate_100_and_opening_close_trade_independently_on_the_same_fyers_a
     assert response.status_code == 200, response.text
 
     async def session():
-        at = await warm_open(25_800.0)
+        at = await warm_open(25_800.0, opening_minutes=5)
         await market_tick(at, 25_800.05)
         upper_pair = {"NSE:NIFTY26D0825850CE", "NSE:NIFTY26D0825850PE"}
         lower_pair = {"NSE:NIFTY26D0825750CE", "NSE:NIFTY26D0825750PE"}
@@ -291,13 +292,26 @@ def test_immediate_100_and_opening_close_trade_independently_on_the_same_fyers_a
     run(empty_client, session)
 
 
-def test_immediate_100_skips_an_atm_pair_shared_with_the_opening_reference():
+@pytest.mark.parametrize("uses_0916_strike", [False, True])
+def test_immediate_100_skips_an_atm_pair_shared_with_the_opening_reference(uses_0916_strike):
     async def scenario():
         ctx = OptionContext()
+        if uses_0916_strike:
+            ctx.option_contracts = AsyncMock(return_value=[
+                OptionContract(f"NSE:NIFTY26D03{strike}{kind}", kind, strike, ctx.session_day, LOT)
+                for strike in (25_000, 25_100) for kind in ("CE", "PE")
+            ])
         strategy = NiftyImmediate100ReversalATMOptions(NiftyImmediate100ReversalATMOptions.Params(), ctx)
         await strategy.on_start()
         try:
-            await observe_opening_candle(strategy, ctx)
+            if uses_0916_strike:
+                for second in range(0, 300, 4):
+                    price = 25_100.0 if 60 <= second < 120 else 25_000.0
+                    await send_tick(strategy, ctx, START + timedelta(seconds=second), price)
+                    if second == 0:
+                        await asyncio.sleep(0)
+            else:
+                await observe_opening_candle(strategy, ctx)
             await send_tick(strategy, ctx, REFERENCE_READY, 25_101.0)
             assert ctx.orders == []
             assert any("no distinct ATM pair" in message for message in ctx.logs)

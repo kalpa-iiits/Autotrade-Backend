@@ -14,9 +14,10 @@ if TYPE_CHECKING:
 
 
 IST = ZoneInfo("Asia/Kolkata")
-REFERENCE_READY = time(9, 20)
+REFERENCE_CANDLE_START = time(9, 16)
+REFERENCE_READY = time(9, 17)
 SESSION_CLOSE = time(15, 30)
-TRAILING_STOP_STAGES = ((11, 10), (13, 12), (18, 17))
+TRAILING_STOP_STAGES = ((20, 0), (80, 50))
 ONE_MINUTE = timedelta(minutes=1)
 SPOT_TICK = 0.05
 ReplayPath = Literal["high_first", "low_first"]
@@ -28,9 +29,10 @@ def opening_close_cross_prices(reference: float) -> tuple[float, float]:
 
 def opening_close_trailing_stop(
     entry_spot: float, side: int, price: float, stop: float | None,
+    *, stages: tuple[tuple[int, int], ...] = TRAILING_STOP_STAGES,
 ) -> float | None:
     """Advance the stop to the highest reached stage, keeping any tighter stop."""
-    for trigger_points, locked_points in reversed(TRAILING_STOP_STAGES):
+    for trigger_points, locked_points in reversed(stages):
         trigger = round(entry_spot + side * trigger_points, 2)
         if side * (price - trigger) >= 0:
             candidate = round(entry_spot + side * locked_points, 2)
@@ -53,11 +55,17 @@ def complete_session_candles(candles: Iterable[Candle]) -> Iterator[Candle]:
 
 
 class OpeningCloseReversalReplay:
-    def __init__(self, ctx: "BacktestContext", replay_path: ReplayPath = "high_first") -> None:
+    def __init__(
+        self, ctx: "BacktestContext", replay_path: ReplayPath = "high_first",
+        *, trailing_stop_stages: tuple[tuple[int, int], ...] = TRAILING_STOP_STAGES,
+        reference_ready: time = REFERENCE_READY,
+    ) -> None:
         if replay_path not in ("high_first", "low_first"):
             raise ValueError(f"Unknown opening-close replay path: {replay_path}")
         self.ctx = ctx
         self._high_first = replay_path == "high_first"
+        self._trailing_stop_stages = trailing_stop_stages
+        self._reference_ready = reference_ready
         self._next_opening_minute: datetime | None = None
         self._session_close: datetime | None = None
         self._cross_prices: tuple[float, float] | None = None
@@ -77,10 +85,10 @@ class OpeningCloseReversalReplay:
             self._entry_spot = None
             self._stop = None
 
-        if at.time() < REFERENCE_READY:
+        if at.time() < self._reference_ready:
             if at == self._next_opening_minute:
                 self._next_opening_minute += ONE_MINUTE
-                if self._next_opening_minute.time() == REFERENCE_READY:
+                if self._next_opening_minute.time() == self._reference_ready:
                     self._cross_prices = opening_close_cross_prices(candle.close)
             return
         if self._cross_prices is None:
@@ -121,7 +129,9 @@ class OpeningCloseReversalReplay:
 
     def _advance_stop(self, price: float) -> None:
         if self._entry_spot is not None:
-            self._stop = opening_close_trailing_stop(self._entry_spot, self._side, price, self._stop)
+            self._stop = opening_close_trailing_stop(
+                self._entry_spot, self._side, price, self._stop, stages=self._trailing_stop_stages,
+            )
 
     async def _cross(self, side: int, price: float, at: datetime) -> None:
         # Preserve the last crossed side after a stop exit so a same-side print cannot reenter.

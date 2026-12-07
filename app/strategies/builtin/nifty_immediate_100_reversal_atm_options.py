@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, time
 from math import isfinite
 
 from app.brokers.base import Candle
@@ -15,7 +15,7 @@ from app.strategies.builtin.nifty_opening_close_reversal_atm_options import (
 from app.strategies.builtin.nifty_opening_close_reversal_replay import (
     IST,
     ONE_MINUTE,
-    REFERENCE_READY,
+    REFERENCE_CANDLE_START,
     SESSION_CLOSE,
     SPOT_TICK,
     OpeningCloseReversalReplay,
@@ -75,7 +75,7 @@ class _Immediate100Replay(OpeningCloseReversalReplay):
             return
         if self._session_close is None or self._session_close.date() != at.date():
             self._activation_prices = None
-        if at.time() < REFERENCE_READY:
+        if at.time() < self._reference_ready:
             await super().on_backtest_candle(candle)
             if self._cross_prices is not None:
                 self._activation_prices = _activation_levels(candle.close)
@@ -121,7 +121,10 @@ class _Immediate100Replay(OpeningCloseReversalReplay):
 
 class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
     name = "nifty_immediate_100_reversal_atm_options"
+    reference_ready = time(9, 20)
+    reference_reversal_reason = "Opposite cross of the immediate ±100 NIFTY spot reference"
     retry_zero_position_after_fill = False
+    trailing_stop_stages = ((11, 10), (13, 12), (18, 17))
     description = (
         "Trade one NIFTY option lot at the first 100-point threshold touched from the 09:20 opening close. "
         f"Use a three-stage in-memory trailing stop on NIFTY spot. {LIVE_SQUARE_OFF_NOTE}."
@@ -130,16 +133,25 @@ class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
     async def on_start(self) -> None:
         await super().on_start()
         if self.legs is None:
-            self._replay = _Immediate100Replay(self.ctx, self.params.replay_path)
+            self._replay = _Immediate100Replay(
+                self.ctx, self.params.replay_path, trailing_stop_stages=self.trailing_stop_stages,
+                reference_ready=self.reference_ready,
+            )
 
     def _new_session(self) -> None:
         super()._new_session()
+        self._regular_reference_close: float | None = None
         self._offset_strikes: dict[float, float] = {}
         self._waiting_for_offset = True
         self._recovering_live_activation = False
         self._activation_live_through: datetime | None = None
         self._activation_recovery_task: asyncio.Task[tuple[float | None, str | None]] | None = None
         self._buffered_activation: float | None = None
+
+    def _observe_spot(self, spot: float, now: datetime, received_ns: int) -> None:
+        if now.hour == REFERENCE_CANDLE_START.hour and now.minute == REFERENCE_CANDLE_START.minute:
+            self._regular_reference_close = spot
+        super()._observe_spot(spot, now, received_ns)
 
     def _capture_reference(self) -> bool:
         opening = self._opening_reference()
@@ -153,6 +165,8 @@ class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
         return True
 
     def _recover_activation(self, candles: list[Candle], ready: datetime, history_requested_at: datetime) -> None:
+        regular_open = datetime.combine(ready.date(), REFERENCE_CANDLE_START, IST)
+        self._regular_reference_close = next(candle.close for candle in candles if candle.start == regular_open)
         through = history_requested_at.replace(second=0, microsecond=0)
         try:
             reference = _first_historical_touch(candles, ready, through, self._cross_prices)
@@ -183,7 +197,7 @@ class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
             await asyncio.sleep(1)
             async with asyncio.timeout(5):
                 candles = await self.ctx.history("1", days=0)
-            ready = datetime.combine(through.date(), REFERENCE_READY, IST)
+            ready = datetime.combine(through.date(), self.reference_ready, IST)
             return _first_historical_touch(candles, ready, through, levels), None
         except ValueError as exc:
             return None, str(exc)
@@ -240,10 +254,13 @@ class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
         opening = self._opening_close
         pairs = self.legs._pairs_by_strike
         if pairs:
-            opening_strike = min(pairs, key=lambda strike: (abs(strike - opening), strike))
+            excluded_strikes = {
+                min(pairs, key=lambda strike: (abs(strike - price), strike))
+                for price in (opening, self._regular_reference_close) if price is not None
+            }
             for reference in _activation_levels(opening):
                 strike = min(pairs, key=lambda price: (abs(price - reference), price))
-                if strike != opening_strike:
+                if strike not in excluded_strikes:
                     self._offset_strikes[reference] = strike
         if self._waiting_for_offset:
             self.legs._watch_pair({
@@ -273,8 +290,6 @@ class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
                 return
             cross_prices = self._cross_prices
         super()._signal(spot, received_ns, cross_prices)
-        if self._exit_reason == "Opposite cross of the 09:20 NIFTY spot reference":
-            self._exit_reason = "Opposite cross of the immediate ±100 NIFTY spot reference"
 
     def _pin_offset_pair(self, strike: float, reference: float) -> None:
         legs = self.legs
@@ -304,7 +319,7 @@ class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
             "Use the 09:15–09:20 NIFTY spot candle close to set thresholds 100 points above and below it",
             "Fix the trading reference at the first threshold touched, including on an opening gap",
             "Pin the nearest listed call and put pair for that level in the nearest expiry. Choose the lower strike on a tie",
-            "Trade only when the pinned strike differs from the 09:20 opening strategy's ATM strike",
+            "Require a strike distinct from the ATM strikes of the 09:16 reference and the 09:20 opening close",
             f"Evaluate crossings at {SPOT_TICK:g} points on either side of the activated reference",
         ]}
         return rules

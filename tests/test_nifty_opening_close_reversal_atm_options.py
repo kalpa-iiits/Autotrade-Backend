@@ -22,7 +22,7 @@ from tests.conftest import ACCOUNT, AUTH, runtime
 
 IST = ZoneInfo("Asia/Kolkata")
 START = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
-REFERENCE_READY = START + timedelta(minutes=5)
+REFERENCE_READY = START + timedelta(minutes=2)
 CUTOFF = START.replace(hour=15, minute=24)
 SYMBOL = "NSE:NIFTY50-INDEX"
 REFERENCE = 25_000.0
@@ -172,10 +172,12 @@ async def send_tick(strategy, ctx, at, price, *, received_ns=None):
 
 
 async def observe_opening_candle(strategy, ctx, *, omit_middle=False, start=START):
-    for second in range(0, 300):
+    ready = datetime.combine(start.date(), strategy.reference_ready, IST)
+    seconds_until_ready = int((ready - start).total_seconds())
+    for second in range(seconds_until_ready):
         if omit_middle and 90 <= second < 150:
             continue
-        price = {10: 25_030.0, 120: 24_970.0, 298: 25_010.0}.get(second, REFERENCE)
+        price = {10: 25_030.0, 90: 24_970.0, seconds_until_ready - 2: 25_010.0}.get(second, REFERENCE)
         await send_tick(strategy, ctx, start + timedelta(seconds=second), price)
         if second == 0:
             await asyncio.sleep(0)
@@ -214,7 +216,7 @@ def midday_recovery(monkeypatch):
 def test_midday_recovery_seeds_live_side_and_trades_only_a_later_cross(midday_recovery, first_tick_neutral):
     async def scenario():
         ctx, resumed_at, candles = midday_recovery
-        reference = candles[4].close
+        reference = candles[1].close
         strategy = NiftyOpeningCloseReversalATMOptions(NiftyOpeningCloseReversalATMOptions.Params(), ctx)
         await strategy.on_start()
         try:
@@ -242,13 +244,13 @@ def test_midday_recovery_seeds_live_side_and_trades_only_a_later_cross(midday_re
 def test_midday_recovery_requires_a_complete_ordered_window_for_today(midday_recovery, invalid_input):
     async def scenario():
         ctx, resumed_at, candles = midday_recovery
-        reference = candles[4].close
+        reference = candles[1].close
         if invalid_input == "missing":
-            del candles[2]
+            del candles[1]
         elif invalid_input == "duplicate":
-            candles.insert(2, candles[2])
+            candles.insert(1, candles[1])
         elif invalid_input == "out_of_order":
-            candles[2], candles[3] = candles[3], candles[2]
+            candles[0], candles[1] = candles[1], candles[0]
         else:
             ctx.opening_close_recovery_day -= timedelta(days=1)
         strategy = NiftyOpeningCloseReversalATMOptions(NiftyOpeningCloseReversalATMOptions.Params(), ctx)
@@ -290,14 +292,14 @@ def test_trails_each_spot_entry_in_memory_and_waits_for_the_opposite_cross():
             assert ctx.entry_limits[0].submit_before == CUTOFF
 
             for second, (spot, stop) in enumerate([
-                (25_011.0, None),       # Only 10.95 points above the entry.
-                (25_009.0, None),
-                (25_011.05, 25_010.05),
-                (25_013.05, 25_012.05),
-                (25_012.10, 25_012.05),  # A pullback cannot loosen the stop.
-                (25_018.05, 25_017.05),
-                (25_050.05, 25_017.05),  # The old fixed target is gone.
-                (25_017.10, 25_017.05),
+                (25_011.05, None),  # The previous first trigger no longer arms a stop.
+                (25_020.00, None),
+                (25_020.05, 25_000.05),
+                (25_013.05, 25_000.05),
+                (25_080.00, 25_000.05),
+                (25_080.05, 25_050.05),
+                (25_100.05, 25_050.05),
+                (25_050.10, 25_050.05),
             ], start=2):
                 await send_tick(strategy, ctx, at + timedelta(seconds=second), spot)
                 assert strategy._trailing_stop == stop
@@ -305,7 +307,7 @@ def test_trails_each_spot_entry_in_memory_and_waits_for_the_opposite_cross():
             assert all("stop" not in key for key in strategy.submission_recovery_state())
             assert ctx.strategy_state == {}
 
-            await send_tick(strategy, ctx, at + timedelta(seconds=10), 25_017.05)
+            await send_tick(strategy, ctx, at + timedelta(seconds=10), 25_050.05)
             assert ctx.position == 0
             assert strategy._trailing_stop is None
 
@@ -318,11 +320,11 @@ def test_trails_each_spot_entry_in_memory_and_waits_for_the_opposite_cross():
             await send_tick(strategy, ctx, at + timedelta(seconds=14), 24_999.95)
             assert ctx.orders[-1] == ("BUY", PE, LOT)
             assert strategy._trailing_stop is None
-            await send_tick(strategy, ctx, at + timedelta(seconds=15), 24_981.95)
-            assert strategy._trailing_stop == 24_982.95  # A jump can arm the final stage directly.
-            await send_tick(strategy, ctx, at + timedelta(seconds=16), 24_982.90)
+            await send_tick(strategy, ctx, at + timedelta(seconds=15), 24_919.95)
+            assert strategy._trailing_stop == 24_949.95  # A jump can arm the final stage directly.
+            await send_tick(strategy, ctx, at + timedelta(seconds=16), 24_949.90)
             assert ctx.position == LOT
-            await send_tick(strategy, ctx, at + timedelta(seconds=17), 24_982.95)
+            await send_tick(strategy, ctx, at + timedelta(seconds=17), 24_949.95)
             assert ctx.orders[-1] == ("SELL", PE, LOT)
             assert ctx.position == 0
             assert ctx.exit_reasons == ["NIFTY spot trailing stop"] * 2
@@ -504,12 +506,12 @@ def test_reversal_closes_and_waits_for_terminal_fill_before_new_entry(armed_stop
             at = REFERENCE_READY
             await send_tick(strategy, ctx, at, 25_000.05)
             if armed_stop:
-                await send_tick(strategy, ctx, at + timedelta(milliseconds=500), 25_011.05)
+                await send_tick(strategy, ctx, at + timedelta(milliseconds=500), 25_020.05)
             await send_tick(strategy, ctx, at + timedelta(seconds=1), 24_999.95)
             await send_tick(strategy, ctx, at + timedelta(seconds=2), 24_999.90)
             assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT)]
             assert ctx.exit_reasons == [
-                "NIFTY spot trailing stop" if armed_stop else "Opposite cross of the 09:20 NIFTY spot reference",
+                "NIFTY spot trailing stop" if armed_stop else "Opposite cross of the 09:16 NIFTY spot reference",
             ]
             assert ctx.order_pending and ctx.position == LOT
 
@@ -521,9 +523,10 @@ def test_reversal_closes_and_waits_for_terminal_fill_before_new_entry(armed_stop
             assert ctx.entry_limits[-1].dispatch_before_ns == ctx.flat_confirmed_ns + 50_000_000
 
             # The stop stages use the new side's crossing print during an asynchronous exit.
-            await send_tick(strategy, ctx, at + timedelta(seconds=4), 24_988.95)
+            await send_tick(strategy, ctx, at + timedelta(seconds=4), 24_919.95)
             assert ctx.position == LOT
-            await send_tick(strategy, ctx, at + timedelta(seconds=5), 24_989.95)
+            assert strategy._trailing_stop == 24_949.95
+            await send_tick(strategy, ctx, at + timedelta(seconds=5), 24_949.95)
             assert ctx.orders[-1] == ("SELL", PE, LOT)
             assert ctx.position == 0
         finally:
@@ -574,7 +577,7 @@ def test_cutoff_clock_flattens_even_without_a_new_tick_and_contains_partial_fill
         try:
             await observe_opening_candle(strategy, ctx, start=start)
             cutoff = start.replace(hour=15, minute=cutoff_minute)
-            at = start + timedelta(minutes=5)
+            at = datetime.combine(start.date(), strategy.reference_ready, IST)
             while at < cutoff - timedelta(seconds=1):
                 await send_tick(strategy, ctx, at, REFERENCE)
                 at += timedelta(seconds=4)

@@ -44,7 +44,7 @@ def session(overrides, *, day=DAY, reference=25_000.0, remaining=None):
     price = reference
     for minute in range(minutes):
         at = opened + minute * ONE_MINUTE
-        if minute >= 5 and remaining is not None:
+        if minute >= 2 and remaining is not None:
             price = remaining
         ohlc = overrides.get(at.time(), (price,) * 4)
         yield Candle(at.astimezone(timezone.utc), *ohlc)
@@ -64,42 +64,43 @@ def simulation(path="high_first"):
     return Simulation(deployment, SYMBOL, "1m", daily=[])
 
 
-def test_pdf_worked_example_and_last_minute_square_off():
+def test_stop_stages_reversal_and_last_minute_square_off():
     sim = simulation()
     bars = list(session({
-        time(9, 18): (25_000, 25_002, 24_930, 24_950),
-        time(9, 19): (24_950, 25_002, 24_930, 25_000),
-        time(9, 20): (25_000, 25_000.05, 25_000, 25_000.05),
-        time(9, 21): (25_012.50, 25_013.05, 25_012.10, 25_013.05),
-        time(9, 22): (25_013.05, 25_018.05, 25_013.05, 25_017.05),
-        time(9, 23): (25_017.05, 25_017.05, 24_999.95, 25_000.05),
+        time(9, 15): (25_000, 25_002, 24_930, 24_950),
+        time(9, 16): (24_950, 25_002, 24_930, 25_000),
+        time(9, 17): (25_000, 25_000.05, 25_000, 25_000.05),
+        time(9, 21): (25_019, 25_020.05, 25_001, 25_010),
+        time(9, 22): (25_010, 25_080.05, 25_010, 25_055),
+        time(9, 23): (25_055, 25_055, 24_999.95, 25_000.05),
         time(15, 29): (25_000.05, 25_005, 25_000, 25_005),
     }))
     bars.append(Candle(datetime.combine(DAY, SESSION_CLOSE, IST), *(25_099,) * 4))
     asyncio.run(sim.run(bars))
 
     assert [(t.direction, t.entry_price, t.exit_price, t.exit_reason) for t in sim.trades] == [
-        ("LONG", 25_000.05, 25_017.05, "TRADE_SL"),
+        ("LONG", 25_000.05, 25_050.05, "TRADE_SL"),
         ("SHORT", 24_999.95, 25_000.05, "REVERSE"),
         ("LONG", 25_000.05, 25_005, "EOD"),
     ]
-    assert sum(t.pnl for t in sim.trades) == pytest.approx(21.85)
+    assert sum(t.pnl for t in sim.trades) == pytest.approx(54.85)
+    assert sim.trades[0].entry_at == datetime.combine(DAY, time(9, 17), IST)
     assert sim.trades[-1].exit_at == datetime.combine(DAY, SESSION_CLOSE, IST)
     assert sim.position == 0
 
 
 @pytest.mark.parametrize("path, expected", [
-    ("high_first", [("LONG", 25_000.05, 25_017.05), ("SHORT", 24_999.95, 24_982.95)]),
-    ("low_first", [("SHORT", 24_999.95, 24_982.95), ("LONG", 25_000.05, 25_017.05)]),
+    ("high_first", [("LONG", 25_000.05, 25_050.05), ("SHORT", 24_999.95, 24_949.95)]),
+    ("low_first", [("SHORT", 24_999.95, 24_949.95), ("LONG", 25_000.05, 25_050.05)]),
 ])
 def test_ohlc_path_controls_intraminute_crossing_order(path, expected):
     sim = simulation(path)
-    candles = list(session({time(9, 20): (25_000, 25_060, 24_940, 25_000)}))
+    candles = list(session({time(9, 20): (25_000, 25_100, 24_900, 25_000)}))
     asyncio.run(sim.run(candles))
 
     assert [(t.direction, t.entry_price, t.exit_price) for t in sim.trades] == expected
     assert [t.exit_reason for t in sim.trades] == ["TRADE_SL", "TRADE_SL"]
-    assert [t.run_up for t in sim.trades] == pytest.approx([59.95, 59.95])
+    assert [t.run_up for t in sim.trades] == pytest.approx([99.95, 99.95])
     assert sim.position == 0
 
 
@@ -107,7 +108,7 @@ def test_cross_and_stop_gaps_fill_at_the_observed_minute_open():
     sim = simulation()
     candles = list(session({
         time(9, 20): (24_980, 24_990, 24_980, 24_985),
-        time(9, 21): (24_920, 24_950, 24_915, 24_950),
+        time(9, 21): (24_895, 24_950, 24_890, 24_950),
         time(9, 22): (24_950, 25_000, 24_950, 25_000),
         time(9, 23): (25_030, 25_035, 25_020, 25_030),
         time(9, 24): (25_050, 25_052, 25_048, 25_050),
@@ -116,7 +117,7 @@ def test_cross_and_stop_gaps_fill_at_the_observed_minute_open():
     asyncio.run(sim.run(candles))
 
     assert [(t.direction, t.entry_price, t.exit_price, t.exit_reason) for t in sim.trades] == [
-        ("SHORT", 24_980, 24_963, "TRADE_SL"),
+        ("SHORT", 24_980, 24_930, "TRADE_SL"),
         ("LONG", 25_030, 24_980, "TRADE_SL"),
         ("SHORT", 24_980, 24_990, "EOD"),
     ]
@@ -127,15 +128,14 @@ def test_stop_advances_on_exact_trigger_ticks_and_never_loosens(entry, side):
     def advance(move, stop=None):
         return opening_close_trailing_stop(entry, side, round(entry + side * move, 2), stop)
 
-    assert advance(10.95) is None
-    first = advance(11)
-    assert first == round(entry + side * 10, 2)
-    second = advance(13, first)
-    assert second == round(entry + side * 12, 2)
-    highest = advance(18, second)
-    assert highest == round(entry + side * 17, 2)
-    assert advance(50) == highest
-    assert advance(12.5, highest) == highest
+    assert advance(19.95) is None
+    breakeven = advance(20)
+    assert breakeven == entry
+    assert advance(79.95, breakeven) == breakeven
+    highest = advance(80, breakeven)
+    assert highest == round(entry + side * 50, 2)
+    assert advance(100) == highest
+    assert advance(30, highest) == highest
 
 
 def test_incomplete_sessions_are_skipped_and_each_day_has_a_fresh_reference():
@@ -159,7 +159,7 @@ def test_replay_hook_without_a_complete_opening_candle_never_opens():
         sim = simulation()
         replay = OpeningCloseReversalReplay(BacktestContext(sim))
         bars = list(session({time(9, 20): (25_100,) * 4}))
-        bars.pop(3)
+        bars.pop(1)
         for candle in bars:
             await replay.on_backtest_candle(candle)
         return sim
@@ -172,7 +172,7 @@ def test_replay_hook_without_a_complete_opening_candle_never_opens():
 def test_deployment_report_uses_gross_pnl_and_annual_realized_drawdown():
     deployment = next(dep for dep in DEPLOYMENTS if dep.key == "nifty-opening-close-reversal-atm-options")
     next_year = date(2027, 1, 4)
-    opening_cross = {time(9, 20): (25_050,) * 4}
+    opening_cross = {time(9, 17): (25_050,) * 4}
     bars = [
         *session(opening_cross, day=DAY, remaining=25_001),
         *session(opening_cross, day=next_year, remaining=25_001),
