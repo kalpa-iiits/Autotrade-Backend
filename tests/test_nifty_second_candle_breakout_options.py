@@ -959,7 +959,6 @@ def test_tp440_wins_only_when_the_current_stop_is_unreachable():
 
     assert [(side, price, opened.strftime("%H:%M")) for side, price, opened, _ in ctx.entries] == [
         ("BUY", 110, "09:17"),
-        ("BUY", 550, "09:18"),
     ]
     assert ctx.exits[0][0] == 550
     assert ctx.exits[0][2].lower() in ("target", "tp")
@@ -1091,7 +1090,7 @@ def test_entry_candle_can_activate_ratchet_and_hit_trailing_stop(
     replay(strategy, *reference_minutes(), entry_candle)
 
     assert ctx.entries[0][:2] == (side, entry)
-    assert ctx.entries[1][:2] == (side, exit_price)
+    assert len(ctx.entries) == 1
     assert ctx.exits[0][:2] == (exit_price, at("09:17"))
     assert ctx.exits[0][2].lower() == "trailing sl"
 
@@ -1178,23 +1177,37 @@ def test_older_adverse_gap_exits_at_the_open_beyond_initial_stop():
     assert ctx.exits[0][2].lower() == "initial sl"
 
 
-def test_replay_can_reenter_repeatedly_on_the_same_outside_segment():
+def test_replay_waits_for_an_inside_price_after_the_50_point_stop():
     strategy, ctx = make_replay()
     replay(
         strategy, *reference_minutes(),
         candle("09:17", 100, 190, 99, 147),
+        candle("09:18", 145, 148, 110, 120),  # Boundary touch alone does not re-arm.
+    )
+
+    assert [event[:3] for event in ctx.entries] == [("BUY", 110, at("09:17"))]
+    assert ctx.exits == [(160, at("09:17"), "trailing SL")]
+    assert ctx.position == 0
+
+    replay(strategy, candle("09:19", 122, 125, 105, 123))
+    assert ctx.entries[1][:3] == ("BUY", 110, at("09:19"))
+
+
+def test_replay_can_enter_the_opposite_side_in_the_exit_minute_after_crossing_the_range():
+    strategy, ctx = make_replay()
+    replay(
+        strategy, *reference_minutes(),
+        candle("09:17", 100, 113, 99, 111),
+        candle("09:18", 195, 200, 90, 100),
     )
 
     assert [event[:3] for event in ctx.entries] == [
-        ("BUY", level, at("09:17")) for level in (110, 160, 155, 150)
+        ("BUY", 110, at("09:17")), ("SELL", 95, at("09:18")),
     ]
-    assert [(price, reason) for price, _, reason in ctx.exits] == [
-        (160, "trailing SL"), (155, "initial SL"), (150, "initial SL"),
-    ]
-    assert ctx.position == 65
+    assert ctx.exits[0] == (160, at("09:18"), "trailing SL")
 
 
-def test_replay_reenters_after_adverse_gap_using_the_open_for_the_new_side():
+def test_replay_does_not_treat_an_adverse_gap_as_a_return_inside():
     strategy, ctx = make_replay()
     replay(
         strategy, *reference_minutes(),
@@ -1202,9 +1215,7 @@ def test_replay_reenters_after_adverse_gap_using_the_open_for_the_new_side():
         candle("09:18", 90, 92, 89, 91),
     )
 
-    assert [(side, price) for side, price, *_ in ctx.entries] == [
-        ("BUY", 110), ("SELL", 90),
-    ]
+    assert [(side, price) for side, price, *_ in ctx.entries] == [("BUY", 110)]
     assert ctx.exits == [(90, at("09:18"), "initial SL")]
 
 
@@ -1250,7 +1261,7 @@ def test_rules_and_deployment_describe_exact_option_execution():
     assert "440" in text and "breakeven" not in text
     assert "80 favorable" in text and "lock 50" in text
     assert "missing" in text and "duplicate" in text and "invalid" in text
-    assert "outside the range" in text and "exit minute" in text
+    assert "strictly inside the range" in text and "fresh breakout" in text and "exit minute" in text
     assert "above the fixed high" in text and "below the fixed low" in text
 
     deployment = next(
@@ -1630,35 +1641,43 @@ def test_reference_retry_uses_latest_outside_price_instead_of_a_buffered_cross()
     assert ctx.position == -65
 
 
-def test_live_exit_minute_inside_close_allows_next_minute_gap_entry():
+def test_live_requires_a_new_inside_tick_after_an_exit_recovered_from_history():
     strategy, ctx = make_live()
     prime_live_trade(strategy, ctx, minute="09:59")
     strategy._entry_filled_minute = at("09:59")
     ctx.history_candles = [candle("10:00", 111, 114, 90, 106)]
 
     asyncio.run(strategy.on_tick(Tick(ctx.symbol, 112.0, at("10:01"))))
-
     assert len(ctx.exit_calls) == 1
     assert strategy._last_exit_minute == at("10:00")
+    assert live_entry(ctx) is None
+
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 107.0, at("10:01").replace(second=1))))
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 112.0, at("10:01").replace(second=2))))
     assert live_entry(ctx) == ("BUY", 112.0)
     assert strategy._entry_minute == at("10:01")
 
 
-def test_live_can_reenter_same_side_in_exit_minute_without_an_inside_print():
+def test_live_profit_lock_waits_for_a_fresh_breakout_even_in_the_same_minute():
     strategy, ctx = make_live()
     prime_live_trade(strategy, ctx, minute="09:59")
     strategy._last_completed_minute = at("09:59")
+    minute = at("10:00")
 
-    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 190.0, at("10:00").replace(second=10))))
-    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 159.0, at("10:00").replace(second=20))))
-
+    for price, second in ((190.0, 10), (159.0, 20), (170.0, 21), (110.0, 22), (112.0, 23)):
+        asyncio.run(strategy.on_tick(Tick(ctx.symbol, price, minute.replace(second=second))))
     assert len(ctx.exit_calls) == 1
-    assert live_entry(ctx) == ("BUY", 159.0)
-    assert ctx.position == 65
-    assert strategy._entry_minute == strategy._last_exit_minute == at("10:00")
+    assert live_entry(ctx) is None
+    assert ctx.position == 0
+    assert strategy._awaiting_inside
+
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 107.0, minute.replace(second=24))))
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 113.0, minute.replace(second=25))))
+    assert live_entry(ctx) == ("BUY", 113.0)
+    assert strategy._entry_minute == strategy._last_exit_minute == minute
 
 
-def test_live_waits_for_flat_confirmation_and_then_reenters_inside_the_same_minute():
+def test_live_waits_for_flat_and_for_a_fresh_breakout_before_reentering():
     class PendingExitCtx(LiveStrategyCtx):
         async def exit(self, reason=None, product=None):
             self.exit_calls.append((reason, product))
@@ -1667,19 +1686,36 @@ def test_live_waits_for_flat_confirmation_and_then_reenters_inside_the_same_minu
     strategy, ctx = make_live(PendingExitCtx())
     prime_live_trade(strategy, ctx, minute="09:59")
     strategy._last_completed_minute = at("09:59")
+    minute = at("10:00")
 
-    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 190.0, at("10:00").replace(second=10))))
-    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 159.0, at("10:00").replace(second=20))))
-    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 157.0, at("10:00").replace(second=21))))
+    for price, second in ((190.0, 10), (159.0, 20), (108.0, 21), (157.0, 22)):
+        asyncio.run(strategy.on_tick(Tick(ctx.symbol, price, minute.replace(second=second))))
     assert ctx.buy_calls == []
     assert len(ctx.exit_calls) == 1
 
     ctx.position = 0
     ctx.order_pending = False
-    asyncio.run(strategy.on_clock(at("10:00").replace(second=22)))
-    asyncio.run(strategy.on_clock(at("10:00").replace(second=23)))
+    asyncio.run(strategy.on_clock(minute.replace(second=23)))
+    assert ctx.buy_calls == []
+
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 108.0, minute.replace(second=24))))
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 112.0, minute.replace(second=25))))
+    asyncio.run(strategy.on_clock(minute.replace(second=26)))
     assert len(ctx.buy_calls) == 1
-    assert live_entry(ctx) == ("BUY", 157.0)
+    assert live_entry(ctx) == ("BUY", 112.0)
+
+
+def test_reentry_gate_stays_closed_after_restoring_a_flat_checkpoint():
+    strategy, ctx = make_live()
+    strategy.day = DAY
+    strategy.reference_high, strategy.reference_low = 110.0, 95.0
+    strategy._awaiting_inside = True
+    strategy._last_exit_minute = at("10:00")
+    ctx.strategy_state = strategy._checkpoint()
+    resumed, _ = make_live(ctx)
+    asyncio.run(resumed.on_tick(Tick(ctx.symbol, 120.0, at("10:01"))))
+    assert ctx.buy_calls == []
+    assert resumed._awaiting_inside
 
 
 def test_completed_live_trail_ratchets_monotonically_without_broker_calls():

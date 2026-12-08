@@ -443,7 +443,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
     checkpoint_version = 9
     name = "nifty_second_candle_breakout_options"
     description = (
-        "NIFTY 09:16 one-minute range breakout with intraminute re-entry outside the range, "
+        "NIFTY 09:16 one-minute range breakout with intraminute re-entry on a fresh breakout, "
         "SL5, a +50 stop at +80, and TP440, executed with "
         "0.50-delta long options."
     )
@@ -510,8 +510,8 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 "If that post-open stop is unreachable but TP is reachable, exit at TP before "
                 "traversing the remaining OHLC path",
                 "A profit-lock stop can activate and exit within the current minute",
-                "After confirmation that the previous option position is flat, enter again whenever spot is outside the range",
-                "A new entry is allowed in the exit minute",
+                "After an exit, wait for a spot price strictly inside the range before re-entering on a fresh breakout",
+                "The return inside and fresh breakout may occur in the exit minute",
                 "No new entry during 15:29; Strategy Tester exits at its close",
                 "Live CloudTrader submits the time exit at 15:29:45 so it remains executable",
             ]},
@@ -537,6 +537,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self._entry_on_tick = False
         self._entry_filled_minute: datetime | None = None
         self._last_exit_minute: datetime | None = None
+        self._awaiting_inside = False
         self._exit_sent_at: datetime | None = None
         self._exit_reason: str | None = None
         self._cancel_only = False
@@ -696,6 +697,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             "last_exit_minute": (
                 self._last_exit_minute.isoformat() if self._last_exit_minute else None
             ),
+            "awaiting_inside": self._awaiting_inside,
             "exit_sent_at": self._exit_sent_at.isoformat() if self._exit_sent_at else None,
             "exit_reason": self._exit_reason,
             "cancel_only": self._cancel_only,
@@ -778,6 +780,9 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 state.get("entry_filled_minute")
             )
             last_exit_minute = self._optional_datetime(state.get("last_exit_minute"))
+            awaiting_inside = state.get("awaiting_inside", last_exit_minute is not None)
+            if type(awaiting_inside) is not bool:
+                return False
             exit_sent_at = self._optional_datetime(state.get("exit_sent_at"))
             exit_reason = state.get("exit_reason") or None
             cancel_only = bool(state.get("cancel_only", False))
@@ -841,6 +846,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self._entry_on_tick = entry_on_tick
         self._entry_filled_minute = entry_filled_minute
         self._last_exit_minute = last_exit_minute
+        self._awaiting_inside = awaiting_inside
         self._exit_sent_at = exit_sent_at
         self._exit_reason = exit_reason
         self._cancel_only = cancel_only
@@ -1046,6 +1052,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self._reference_checked = False
         self._reference_invalid = False
         self._last_exit_minute = None
+        self._awaiting_inside = False
         self._observed_minute = None
         self._last_tick_at = None
         self._observed_price = None
@@ -1299,6 +1306,11 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         ):
             return
         direction = self._outside_side(price, self.reference_high, self.reference_low)
+        if self._awaiting_inside:
+            if self.reference_low < price < self.reference_high:
+                self._awaiting_inside = False
+                await self._save_checkpoint()
+            return
         if not direction:
             return
 
@@ -1332,6 +1344,10 @@ class NiftySecondCandleBreakoutOptions(Strategy):
     @staticmethod
     def _outside_side(price: float, high: float, low: float) -> int:
         return int(price > high) - int(price < low)
+
+    @property
+    def entry_armed(self) -> bool:
+        return self.reference_high is not None and self.reference_low is not None and not self._awaiting_inside
 
     def _install_trade(self, direction: int, entry: float, minute: datetime) -> None:
         self._direction = direction
@@ -1375,6 +1391,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
     ) -> None:
         if not self.ctx.position and not self._entry_pending_direction and not self._cancel_only:
             return
+        self._awaiting_inside = True
         # Latch in memory before broker work. For this latency-first strategy the cancel/exit is
         # dispatched before checkpoint I/O; the runner independently persists the exact client-id
         # intent, while the coalescing checkpoint writer follows in the background.
@@ -1519,6 +1536,18 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             if end < low <= start:
                 return _Breakout(-1, low, "boundary", (low,) + path[index:])
         return None
+
+    @staticmethod
+    def _path_after_inside(path: tuple[float, ...], high: float, low: float) -> tuple[float, ...]:
+        if low < path[0] < high:
+            return path
+        for index, (start, end) in enumerate(zip(path, path[1:]), start=1):
+            if low < end < high:
+                return path[index:]
+            if min(start, end) < high and max(start, end) > low:
+                # The modeled segment crosses the interior before reaching the other edge.
+                return ((low + high) / 2,) + path[index:]
+        return ()
 
     @staticmethod
     def _path_after_level(path: tuple[float, ...], level: float, direction: int) -> tuple[float, ...]:
@@ -1678,12 +1707,18 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 self.ctx.mark(outcome.price, start)
                 await self.ctx.exit_at(outcome.price, start, outcome.reason)
                 self._last_exit_minute = start
+                self._awaiting_inside = True
                 self._clear_trade()
                 path = outcome.remaining_path
                 older_position = False
                 continue
             if start.time() == FINAL_MINUTE:
                 break
+            if self._awaiting_inside:
+                path = self._path_after_inside(path, self.reference_high, self.reference_low)
+                if not path:
+                    break
+                self._awaiting_inside = False
             breakout = self._first_outside_breakout(path, self.reference_high, self.reference_low)
             if breakout is None:
                 break

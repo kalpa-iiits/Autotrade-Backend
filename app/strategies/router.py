@@ -483,6 +483,7 @@ async def second_candle_bbo(
     reference_high = getattr(strategy, "reference_high", None)
     reference_low = getattr(strategy, "reference_low", None)
     reference_ready = reference_high is not None and reference_low is not None
+    entry_armed = getattr(strategy, "entry_armed", reference_ready)
     service = runner.service(row.account_id)
     broker = service.broker if service is not None else None
     legs: dict[str, dict | None] = {"CE": None, "PE": None}
@@ -514,8 +515,8 @@ async def second_candle_bbo(
         "session_day": getattr(strategy, "day", None),
         "reference_high": reference_high,
         "reference_low": reference_low,
-        "long_armed": reference_ready if strategy is not None else None,
-        "short_armed": reference_ready if strategy is not None else None,
+        "long_armed": entry_armed if strategy is not None else None,
+        "short_armed": entry_armed if strategy is not None else None,
         "last_price": live.last_price if live is not None else None,
         "position": live.position if live is not None else None,
         "order_pending": bool(live.pending_order_ids or live.unknown_submission_ids) if live is not None else None,
