@@ -338,7 +338,8 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
     backtest_note = (
         f"Strategy Tester reports NIFTY spot points x quantity. It exits at the first 1-minute "
         f"open from {SQUARE_OFF:%H:%M} IST, or the last complete candle close if no cutoff "
-        "price is available. It does not simulate historical ATM-option fills."
+        "price is available. Historical OHLC replay models at most one reversal per candle "
+        "because candle data lacks intrabar tick order. It does not simulate historical ATM-option fills."
     )
 
     class Params(BaseModel):
@@ -365,7 +366,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 "LONG boundary = immediately previous candle low - 0.25 points",
                 "SHORT boundary = immediately previous candle high + 0.25 points",
                 "Equality is a hit; a gap is detected from the first live tick of the candle",
-                "At most one reversal per candle; there is no cooldown or daily signal cap",
+                "Live ticks can trigger multiple reversals against the same completed candle",
             ]},
             {"kind": "entry_long", "title": "LONG buys the ATM call", "conditions": [
                 "Choose the nearest unexpired listed expiry, including same-day expiry",
@@ -819,19 +820,20 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             return
         if isinstance(self.ctx, ATMOptionLegs):
             self.ctx.schedule_preselection(float(tick.price), now.date())
-            await self._drive_execution(now, advance_recovery=False)
 
-        await self._observe_live_tick(tick, now, late_start)
-        if self._recovery_reason is not None:
-            # Apply any new reversal from this tick before reopening a recovered position.
-            await self._drive_execution(now)
-            if self._recovery_reason is None:
-                await self._save_checkpoint()
+        # A close can settle between ticks. Apply this tick's signal before opening its replacement.
+        reversed_direction = await self._observe_live_tick(tick, now, late_start)
+        recovering = self._recovery_reason is not None
+        await self._drive_execution(now, trace_started=reversed_direction)
+        if reversed_direction or (recovering and self._recovery_reason is None):
+            await self._save_checkpoint()
+        if reversed_direction:
+            await asyncio.sleep(0)
 
-    async def _observe_live_tick(self, tick: Tick, now: datetime, late_start: bool) -> None:
+    async def _observe_live_tick(self, tick: Tick, now: datetime, late_start: bool) -> bool:
         if self._halted or self._finished:
             await self._save_checkpoint()
-            return
+            return False
 
         bar_start = self._bar_start(now)
         if self._current_bar is None:
@@ -839,17 +841,17 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 self._halt("the complete 09:15 reference candle was not observed")
                 await self._drive_execution(now)
                 await self._save_checkpoint()
-                return
+                return False
             self._current_bar = _LiveBar.from_tick(bar_start, tick.price)
             self._last_tick_at = now
             if late_start:
                 self._late_entry_at = now
                 await self._enter_initial_long(now)
-            return
+            return False
 
         last_tick = self._last_tick_at
         if bar_start < self._current_bar.start or (last_tick is not None and now < last_tick):
-            return
+            return False
         if (
             self._bar_duration > ONE_MINUTE and last_tick is not None
             and now - last_tick > ONE_MINUTE
@@ -858,7 +860,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             self._halt("a full minute of NIFTY ticks is missing from the candle")
             await self._drive_execution(now)
             await self._save_checkpoint()
-            return
+            return False
 
         if bar_start > self._current_bar.start:
             previous_start = self._current_bar.start
@@ -872,7 +874,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 self._halt("a complete NIFTY candle was not observed")
                 await self._drive_execution(now)
                 await self._save_checkpoint()
-                return
+                return False
             # A candle joined mid-bar cannot supply the next complete reference.
             if self._late_entry_at is None or self._late_entry_at - previous_start <= OPEN_EDGE:
                 self._previous_bar = self._current_bar
@@ -883,16 +885,14 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 if previous_start.time() != MARKET_OPEN:
                     self._halt("the initial entry at the second candle open was missed")
                     await self._save_checkpoint()
-                    return
+                    return False
                 await self._enter_initial_long(now)
         else:
             self._current_bar.add(tick.price)
             self._last_tick_at = now
 
         if not self._session_started or self._previous_bar is None:
-            return
-        if self._last_reversal_bar == bar_start:
-            return
+            return False
 
         trigger: float | None = None
         next_direction = 0
@@ -905,7 +905,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             if float(tick.price) >= trigger:
                 next_direction = 1
         if not next_direction:
-            return
+            return False
 
         self.logical_direction = next_direction
         self._target_direction = next_direction
@@ -919,9 +919,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             f"NIFTY reversal to {'LONG' if next_direction > 0 else 'SHORT'} at "
             f"{tick.price:.2f}; previous-candle trigger {trigger:.2f}"
         )
-        await self._drive_execution(now, trace_started=True)
-        await self._save_checkpoint()
-        await asyncio.sleep(0)
+        return True
 
     async def _enter_initial_long(self, now: datetime) -> None:
         self.logical_direction = 1
@@ -1008,7 +1006,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         return True
 
     async def _drive_execution(
-        self, now: datetime, *, trace_started: bool = False, advance_recovery: bool = True,
+        self, now: datetime, *, trace_started: bool = False,
     ) -> None:
         """Advance close -> confirmed flat -> reselect ATM -> open, never concurrently."""
         if not isinstance(self.ctx, ATMOptionLegs):
@@ -1022,7 +1020,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             ):
                 self._begin_execution_recovery("old option close timed out; syncing and retrying")
             if self._recovery_reason is not None:
-                if not advance_recovery or not await self._recover_execution(now, self._recovery_reason):
+                if not await self._recover_execution(now, self._recovery_reason):
                     return
                 trace_started = False
 
@@ -1059,13 +1057,16 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                     self._last_action_at = None
                     continue  # flatten any fills that raced the cutoff cancellation
                 if (
-                    actual == requested == self._target_direction
+                    actual == requested
                     and self.ctx.expected_quantity is not None
                     and self.ctx.positions == {self.ctx.held: self.ctx.expected_quantity}
                 ):
-                    self._transition_started_at = None
                     self._last_action_at = None
-                    return
+                    if actual == self._target_direction:
+                        self._transition_started_at = None
+                        return
+                    self._transition_started_at = now
+                    continue
                 self._begin_execution_recovery(
                     "ATM entry did not fill the requested quantity; syncing and closing residuals",
                     skip_entry=self._target_direction == requested,

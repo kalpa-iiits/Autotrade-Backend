@@ -891,7 +891,7 @@ def test_failed_entry_recovers_and_waits_for_next_signal(failure):
     asyncio.run(scenario())
 
 
-def test_a_reversed_state_cannot_reverse_again_inside_the_same_minute():
+def test_multiple_live_reversals_use_the_same_completed_candle():
     async def scenario():
         ctx = LiveOptionContext()
         strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, 60)
@@ -902,16 +902,41 @@ def test_a_reversed_state_cannot_reverse_again_inside_the_same_minute():
         await send_tick(strategy, ctx, 24_989.75, start + timedelta(minutes=1, seconds=10))
         await strategy.on_clock(start + timedelta(minutes=1, seconds=11))
 
-        # This crosses the old high + 0.25, but the 09:16 candle already reversed.
-        await send_tick(strategy, ctx, 25_020, start + timedelta(minutes=1, seconds=40))
-        await strategy.on_clock(start + timedelta(minutes=1, seconds=41))
+        await send_tick(strategy, ctx, 25_010.20, start + timedelta(minutes=1, seconds=20))
+        assert len(ctx.orders) == 3
+        await send_tick(strategy, ctx, 25_010.25, start + timedelta(minutes=1, seconds=30))
+        await send_tick(strategy, ctx, 24_989.75, start + timedelta(minutes=1, seconds=40))
+        await send_tick(strategy, ctx, 24_989.70, start + timedelta(minutes=1, seconds=41))
         await strategy.on_stop()
         return ctx
 
     ctx = asyncio.run(scenario())
     assert [(o["side"], o["symbol"][-2:]) for o in ctx.orders] == [
         ("BUY", "CE"), ("SELL", "CE"), ("BUY", "PE"),
+        ("SELL", "PE"), ("BUY", "CE"), ("SELL", "CE"), ("BUY", "PE"),
     ]
+
+
+def test_opposite_crossing_on_close_fill_tick_supersedes_the_unsubmitted_entry():
+    async def scenario():
+        ctx = LiveOptionContext(defer_closes=True)
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, 60)
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await strategy.on_start()
+        await seed_0915_candle(strategy, ctx, start)
+        entry_at = start + timedelta(minutes=1)
+        await send_tick(strategy, ctx, 25_000, entry_at)
+        await send_tick(strategy, ctx, 24_989.75, entry_at + timedelta(seconds=10))
+        assert ctx.order_pending
+
+        ctx.complete_pending_close()
+        await send_tick(strategy, ctx, 25_010.25, entry_at + timedelta(seconds=11))
+        await strategy.on_stop()
+        assert [(o["side"], o["symbol"][-2:]) for o in ctx.orders] == [
+            ("BUY", "CE"), ("SELL", "CE"), ("BUY", "CE"),
+        ]
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(("timeframe", "entry_hour", "entry_minute"), [
@@ -945,7 +970,7 @@ def test_live_entry_waits_for_complete_session_anchored_reference(timeframe, ent
     assert ctx.entry_fill_at == datetime(2026, 12, 3, entry_hour, entry_minute, tzinfo=IST)
 
 
-def test_live_five_minute_reversal_uses_full_prior_bar_and_reverses_only_once():
+def test_live_five_minute_reversals_use_the_full_prior_bar():
     async def scenario():
         ctx = LiveOptionContext()
         strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, TIMEFRAMES["5m"])
@@ -970,18 +995,20 @@ def test_live_five_minute_reversal_uses_full_prior_bar_and_reverses_only_once():
             minute_start = entry_at + timedelta(minutes=minute)
             await send_tick(strategy, ctx, 25_030, minute_start)
             await send_tick(strategy, ctx, 25_030, minute_start + timedelta(seconds=59))
-        assert ctx.held_symbol.endswith("PE")  # crossing the reference high in a later 1m slice
+        assert ctx.held_symbol.endswith("CE")  # crossing the reference high in a later 1m slice
 
         third_bar = entry_at + timedelta(minutes=5)
         await send_tick(strategy, ctx, 25_030, third_bar)
-        assert ctx.held_symbol.endswith("PE")
-        await send_tick(strategy, ctx, 25_030.25, third_bar + timedelta(seconds=1))
+        await send_tick(strategy, ctx, 24_979.55, third_bar + timedelta(seconds=1))
+        assert ctx.held_symbol.endswith("CE")  # 0.05 above the new low minus 0.25
+        await send_tick(strategy, ctx, 24_979.50, third_bar + timedelta(seconds=2))
         await strategy.on_stop()
         return ctx
 
     ctx = asyncio.run(scenario())
     assert [(o["side"], o["symbol"][-2:]) for o in ctx.orders] == [
         ("BUY", "CE"), ("SELL", "CE"), ("BUY", "PE"), ("SELL", "PE"), ("BUY", "CE"),
+        ("SELL", "CE"), ("BUY", "PE"),
     ]
 
 
@@ -1089,7 +1116,7 @@ def test_backtest_uses_exact_buffered_touch_gap_fill_and_1515_open():
     simulation = run_backtest([
         candle(start, 25_000, 25_010, 24_990, 25_000),
         # Long at 25,000; equality at previous low - 0.25 reverses at 24,989.75.
-        # This candle also crosses the old high + 0.25, but may reverse only once.
+        # Both boundaries are crossed, but OHLC does not reveal the intrabar tick order.
         candle(start + timedelta(minutes=1), 25_000, 25_020, 24_989.75, 25_005),
         # The short boundary is 25,020.25; this adverse gap fills at the 25,030 open.
         candle(start + timedelta(minutes=2), 25_030, 25_035, 25_000, 25_020),
