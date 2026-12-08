@@ -9,6 +9,7 @@ import pytest
 from app.brokers.base import Candle, OptionContract
 from app.strategies.base import Tick
 from app.strategies.backtest import Simulation
+from app.strategies.builtin import nifty_adaptive_premium_reset_13l as adaptive_13l
 from app.strategies.builtin.nifty_adaptive_premium_reset_13l import (
     NiftyAdaptivePremiumReset13LStrategy,
     StrictHundredStrikeWeeklyOptionLegs,
@@ -673,21 +674,46 @@ def test_13l_stale_same_symbol_durable_stop_cannot_widen_order_bound_stop():
     assert asyncio.run(scenario()) == (24_975.0, 1, False)
 
 
-def test_13l_safe_restart_warms_contracts_and_stream_subscriptions_in_background():
+def test_13l_safe_restart_warms_contracts_and_stream_subscriptions_in_background(monkeypatch):
+    class SessionDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return LIVE_AT.astimezone(tz)
+
+    monkeypatch.setattr(adaptive_13l, "datetime", SessionDateTime)
+
     async def scenario():
-        ctx = Live13LContext(
+        contracts_started = asyncio.Event()
+        release_contracts = asyncio.Event()
+        subscriptions_ready = asyncio.Event()
+
+        class BackgroundWarmupContext(Live13LContext):
+            async def option_contracts(self):
+                contracts_started.set()
+                await release_contracts.wait()
+                return await super().option_contracts()
+
+            async def preselect_option_symbols(self, symbols):
+                await super().preselect_option_symbols(symbols)
+                subscriptions_ready.set()
+
+        ctx = BackgroundWarmupContext(
             {CE: 65, PE: -65, PUT_HEDGE: 65}, state=strategy_state(),
         )
         strategy = live_strategy(ctx)
-        await strategy.on_start()
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-        selected = set(ctx.preselected)
-        await strategy.on_stop()
-        return selected
+        try:
+            await asyncio.wait_for(strategy.on_start(), timeout=1)
+            await asyncio.wait_for(contracts_started.wait(), timeout=1)
+            assert ctx.preselected == set()
 
-    selected = asyncio.run(scenario())
-    assert {CE, PE, PUT_HEDGE, CALL_HEDGE}.issubset(selected)
+            release_contracts.set()
+            await asyncio.wait_for(subscriptions_ready.wait(), timeout=1)
+            assert {CE, PE, PUT_HEDGE, CALL_HEDGE}.issubset(ctx.preselected)
+        finally:
+            release_contracts.set()
+            await strategy.on_stop()
+
+    asyncio.run(scenario())
 
 
 def test_13l_exhausted_same_day_contract_cache_refreshes_newly_listed_week():
