@@ -27,8 +27,6 @@ from app.strategies.base import OptionEntryLimits, Strategy, Tick, before_market
 
 IST = ZoneInfo("Asia/Kolkata")
 log = logging.getLogger(__name__)
-REFERENCE_MINUTE = time(9, 16)
-ENTRIES_FROM = time(9, 17)
 STOP_LOCK_TRIGGER = 80
 STOP_LOCK_POINTS = 50
 SECOND_LOCK_TRIGGER = 190
@@ -444,6 +442,8 @@ class _PathExit:
 class NiftySecondCandleBreakoutOptions(Strategy):
     checkpoint_version = 10
     name = "nifty_second_candle_breakout_options"
+    reference_minute = time(9, 16)
+    entries_from = time(9, 17)
     description = (
         "NIFTY 09:16 one-minute range breakout with intraminute re-entry on a fresh breakout, "
         "SL5, a +50 stop at +80, a +120 stop at +190, and TP440, executed with "
@@ -475,11 +475,11 @@ class NiftySecondCandleBreakoutOptions(Strategy):
     @classmethod
     def rules(cls, p: "NiftySecondCandleBreakoutOptions.Params") -> list[dict]:
         return [
-            {"kind": "filter", "title": "Freeze the second candle", "conditions": [
-                "Use the completed 09:16 IST one-minute NIFTY spot candle",
+            {"kind": "filter", "title": "Freeze the reference candle", "conditions": [
+                f"Use the completed {cls.reference_minute:%H:%M} IST one-minute NIFTY spot candle",
                 "A missing, duplicate, or invalid reference candle disables that session",
                 "Freeze its high and low for the whole session",
-                "Entries are allowed from 09:17 through 15:09; only one position may be open",
+                f"Entries are allowed from {cls.entries_from:%H:%M} through 15:09; only one position may be open",
             ]},
             {"kind": "entry_long", "title": "Buy a 0.50-delta call (CE)", "conditions": [
                 "While flat, buy when the latest NIFTY spot tick is above the fixed high",
@@ -609,7 +609,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         if restored and stored_checkpoint and stored_checkpoint.get("version") == PREVIOUS_CHECKPOINT_VERSION:
             self._queue_checkpoint()
         now = datetime.now(IST)
-        if self.day == now.date() and ENTRIES_FROM <= now.time() < TRADING_CUTOFF and (
+        if self.day == now.date() and self.entries_from <= now.time() < TRADING_CUTOFF and (
             self.reference_high is not None and self.reference_low is not None
         ) and isinstance(self.ctx, HalfDeltaOptionLegs):
             # A recovered range can prepare both legs even if its last candle disarmed it.
@@ -1100,10 +1100,10 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         if not isinstance(self.ctx, HalfDeltaOptionLegs):
             return
         indian_time = now.time()
-        if REFERENCE_MINUTE <= indian_time < TRADING_CUTOFF:
+        if self.reference_minute <= indian_time < TRADING_CUTOFF:
             self.ctx.warm_option_contracts()
-        if REFERENCE_MINUTE <= indian_time < TRADING_CUTOFF and not self._cancel_only and (
-            indian_time < ENTRIES_FROM or self.reference_high is not None or self.ctx.option_warmup_started
+        if self.reference_minute <= indian_time < TRADING_CUTOFF and not self._cancel_only and (
+            indian_time < self.entries_from or self.reference_high is not None or self.ctx.option_warmup_started
         ):
             self.ctx.warm_option_snapshot()
 
@@ -1158,7 +1158,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             return
         if now.time() >= TRADING_CUTOFF:
             await self._request_exit(now, TIME_EXIT_REASON)
-        elif now.time() >= ENTRIES_FROM and await self._ensure_reference(now):
+        elif now.time() >= self.entries_from and await self._ensure_reference(now):
             if self.ctx.position or self._entry_pending_direction:
                 await self._sync_completed_minutes(now)
                 await self._reconcile_transitions(now)
@@ -1184,12 +1184,11 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self._observed_price = float(price)
         self._entry_attempted = False
 
-    @staticmethod
-    def _reference_range(rows: list[Candle]) -> tuple[float, float]:
+    def _reference_range(self, rows: list[Candle]) -> tuple[float, float]:
         if not rows:
-            raise ValueError("missing 09:16 candle")
+            raise ValueError(f"missing {self.reference_minute:%H:%M} candle")
         if len(rows) != 1:
-            raise ValueError("duplicate 09:16 candle")
+            raise ValueError(f"duplicate {self.reference_minute:%H:%M} candle")
         high, low = float(rows[0].high), float(rows[0].low)
         if not isfinite(high) or not isfinite(low) or high <= low:
             raise ValueError("invalid range; high must be above low")
@@ -1200,7 +1199,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             return True
         if self._reference_invalid:
             return False
-        if now.time() < ENTRIES_FROM:
+        if now.time() < self.entries_from:
             return False
         if self._history_retry_at is not None and now < self._history_retry_at:
             return False
@@ -1210,19 +1209,19 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             self._history_retry_at = now + HISTORY_RETRY
             self.ctx.log(f"second-candle history unavailable ({error}); retrying")
             return False
-        reference_at = datetime.combine(now.date(), REFERENCE_MINUTE, tzinfo=IST)
+        reference_at = datetime.combine(now.date(), self.reference_minute, tzinfo=IST)
         rows = [candle for candle in candles if _minute_start(candle.start) == reference_at]
         try:
             self.reference_high, self.reference_low = self._reference_range(rows)
         except ValueError as error:
             self._reference_invalid = True
             self._history_retry_at = None
-            self.ctx.log(f"session disabled: unusable 09:16 reference ({error})")
+            self.ctx.log(f"session disabled: unusable {self.reference_minute:%H:%M} reference ({error})")
             await self._save_checkpoint()
             return False
         self._last_completed_minute = reference_at
         self._history_retry_at = None
-        self.ctx.log(f"froze 09:16 NIFTY range: {self.reference_low:.2f}-{self.reference_high:.2f}")
+        self.ctx.log(f"froze {self.reference_minute:%H:%M} NIFTY range: {self.reference_low:.2f}-{self.reference_high:.2f}")
         await self._save_checkpoint()
         return True
 
@@ -1234,7 +1233,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             current - timedelta(minutes=1),
             datetime.combine(now.date(), LAST_TRADING_MINUTE, tzinfo=IST),
         )
-        reference_end = datetime.combine(now.date(), REFERENCE_MINUTE, tzinfo=IST)
+        reference_end = datetime.combine(now.date(), self.reference_minute, tzinfo=IST)
         if target <= reference_end:
             return True
         last = self._last_completed_minute or reference_end
@@ -1312,7 +1311,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         minute = _minute_start(now)
         price = self._observed_price
         if (
-            not ENTRIES_FROM <= now.time() < TRADING_CUTOFF
+            not self.entries_from <= now.time() < TRADING_CUTOFF
             or self._observed_minute != minute or self._last_tick_at is None or self._last_tick_at > now
             or self._entry_attempted or price is None
             or self.reference_high is None or self.reference_low is None
@@ -1684,22 +1683,22 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             self._new_day(start.date())
         self.ctx.mark(float(candle.open), start)
 
-        if start.time() == REFERENCE_MINUTE:
+        if start.time() == self.reference_minute:
             self._reference_rows.append(candle)
             self.ctx.mark(float(candle.close), start)
             return
-        if not self._reference_checked and start.time() >= ENTRIES_FROM:
+        if not self._reference_checked and start.time() >= self.entries_from:
             self._reference_checked = True
             try:
                 self.reference_high, self.reference_low = self._reference_range(self._reference_rows)
             except ValueError as error:
                 self._reference_invalid = True
                 log.warning(
-                    "Skipping %s %s backtest session: unusable 09:16 reference (%s)",
-                    start.date().isoformat(), self.ctx.symbol, error,
+                    "Skipping %s %s backtest session: unusable %s reference (%s)",
+                    start.date().isoformat(), self.ctx.symbol, self.reference_minute.strftime("%H:%M"), error,
                 )
             else:
-                self._last_completed_minute = datetime.combine(start.date(), REFERENCE_MINUTE, tzinfo=IST)
+                self._last_completed_minute = datetime.combine(start.date(), self.reference_minute, tzinfo=IST)
         if self.reference_high is None or self.reference_low is None:
             self.ctx.mark(float(candle.close), start)
             return
@@ -1709,7 +1708,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 await self._exit_backtest_at_cutoff(float(candle.open), start)
             self.ctx.mark(float(candle.close), start)
             return
-        if start.time() < ENTRIES_FROM:
+        if start.time() < self.entries_from:
             self.ctx.mark(float(candle.close), start)
             return
 
@@ -1764,3 +1763,11 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         await self.ctx.exit_at(price, at, TIME_EXIT_REASON)
         self._last_exit_minute = at
         self._clear_trade()
+
+
+class Nifty0922RangeBreakoutOptions(NiftySecondCandleBreakoutOptions):
+    name = "nifty_0922_range_breakout_options"
+    reference_minute = time(9, 22)
+    entries_from = time(9, 23)
+    description = NiftySecondCandleBreakoutOptions.description.replace("09:16", "09:22")
+    tags = ("NIFTY", "1-minute", "09:22 range", "0.50 delta", "In-memory trail")

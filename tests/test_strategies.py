@@ -134,8 +134,8 @@ def instance(client, instance_id):
     return client.get(f"/api/strategies/{instance_id}", headers=AUTH).json()
 
 
-def test_second_candle_bbo_is_owner_scoped_and_reads_only_cached_stream_depth(deploy, monkeypatch):
-    key = "nifty-second-candle-breakout-options"
+@pytest.mark.parametrize("key", ["nifty-second-candle-breakout-options", "nifty-0922-range-breakout-options"])
+def test_second_candle_bbo_is_owner_scoped_and_reads_only_cached_stream_depth(deploy, monkeypatch, key):
     client = deploy(dep(key), dep("other"))
     strategy = start_strategy(client, key)
     route = f"/api/strategies/{strategy['id']}/bbo"

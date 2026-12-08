@@ -13,6 +13,8 @@ A running instance places real orders on its account's broker: there is no dry-r
 try a strategy without real money, run it on a paper account.
 """
 
+from dataclasses import replace
+
 from app.strategies.builtin.intraday_breakout import IntradayBreakout
 from app.strategies.builtin.intraday_breakout_options import IntradayBreakoutOptions
 from app.strategies.builtin.nifty_adaptive_premium_reset_13l import (
@@ -28,6 +30,7 @@ from app.strategies.builtin.nifty_previous_candle_reversal_atm_options import (
     NiftyPreviousCandleReversalATMOptions,
 )
 from app.strategies.builtin.nifty_second_candle_breakout_options import (
+    Nifty0922RangeBreakoutOptions,
     NiftySecondCandleBreakoutOptions,
 )
 from app.strategies.builtin.nifty_trailing_reversal_hedged_futures import (
@@ -43,6 +46,22 @@ from app.strategies.builtin.smart_money_concepts_options import (
     InternalChoch3RPuts,
 )
 from app.strategies.deployment import Deployment
+
+NIFTY_SECOND_CANDLE_BREAKOUT = Deployment(
+    key="nifty-second-candle-breakout-options",
+    label="NIFTY Second-Candle Breakout · 09:16/SL5/+80 Lock50/+190 Lock120/TP440 · 0.50 Delta Options",
+    strategy=NiftySecondCandleBreakoutOptions,
+    symbol="NSE:NIFTY50-INDEX",
+    timeframe="1m",
+    quantity=65,
+    max_order_qty=1_800,
+    max_position=1_800,
+    # The platform ceiling allows repeated entries within the same minute.
+    max_orders_per_day=100_000,
+    backtest_initial_capital=500_000,
+    backtest_fixed_quantity=65,
+)
+
 
 DEPLOYMENTS: list[Deployment] = [
     Deployment(
@@ -88,19 +107,12 @@ DEPLOYMENTS: list[Deployment] = [
         max_orders_per_day=1_000,
         backtest_fixed_quantity=65,
     ),
-    Deployment(
-        key="nifty-second-candle-breakout-options",
-        label="NIFTY Second-Candle Breakout · 09:16/SL5/+80 Lock50/+190 Lock120/TP440 · 0.50 Delta Options",
-        strategy=NiftySecondCandleBreakoutOptions,
-        symbol="NSE:NIFTY50-INDEX",
-        timeframe="1m",
-        quantity=65,
-        max_order_qty=1_800,
-        max_position=1_800,
-        # The platform ceiling allows repeated entries within the same minute.
-        max_orders_per_day=100_000,
-        backtest_initial_capital=500_000,
-        backtest_fixed_quantity=65,
+    NIFTY_SECOND_CANDLE_BREAKOUT,
+    replace(
+        NIFTY_SECOND_CANDLE_BREAKOUT,
+        key="nifty-0922-range-breakout-options",
+        label="NIFTY 09:22 Range Breakout · SL5/+80 Lock50/+190 Lock120/TP440 · 0.50 Delta Options",
+        strategy=Nifty0922RangeBreakoutOptions,
     ),
     Deployment(
         key="nifty-intraday-limited",

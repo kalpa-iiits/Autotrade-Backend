@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -9,6 +10,7 @@ from app.strategies.base import Tick
 from app.strategies.builtin.nifty_second_candle_breakout_options import (
     EXIT_RETRY,
     HalfDeltaOptionLegs,
+    Nifty0922RangeBreakoutOptions,
     NiftySecondCandleBreakoutOptions,
     OPTION_SNAPSHOT_FRESH_SECONDS,
     pick_half_delta_contract,
@@ -974,6 +976,30 @@ def test_0917_starts_both_sides_armed_even_when_0916_closes_on_boundary():
     assert [(side, price) for side, price, *_ in ctx.entries] == [("BUY", 110)]
 
 
+def test_0922_variant_replays_using_its_own_reference_and_entry_window():
+    deployments = {item.key: item for item in DEPLOYMENTS}
+    original = deployments["nifty-second-candle-breakout-options"]
+    variant = deployments["nifty-0922-range-breakout-options"]
+    assert variant.strategy is Nifty0922RangeBreakoutOptions
+    assert variant == replace(original, key=variant.key, label=variant.label, strategy=variant.strategy)
+
+    ctx = ReplayCtx()
+    strategy = variant.strategy(variant.params, ctx, 60)
+    asyncio.run(strategy.on_start())
+    replay(
+        strategy,
+        *reference_minutes(),
+        candle("09:17", 111, 114, 111, 113),
+        candle("09:22", 115, 120, 105, 119),
+        candle("09:23", 119, 125, 118, 124),
+    )
+
+    assert (strategy.reference_low, strategy.reference_high) == (105, 120)
+    assert [event[:3] for event in ctx.entries] == [("BUY", 120, at("09:23"))]
+    assert strategy.stop == 115 and strategy.target == 560
+    assert strategy._checkpoint()["strategy"] != original.strategy.name
+
+
 @pytest.mark.parametrize("invalid_case", ["missing", "duplicate", "invalid"])
 def test_invalid_reference_skips_only_that_day_and_recovers_next_day(invalid_case, caplog):
     strategy, ctx = make_replay()
@@ -1455,6 +1481,31 @@ def prime_live_trade(strategy, ctx, *, direction=1, entry=110.0, minute="10:00")
     strategy._last_completed_minute = at("09:59")
     strategy._install_trade(direction, entry, at(minute))
     ctx.position = 65 if direction > 0 else -65
+
+
+def test_0922_variant_live_waits_for_reference_close():
+    ctx = LiveStrategyCtx()
+    ctx.history_candles = [*reference_minutes(), candle("09:22", 115, 120, 105, 119)]
+    strategy = Nifty0922RangeBreakoutOptions(Nifty0922RangeBreakoutOptions.Params(), ctx, 60)
+
+    async def scenario():
+        await strategy.on_start()
+        try:
+            await strategy.on_tick(Tick(ctx.symbol, 125, at("09:22").replace(second=59)))
+            assert strategy.reference_high is None
+            assert ctx.entry_sides == []
+
+            await strategy.on_tick(Tick(ctx.symbol, 115, at("09:23")))
+            assert (strategy.reference_low, strategy.reference_high) == (105, 120)
+            assert ctx.entry_sides == []
+
+            await strategy.on_tick(Tick(ctx.symbol, 125, at("09:23").replace(second=1)))
+            assert ctx.entry_sides == ["BUY"]
+            assert strategy.entry_price == 125
+        finally:
+            await strategy.on_stop()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("invalid_case", ["missing", "duplicate", "invalid"])

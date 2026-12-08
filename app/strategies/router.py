@@ -472,9 +472,9 @@ async def get_instance(request: Request, instance_id: int, user: User = Depends(
 async def second_candle_bbo(
     request: Request, response: Response, instance_id: int, user: User = Depends(require_user),
 ):
-    """Inspect Second-Candle preselection and cached streaming books without opening a subscription."""
+    """Inspect NIFTY range-breakout preselection and cached streaming books."""
     row = await _get(instance_id, user)
-    if row.deployment_key != "nifty-second-candle-breakout-options":
+    if row.deployment_key not in {"nifty-second-candle-breakout-options", "nifty-0922-range-breakout-options"}:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No BBO diagnostics for this strategy")
 
     runner = _runner(request)
