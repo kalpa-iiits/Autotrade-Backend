@@ -37,6 +37,8 @@ if TYPE_CHECKING:
 # strategies ignore ticks stamped before this.
 MARKET_OPEN = time(9, 15)
 
+ENTRY_LEDGER_PAUSED = "Trade ledger has queued or unsaved order updates (see /health); entries paused"
+
 
 def before_market_open(at: datetime) -> bool:
     from zoneinfo import ZoneInfo
@@ -140,6 +142,9 @@ class Strategy(ABC):
     # broker account. This catches an order accepted just before a crash even when no database
     # signal was saved for its dynamically selected contract.
     reconcile_option_positions: ClassVar[bool] = False
+    # Continue with normal order-level checks when a periodic broker snapshot is unavailable.
+    # Startup reconciliation and a periodic audit that finds a mismatch still fail closed.
+    trade_without_periodic_snapshot: ClassVar[bool] = False
     # Most strategies resume repricing an open option entry after a process restart. Strategies
     # with cloud-only risk state can disable that: their on_start() must cancel/contain the entry,
     # and the runner must not race that cancellation by making the entry more executable.

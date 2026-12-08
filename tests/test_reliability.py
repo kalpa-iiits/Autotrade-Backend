@@ -17,7 +17,7 @@ from sqlalchemy import create_engine, select
 
 import app.main
 from app.accounts.models import BrokerApiUsage
-from app.brokers import zerodha
+from app.brokers import OrderError, zerodha
 from app.brokers.zerodha import ZerodhaBroker
 from app.core import db
 from app.core.broker_service import BrokerService, DailyApiQuotaExceeded
@@ -151,6 +151,42 @@ def test_periodic_reconciliation_stops_strategy_on_broker_mismatch(deploy):
     got = c.get(f"/api/strategies/{inst['id']}", headers=AUTH).json()
     assert got["status"] == "error"
     assert "database 1, broker 2" in got["last_error"]
+
+
+@pytest.mark.parametrize("endpoint", ["get_orders", "get_positions"])
+def test_missing_periodic_snapshot_allows_trading_until_confirmed_mismatch(deploy, monkeypatch, endpoint):
+    class TradeWithoutSnapshot(Scripted):
+        trade_without_periodic_snapshot = True
+
+    c = deploy(dep("missing-audit", strategy=TradeWithoutSnapshot))
+    inst = start_strategy(c, "missing-audit")
+    SCRIPT.append(("buy",))
+    tick(c)
+    runner = c.app.state.strategy_runner
+    service = c.app.state.accounts.get(1).service
+    service.name = "fyers"
+    running = runner.running[inst["id"]]
+
+    async def rate_limited():
+        raise OrderError("You've reached your API request limit. Please retry later.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service.broker, endpoint, rate_limited)
+        run(c, runner._reconcile_running)
+        assert runner.running[inst["id"]] is running
+        SCRIPT.extend([("exit",), ("buy",)])
+        tick(c)
+        assert running.position == 0
+        tick(c)
+        assert running.position == 1
+
+    run(c, runner._reconcile_running)
+    assert runner.running[inst["id"]] is running
+    service.broker.positions[SYM].quantity = 2
+    run(c, runner._reconcile_running)
+    assert inst["id"] not in runner.running
+    assert "database 1, broker 2" in _status(c, inst["id"])["last_error"]
+
 
 def _status(c, instance_id):
     return c.get(f"/api/strategies/{instance_id}", headers=AUTH).json()

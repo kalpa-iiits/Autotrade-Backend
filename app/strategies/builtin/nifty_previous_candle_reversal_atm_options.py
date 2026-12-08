@@ -28,7 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.brokers import OrderError
 from app.brokers.base import Candle, OptionContract
 from app.orders.schemas import Product
-from app.strategies.base import MARKET_OPEN, TIMEFRAMES, OptionEntryLimits, Strategy, Tick
+from app.strategies.base import ENTRY_LEDGER_PAUSED, MARKET_OPEN, TIMEFRAMES, OptionEntryLimits, Strategy, Tick
 
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -322,6 +322,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
     default_timeframe = "1m"
     capital_sizing = False
     reconcile_option_positions = True
+    trade_without_periodic_snapshot = True
     resume_pending_option_entries = False
     low_latency_option_pricing = True
     low_latency_order_submission = True
@@ -372,6 +373,10 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             {"kind": "risk", "title": "Controlled execution recovery", "conditions": [
                 f"If the old leg is still open after {p.max_close_seconds:g} seconds, sync broker "
                 "trades, replace stalled closes after cancellation is confirmed, and resume once flat",
+                "A missing periodic broker snapshot does not interrupt trading while connected "
+                "and the trade ledger is healthy. A confirmed mismatch still stops trading",
+                "If the ledger temporarily blocks a reversal before submission, retry the latest "
+                "direction after the ledger catches up and the strategy is flat",
                 "After a missing, rejected, or partial entry, sync broker trades and close any "
                 "remaining strategy positions before taking the next valid signal",
                 "The runner supplies protected marketable limits, maximum chase distance, daily "
@@ -950,12 +955,20 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             self._target_direction = 0
 
     async def _recover_execution(self, now: datetime, reason: str) -> bool:
-        last_sync = self._last_recovery_sync_at
-        if last_sync is not None and now - last_sync < RECOVERY_SYNC_INTERVAL:
-            return False
-        self._last_recovery_sync_at = now
-        if not await self.ctx.sync_execution():
-            return False
+        blocked_before_submission = (
+            reason == ENTRY_LEDGER_PAUSED
+            and not (self.ctx.order_pending or self.ctx.position or self.ctx.positions)
+        )
+        if blocked_before_submission:
+            if not self.ctx.trade_ledger_ready:
+                return False
+        else:
+            last_sync = self._last_recovery_sync_at
+            if last_sync is not None and now - last_sync < RECOVERY_SYNC_INTERVAL:
+                return False
+            self._last_recovery_sync_at = now
+            if not await self.ctx.sync_execution():
+                return False
         if self.ctx.order_pending:
             close_started_at = self._last_action_at or self._transition_started_at
             if close_started_at is not None and now - close_started_at >= self._close_timeout:
@@ -980,7 +993,10 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         self._transition_started_at = now if self._target_direction else None
         self._recovery_reason = None
         self._last_recovery_sync_at = None
-        self.ctx.log("execution recovery complete: broker and ledger confirm strategy is flat")
+        self.ctx.log(
+            "execution recovery complete: trade ledger caught up" if blocked_before_submission
+            else "execution recovery complete: broker and ledger confirm strategy is flat"
+        )
         return True
 
     async def _drive_execution(
@@ -1118,13 +1134,22 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             self._pending_action = "entry"
             self._pending_direction = self._target_direction
             self._last_action_at = now
-            await self.ctx.open_direction(
+            result = await self.ctx.open_direction(
                 self._target_direction,
                 float(spot),
                 now.date(),
                 "initial LONG" if self.logical_direction > 0 and self._last_reversal_bar is None
                 else f"reversal to {'LONG' if self._target_direction > 0 else 'SHORT'}",
             )
+            if (
+                self._last_reversal_bar is not None
+                and result is not None
+                and result.outcome == "blocked"
+                and result.message == ENTRY_LEDGER_PAUSED
+            ):
+                # This guard ran before submission. Keep the signal while the close settles.
+                self._begin_execution_recovery(result.message)
+                return
             trace_started = False
 
         self._halt("execution transition exceeded its bounded local state-machine steps")

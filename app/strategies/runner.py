@@ -51,7 +51,7 @@ from app.core.market import in_market_hours, seconds_until_market_hours
 from app.orders.models import OrderRecord
 from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Product, Side
 from app.strategies.backtest import Backtester
-from app.strategies.base import TIMEFRAMES, OptionEntryLimits, Strategy, Tick
+from app.strategies.base import ENTRY_LEDGER_PAUSED, TIMEFRAMES, OptionEntryLimits, Strategy, Tick
 from app.strategies.deployment import Deployment
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.trades.models import Fill, Position as TradePosition
@@ -231,6 +231,10 @@ class StrategyError(ValueError):
 class BrokerUnavailable(StrategyError):
     """The broker couldn't be checked right now (not connected, a failed call, the ledger
     behind). Unlike a real mismatch this clears up on its own, so the instance is retried."""
+
+
+class PeriodicSnapshotUnavailable(BrokerUnavailable):
+    """A periodic broker snapshot failed while the account was connected."""
 
 
 # An instance stopped by a temporary broker problem keeps status "error" with this note on its
@@ -445,6 +449,11 @@ class StrategyContext:
     async def sync_execution(self) -> bool:
         """Replay missed broker fills and verify the strategy's execution state."""
         return await self._runner.sync_execution(self._inst)
+
+    @property
+    def trade_ledger_ready(self) -> bool:
+        service = self._runner.service(self._inst.account_id)
+        return bool(service and service.connected and service.records_reliable())
 
     def start_execution_trace(self, phase: str = "entry", *, flat_ns: int | None = None) -> None:
         """Mark a live entry/exit decision without performing I/O on the hot path."""
@@ -2961,6 +2970,7 @@ class StrategyRunner:
             service = self.service(account_id)
             failure: str | None = None
             retry = False
+            snapshot_unavailable = False
             acquired: list[asyncio.Lock] = []
             try:
                 # Freeze strategy order submission on this account while broker and database
@@ -2972,18 +2982,27 @@ class StrategyRunner:
                     reason = service.not_connected_reason if service else "account unavailable"
                     raise BrokerUnavailable(f"Periodic broker reconciliation unavailable: {reason}")
                 await service.resync()
-                if service.last_resync_error:
-                    raise BrokerUnavailable(f"Periodic order reconciliation failed: {service.last_resync_error}")
                 if not service.records_reliable():
                     raise BrokerUnavailable("Trade ledger has unsaved broker updates")
+                if service.last_resync_error:
+                    raise PeriodicSnapshotUnavailable(
+                        f"Periodic order reconciliation failed: {service.last_resync_error}"
+                    )
                 broker = service.require()
-                snapshot = await asyncio.gather(broker.get_positions(), broker.get_orders())
+                try:
+                    snapshot = await asyncio.gather(broker.get_positions(), broker.get_orders())
+                except Exception as exc:
+                    raise PeriodicSnapshotUnavailable(f"Could not read broker positions/orders: {exc}") from exc
                 for inst in instances:
                     if self.running.get(inst.id) is inst:
                         await self._reconcile_broker_state(inst.config, service, snapshot)
             except Exception as exc:
                 failure = f"{type(exc).__name__}: {exc}"
                 retry = _retryable(exc)
+                snapshot_unavailable = (
+                    isinstance(exc, PeriodicSnapshotUnavailable)
+                    and service is not None and service.connected and service.records_reliable()
+                )
             finally:
                 for lock in reversed(acquired):
                     lock.release()
@@ -2991,6 +3010,10 @@ class StrategyRunner:
             if failure:
                 for inst in instances:
                     if self.running.get(inst.id) is inst:
+                        if snapshot_unavailable and inst.strategy.trade_without_periodic_snapshot:
+                            log.warning("Strategy %s: periodic audit deferred; trading continues (%s)",
+                                        inst.id, failure)
+                            continue
                         await self.stop(inst.id, "error", _with_retry_note(failure) if retry else failure)
                         if retry:
                             self._schedule_retry(inst.id)
@@ -3730,7 +3753,7 @@ class StrategyRunner:
                 f"Another {symbol} submission on this account is still being reconciled"
             )
         if not service.records_reliable():
-            return "Trade ledger has queued or unsaved order updates (see /health); entries paused"
+            return ENTRY_LEDGER_PAUSED
         if quantity > cfg.max_order_qty:
             return f"Quantity {quantity} is above max_order_qty {cfg.max_order_qty}"
         if abs(new_position) > cfg.max_position:

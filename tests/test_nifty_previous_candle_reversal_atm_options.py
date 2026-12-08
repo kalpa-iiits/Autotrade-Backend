@@ -8,7 +8,7 @@ import pytest
 
 from app.brokers.base import Candle, OptionContract
 from app.strategies.backtest import Simulation
-from app.strategies.base import TIMEFRAMES, Tick
+from app.strategies.base import ENTRY_LEDGER_PAUSED, TIMEFRAMES, Tick
 from app.strategies.builtin import nifty_previous_candle_reversal_atm_options as reversal
 from app.strategies.builtin.nifty_previous_candle_reversal_atm_options import (
     ATMOptionLegs,
@@ -218,6 +218,7 @@ def test_strategy_declares_the_latency_and_option_safety_capabilities():
     assert NiftyPreviousCandleReversalATMOptions.reconcile_option_positions is True
     assert NiftyPreviousCandleReversalATMOptions.low_latency_option_pricing is True
     assert NiftyPreviousCandleReversalATMOptions.low_latency_order_submission is True
+    assert NiftyPreviousCandleReversalATMOptions.trade_without_periodic_snapshot is True
 
 
 def test_entry_submission_exposes_an_immutable_complete_recovery_snapshot():
@@ -782,6 +783,51 @@ def test_timed_out_close_retries_only_residual_and_resumes_after_sync(spot, kind
             ("SELL", 20, contract("CE", 25_000).symbol),
             ("BUY", 65, contract(kind, strike).symbol),
         ]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("spot", "kind", "strike"), [
+    (24_948, "PE", 24_950),
+    (25_040, "CE", 25_050),
+])
+def test_reversal_retries_latest_direction_after_ledger_pause(spot, kind, strike):
+    class LedgerPauseContext(LiveOptionContext):
+        attempts = 0
+        trade_ledger_ready = False
+
+        async def buy(self, *args, **kwargs):
+            self.attempts += 1
+            if self.attempts == 2:
+                return SimpleNamespace(outcome="blocked", message=ENTRY_LEDGER_PAUSED)
+            return await super().buy(*args, **kwargs)
+
+        async def sync_execution(self):
+            pytest.fail("a blocked pre-submission entry must not wait for a broker snapshot")
+
+    async def scenario():
+        ctx = LedgerPauseContext()
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, 60)
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await strategy.on_start()
+        try:
+            await seed_0915_candle(strategy, ctx, start)
+            await send_tick(strategy, ctx, 25_000, start + timedelta(minutes=1))
+            await send_tick(strategy, ctx, 24_989.75, start + timedelta(minutes=1, seconds=58))
+            next_bar = start + timedelta(minutes=2)
+            await send_tick(strategy, ctx, 24_990, next_bar)
+            assert ctx.attempts == 2 and ctx.position == 0
+
+            ctx.trade_ledger_ready = True
+            await send_tick(strategy, ctx, spot, next_bar + timedelta(seconds=2))
+            assert ctx.attempts == 3 and ctx.position == 65
+            assert [(order["side"], order["symbol"]) for order in ctx.orders] == [
+                ("BUY", contract("CE", 25_000).symbol),
+                ("SELL", contract("CE", 25_000).symbol),
+                ("BUY", contract(kind, strike).symbol),
+            ]
+        finally:
+            await strategy.on_stop()
 
     asyncio.run(scenario())
 
