@@ -90,7 +90,7 @@ DEPLOYMENTS: list[Deployment] = [
     ),
     Deployment(
         key="nifty-second-candle-breakout-options",
-        label="NIFTY Second-Candle Breakout · 09:16/SL5/+80 Lock50/TP440 · 0.50 Delta Options",
+        label="NIFTY Second-Candle Breakout · 09:16/SL5/+80 Lock50/+190 Lock120/TP440 · 0.50 Delta Options",
         strategy=NiftySecondCandleBreakoutOptions,
         symbol="NSE:NIFTY50-INDEX",
         timeframe="1m",

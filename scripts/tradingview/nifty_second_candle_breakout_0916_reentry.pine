@@ -14,6 +14,8 @@ const float INITIAL_STOP = 5.0
 const float TARGET = 440.0
 const float LOCK_TRIGGER = 80.0
 const float LOCKED_POINTS = 50.0
+const float SECOND_LOCK_TRIGGER = 190.0
+const float SECOND_LOCKED_POINTS = 120.0
 int units = input.int(65, "Simulated spot units", minval = 1)
 
 if not (chart.is_standard and timeframe.isminutes and timeframe.multiplier == 1)
@@ -33,7 +35,7 @@ varip int previousClosedTrades = 0
 varip int entryBar = na
 varip float pendingSpot = na
 varip float entrySpot = na
-varip bool profitLocked = false
+varip float stopOffset = -INITIAL_STOP
 varip bool awaitingInside = false
 
 bool tradeClosed = strategy.closedtrades > previousClosedTrades
@@ -80,7 +82,7 @@ if squareOff or overnight
 else if direction == 0
     entryBar := na
     entrySpot := na
-    profitLocked := false
+    stopOffset := -INITIAL_STOP
 
     if barstate.isrealtime
         strategy.cancel("History long")
@@ -116,23 +118,26 @@ else
         entryBar := bar_index
         entrySpot := na(pendingSpot) ? strategy.position_avg_price : pendingSpot
         pendingSpot := na
-        profitLocked := false
+        stopOffset := -INITIAL_STOP
 
     // Live close is the current spot tick. Historical fill callbacks can see the
     // completed OHLC bar, so only inspect historical prices on their regular close.
     // On the entry bar, the close avoids counting an extreme before the trade.
-    if not profitLocked and (barstate.isrealtime or closeExecution)
+    if stopOffset < SECOND_LOCKED_POINTS and (barstate.isrealtime or closeExecution)
         float favorablePrice = barstate.isrealtime or entryBar == bar_index
              ? close : direction > 0 ? high : low
-        if direction * (favorablePrice - entrySpot) >= LOCK_TRIGGER
-            profitLocked := true
+        float favorableMove = direction * (favorablePrice - entrySpot)
+        if favorableMove >= SECOND_LOCK_TRIGGER
+            stopOffset := SECOND_LOCKED_POINTS
+        else if favorableMove >= LOCK_TRIGGER
+            stopOffset := LOCKED_POINTS
 
-    float stop = math.round_to_mintick(entrySpot + direction * (profitLocked ? LOCKED_POINTS : -INITIAL_STOP))
+    float stop = math.round_to_mintick(entrySpot + direction * stopOffset)
     float target = math.round_to_mintick(entrySpot + direction * TARGET)
     strategy.exit("Spot protection", from_entry = entryId, stop = stop, limit = target)
 
 float plottedStop = direction == 0 or na(entrySpot) ? na :
-     math.round_to_mintick(entrySpot + direction * (profitLocked ? LOCKED_POINTS : -INITIAL_STOP))
+     math.round_to_mintick(entrySpot + direction * stopOffset)
 float plottedTarget = direction == 0 or na(entrySpot) ? na :
      math.round_to_mintick(entrySpot + direction * TARGET)
 plot(rangeHigh, "09:16 high", color = color.teal, style = plot.style_linebr)

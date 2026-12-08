@@ -1117,19 +1117,25 @@ def test_twenty_point_move_keeps_initial_stop_on_both_sides(
     assert not strategy.trail_active
 
 
-def test_older_favorable_gap_ratchets_before_the_remaining_path():
+@pytest.mark.parametrize(
+    ("gap_candle", "locked_stop"),
+    [
+        (candle("09:18", 190, 205, 159, 170), 160),
+        (candle("09:18", 300, 315, 229, 270), 230),
+    ],
+)
+def test_older_favorable_gap_ratchets_before_the_remaining_path(gap_candle, locked_stop):
     strategy, ctx = make_replay()
 
     replay(
         strategy,
         *reference_minutes(),
         candle("09:17", 100, 114.95, 99, 114.9),
-        # A gap to +80 arms the +50 stop before the rest of the bar is evaluated.
-        candle("09:18", 190, 205, 159, 170),
+        gap_candle,
     )
 
     assert ctx.entries[0][:2] == ("BUY", 110)
-    assert ctx.exits[0][0] == 160
+    assert ctx.exits[0][0] == locked_stop
     assert ctx.exits[0][2].lower() == "trailing sl"
 
 
@@ -1272,6 +1278,7 @@ def test_rules_and_deployment_describe_exact_option_execution():
     assert ("0.50" in text or "0.5" in text) and "call" in text and "put" in text
     assert "440" in text and "breakeven" not in text
     assert "80 favorable" in text and "lock 50" in text
+    assert "190 favorable" in text and "lock 120" in text
     assert "missing" in text and "duplicate" in text and "invalid" in text
     assert "strictly inside the range" in text and "fresh breakout" in text and "exit minute" in text
     assert "above the fixed high" in text and "below the fixed low" in text
@@ -1480,7 +1487,7 @@ def test_live_invalid_reference_disables_the_session_without_retry(invalid_case)
     assert "session disabled" in " ".join(ctx.logs).lower()
     marker = invalid_case
     assert marker in " ".join(ctx.logs).lower()
-    assert ctx.strategy_state["version"] == 9
+    assert ctx.strategy_state["version"] == strategy.checkpoint_version
     assert ctx.strategy_state["reference_invalid"] is True
 
     # A malformed reference is a session-level invalidation, not a transient history retry.
@@ -1517,6 +1524,29 @@ def test_stop_lock_thresholds_and_overshoots(
     assert strategy.trail_active is expected_active
     assert strategy.stop == expected_stop
     assert ctx.buy_calls == ctx.sell_calls == ctx.exit_calls == []
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_live_second_lock_tightens_only_at_190_and_exits_at_120(direction):
+    strategy, ctx = make_live()
+    entry = 25_000.0
+    prime_live_trade(strategy, ctx, direction=direction, entry=entry, minute="09:59")
+
+    async def scenario():
+        for second, favorable, locked in ((1, 80, 50), (2, 189.95, 50), (3, 190, 120), (4, 150, 120)):
+            moment = at("10:00").replace(second=second)
+            await strategy.on_tick(Tick(ctx.symbol, entry + direction * favorable, moment))
+            assert strategy.stop == entry + direction * locked
+            assert ctx.exit_calls == []
+        await strategy.on_tick(Tick(
+            ctx.symbol, entry + direction * 120, at("10:00").replace(second=5),
+        ))
+
+    asyncio.run(scenario())
+
+    assert ctx.position == 0
+    assert len(ctx.exit_calls) == 1
+    assert f"trailing SL {entry + direction * 120:.2f}" in ctx.exit_calls[0][0]
 
 
 def live_entry(ctx):
@@ -1772,7 +1802,7 @@ def test_checkpoint_restores_best_price_active_trail_and_tightened_stop():
 
     assert asyncio.run(strategy._sync_completed_minutes(at("10:01").replace(second=5)))
     checkpoint = dict(ctx.strategy_state)
-    assert checkpoint["version"] == 9
+    assert checkpoint["version"] == strategy.checkpoint_version
     assert checkpoint["reference_invalid"] is False
     assert checkpoint["best_price"] == 190
     assert checkpoint["trail_active"] is True
@@ -1790,6 +1820,29 @@ def test_checkpoint_restores_best_price_active_trail_and_tightened_stop():
     assert resumed.trail_active is True
     assert resumed.stop == 160
     assert restarted.exit_calls == []
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_restart_restores_second_lock_at_the_saved_favorable_price(direction, legacy):
+    strategy, ctx = make_live()
+    entry = 25_000.0
+    prime_live_trade(strategy, ctx, direction=direction, entry=entry)
+    strategy._ratchet_stop(entry + direction * 190)
+    checkpoint = strategy._checkpoint()
+    if legacy:
+        checkpoint.update(version=9, stop=entry + direction * 50)
+
+    restarted = LiveStrategyCtx()
+    restarted.position = direction * restarted.quantity
+    restarted.strategy_state = checkpoint
+    resumed, _ = make_live(restarted)
+
+    assert restarted.exit_calls == []
+    assert resumed.best_price == entry + direction * 190
+    assert resumed.stop == entry + direction * 120
+    assert restarted.strategy_state["version"] == resumed.checkpoint_version
+    assert restarted.strategy_state["stop"] == entry + direction * 120
 
 
 @pytest.mark.parametrize("direction", [1, -1])
