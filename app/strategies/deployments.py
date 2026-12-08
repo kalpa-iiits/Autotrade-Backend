@@ -90,16 +90,15 @@ DEPLOYMENTS: list[Deployment] = [
     ),
     Deployment(
         key="nifty-second-candle-breakout-options",
-        label="NIFTY Second-Candle Breakout · 09:16/SL5/+20 BE/+80 Lock50/TP440 · 0.50 Delta Options",
+        label="NIFTY Second-Candle Breakout · 09:16/SL5/+80 Lock50/TP440 · 0.50 Delta Options",
         strategy=NiftySecondCandleBreakoutOptions,
         symbol="NSE:NIFTY50-INDEX",
         timeframe="1m",
         quantity=65,
         max_order_qty=1_800,
         max_position=1_800,
-        # The rules impose no trade-count cap. At most one entry can occur per minute,
-        # so 1,000 orders is above the session's theoretical entry+exit maximum.
-        max_orders_per_day=1_000,
+        # The platform ceiling allows repeated entries within the same minute.
+        max_orders_per_day=100_000,
         backtest_initial_capital=500_000,
         backtest_fixed_quantity=65,
     ),

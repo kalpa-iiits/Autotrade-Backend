@@ -3,7 +3,7 @@
 Signals and protective levels are measured on NIFTY 50 spot. A bullish breakout
 buys a call and a bearish breakout buys a put. CloudTrader evaluates the initial
 stop, profit locks, and target on live NIFTY spot ticks. Completed candles drive
-re-arming and provide an OHLC fallback for unobserved minutes. Stop changes stay
+the entry reference and provide an OHLC fallback for unobserved minutes. Stop changes stay
 in the strategy checkpoint. The broker receives the option entry and exit orders.
 """
 
@@ -29,17 +29,14 @@ IST = ZoneInfo("Asia/Kolkata")
 log = logging.getLogger(__name__)
 REFERENCE_MINUTE = time(9, 16)
 ENTRIES_FROM = time(9, 17)
-STOP_LOCK_STAGES = ((20, 0), (80, 50))
+STOP_LOCK_TRIGGER = 80
+STOP_LOCK_POINTS = 50
 FINAL_MINUTE = time(15, 29)
 # Submit the live time exit while the option market can still execute/reprice it.
 # Strategy Tester retains the PDF's exact 15:29 candle-close assumption.
 LIVE_SQUARE_OFF = time(15, 29, 45)
 HISTORY_RETRY = timedelta(seconds=5)
 EXIT_RETRY = timedelta(seconds=5)
-# A first received price is a defensible candle open only at the timestamped minute edge, or
-# when it follows a continuously observed prior minute across that edge. Anything later is an
-# unknown partial minute and is suppressed rather than mislabelled as a backtest gap.
-OPEN_EDGE = timedelta(seconds=2)
 # Keep the delta/contract selection warm off the trigger path. Refresh it every 30 seconds and
 # allow a small grace period for an in-flight refresh, so a boundary touch can use the previous
 # in-memory selection instead of waiting for the broker's option-chain REST response.
@@ -435,12 +432,19 @@ class _Breakout:
     remaining_path: tuple[float, ...]
 
 
+@dataclass(frozen=True)
+class _PathExit:
+    price: float
+    reason: str
+    remaining_path: tuple[float, ...]
+
+
 class NiftySecondCandleBreakoutOptions(Strategy):
     checkpoint_version = 9
     name = "nifty_second_candle_breakout_options"
     description = (
-        "NIFTY 09:16 one-minute range breakout with repeated armed touch/cross entries, a "
-        "strict close-inside re-arm, SL5, breakeven at +20, a +50 stop at +80, and TP440, executed with "
+        "NIFTY 09:16 one-minute range breakout with intraminute re-entry outside the range, "
+        "SL5, a +50 stop at +80, and TP440, executed with "
         "0.50-delta long options."
     )
     tags = ("NIFTY", "1-minute", "Second candle", "0.50 delta", "In-memory trail")
@@ -474,28 +478,21 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 "A missing, duplicate, or invalid reference candle disables that session",
                 "Freeze its high and low for the whole session",
                 "Entries are allowed from 09:17 through 15:28; only one position may be open",
-                "At 09:17 both BUY and SELL start armed",
-                "Thereafter, the immediately completed minute controls both sides for the next minute",
-                "Both arm only when Reference Low < close < Reference High; equality/outside disarms both",
-                "Wicks do not affect arming, and the close rule is evaluated while a trade is open",
             ]},
             {"kind": "entry_long", "title": "Buy a 0.50-delta call (CE)", "conditions": [
-                "While flat and long is armed, NIFTY spot touches or crosses the fixed high",
+                "While flat, buy when the latest NIFTY spot tick is above the fixed high",
                 f"Buy the nearest-expiry listed CE closest to +{p.target_abs_delta:.2f} delta "
                 f"from a live snapshot no more than {OPTION_SNAPSHOT_FRESH_SECONDS:g}s old",
-                "Use the shared close-inside armed state set by the immediately completed minute",
             ]},
             {"kind": "entry_short", "title": "Buy a 0.50-delta put (PE)", "conditions": [
-                "While flat and short is armed, NIFTY spot touches or crosses the fixed low",
+                "While flat, buy when the latest NIFTY spot tick is below the fixed low",
                 f"Buy the nearest-expiry listed PE closest to -{p.target_abs_delta:.2f} delta "
                 f"from a live snapshot no more than {OPTION_SNAPSHOT_FRESH_SECONDS:g}s old",
-                "Use the shared close-inside armed state set by the immediately completed minute",
             ]},
             {"kind": "risk", "title": "Live in-memory stop and profit locks", "conditions": [
                 f"Initial NIFTY stop is {p.stop_points:g} points from the logical breakout entry",
-                *(f"After {trigger} favorable NIFTY points from entry, "
-                  + (f"move the stop to lock {locked} points" if locked else "move the stop to breakeven")
-                  for trigger, locked in STOP_LOCK_STAGES),
+                f"After {STOP_LOCK_TRIGGER} favorable NIFTY points from entry, "
+                f"move the stop to lock {STOP_LOCK_POINTS} points",
                 "The stop stays at the final lock for the remainder of the trade",
                 "The stop only tightens; each ratchet is checkpointed and sends no "
                 "broker order",
@@ -513,7 +510,8 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 "If that post-open stop is unreachable but TP is reachable, exit at TP before "
                 "traversing the remaining OHLC path",
                 "A profit-lock stop can activate and exit within the current minute",
-                "No re-entry in the minute in which a position exits",
+                "After confirmation that the previous option position is flat, enter again whenever spot is outside the range",
+                "A new entry is allowed in the exit minute",
                 "No new entry during 15:29; Strategy Tester exits at its close",
                 "Live CloudTrader submits the time exit at 15:29:45 so it remains executable",
             ]},
@@ -525,8 +523,6 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self.day: date | None = None
         self.reference_high: float | None = None
         self.reference_low: float | None = None
-        self.long_armed = True
-        self.short_armed = True
         self._last_completed_minute: datetime | None = None
         self._live_risk_minutes: set[datetime] = set()
         self._history_retry_at: datetime | None = None
@@ -538,16 +534,16 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self.trail_active = False
         self._entry_pending_direction = 0
         self._entry_minute: datetime | None = None
+        self._entry_on_tick = False
         self._entry_filled_minute: datetime | None = None
         self._last_exit_minute: datetime | None = None
         self._exit_sent_at: datetime | None = None
         self._exit_reason: str | None = None
         self._cancel_only = False
         self._observed_minute: datetime | None = None
-        self._skip_entry_minute: datetime | None = None
         self._last_tick_at: datetime | None = None
-        self._minute_prices: list[float] = []
-        self._minute_scan_index = 0
+        self._observed_price: float | None = None
+        self._entry_attempted = False
         self._last_checkpoint: dict | None = None
         self._checkpoint_pending: dict | None = None
         self._checkpoint_task: asyncio.Task | None = None
@@ -681,8 +677,6 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             "reference_high": self.reference_high,
             "reference_low": self.reference_low,
             "reference_invalid": self._reference_invalid,
-            "long_armed": self.long_armed,
-            "short_armed": self.short_armed,
             "last_completed_minute": (
                 self._last_completed_minute.isoformat() if self._last_completed_minute else None
             ),
@@ -695,6 +689,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             "trail_active": self.trail_active,
             "entry_pending_direction": self._entry_pending_direction,
             "entry_minute": self._entry_minute.isoformat() if self._entry_minute else None,
+            "entry_on_tick": self._entry_on_tick,
             "entry_filled_minute": (
                 self._entry_filled_minute.isoformat() if self._entry_filled_minute else None
             ),
@@ -759,13 +754,8 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 return False
             if reference_invalid and reference_high is not None:
                 return False
-            long_armed = state.get("long_armed")
-            short_armed = state.get("short_armed")
-            if (
-                type(long_armed) is not bool
-                or type(short_armed) is not bool
-                or long_armed != short_armed
-            ):
+            entry_on_tick = state.get("entry_on_tick", False)
+            if type(entry_on_tick) is not bool:
                 return False
             last_completed_minute = self._optional_datetime(
                 state.get("last_completed_minute")
@@ -806,6 +796,9 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 if favorable < 0:
                     return False
                 expected_stop, should_be_active = self._stop_for_best(direction, entry_price, best_price)
+                # An open trade may already have a breakeven stop from the previous version.
+                if trail_active and 20 <= favorable < STOP_LOCK_TRIGGER and abs(stop - entry_price) <= 1e-8:
+                    expected_stop, should_be_active = entry_price, True
                 if trail_active != should_be_active:
                     return False
                 expected_target = entry_price + direction * self.params.target_points
@@ -835,8 +828,6 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self.reference_high = reference_high
         self.reference_low = reference_low
         self._reference_invalid = reference_invalid
-        self.long_armed = long_armed
-        self.short_armed = short_armed
         self._last_completed_minute = last_completed_minute
         self._live_risk_minutes = live_risk_minutes
         self._direction = direction
@@ -847,6 +838,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self.trail_active = trail_active
         self._entry_pending_direction = pending
         self._entry_minute = entry_minute
+        self._entry_on_tick = entry_on_tick
         self._entry_filled_minute = entry_filled_minute
         self._last_exit_minute = last_exit_minute
         self._exit_sent_at = exit_sent_at
@@ -1048,8 +1040,6 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self.day = day
         self.reference_high = None
         self.reference_low = None
-        self.long_armed = True
-        self.short_armed = True
         self._last_completed_minute = None
         self._history_retry_at = None
         self._reference_rows = []
@@ -1057,10 +1047,9 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self._reference_invalid = False
         self._last_exit_minute = None
         self._observed_minute = None
-        self._skip_entry_minute = None
         self._last_tick_at = None
-        self._minute_prices = []
-        self._minute_scan_index = 0
+        self._observed_price = None
+        self._entry_attempted = False
         if isinstance(self.ctx, HalfDeltaOptionLegs):
             self.ctx.invalidate_option_snapshot()
         self._clear_trade()
@@ -1075,6 +1064,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self.trail_active = False
         self._entry_pending_direction = 0
         self._entry_minute = None
+        self._entry_on_tick = False
         self._entry_filled_minute = None
         self._exit_sent_at = None
         self._exit_reason = None
@@ -1090,23 +1080,16 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         indian_time = now.time()
         if REFERENCE_MINUTE <= indian_time < FINAL_MINUTE:
             self.ctx.warm_option_contracts()
-        # Prime the pair during the reference minute for the initial 09:17 arming.
-        # Keep the pair warm after first arming so a close-inside re-arm can trade immediately.
-        initial = REFERENCE_MINUTE <= indian_time < ENTRIES_FROM
-        armed = (
-            self.reference_high is not None and self.reference_low is not None
-            and (self.long_armed or self.short_armed)
-        )
         if REFERENCE_MINUTE <= indian_time < FINAL_MINUTE and not self._cancel_only and (
-            initial or armed or self.ctx.option_warmup_started
+            indian_time < ENTRIES_FROM or self.reference_high is not None or self.ctx.option_warmup_started
         ):
             self.ctx.warm_option_snapshot()
 
     async def on_tick(self, tick: Tick) -> None:
         now = tick.at.astimezone(IST)
-        if now.weekday() >= 5 or before_market_open(tick.at) or not (
-            isfinite(tick.price) and tick.price > 0
-        ):
+        if now.weekday() >= 5 or before_market_open(tick.at) or not (isfinite(tick.price) and tick.price > 0):
+            return
+        if self._last_tick_at is not None and now < self._last_tick_at:
             return
         await self._roll_session(now)
         self._observe(now, tick.price)
@@ -1129,29 +1112,13 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             if self.ctx.position or self._entry_pending_direction or self._cancel_only:
                 await self._manage_live_price(tick.price, now)
                 await self._reconcile_transitions(now)
-                if self.reference_high is not None and self.reference_low is not None:
+                if (self.ctx.position or self._entry_pending_direction) and self.reference_high is not None:
                     await self._sync_completed_minutes(now)
                     await self._reconcile_transitions(now)
-                return
-        if getattr(self.ctx, "order_pending", False):
-            return
-        if not await self._ensure_reference(now):
-            return
-        history_current = await self._sync_completed_minutes(now)
-        await self._reconcile_transitions(now)
-        self._warm_option_snapshot(now)
-        if self.ctx.position:
-            await self._manage_live_price(tick.price, now)
-            return
-        if not history_current or self._entry_pending_direction:
-            return
-        if not (ENTRIES_FROM <= now.time() < FINAL_MINUTE):
-            return
-        minute = _minute_start(now)
-        if self._last_exit_minute == minute or self._skip_entry_minute == minute:
-            return
-        await self._maybe_enter(now)
-        await self._reconcile_transitions(now)
+        if not (self.ctx.position or self._entry_pending_direction or self._cancel_only
+                or getattr(self.ctx, "order_pending", False)) and await self._ensure_reference(now):
+            self._warm_option_snapshot(now)
+            await self._maybe_enter(now)
 
     async def on_clock(self, now: datetime) -> None:
         now = now.astimezone(IST)
@@ -1163,27 +1130,12 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         if (self.ctx.position or self._entry_pending_direction or self._cancel_only) and self.day != now.date():
             await self._request_exit(now, "overnight position found; flattening")
             return
-        history_current = False
         if now.time() >= ENTRIES_FROM and await self._ensure_reference(now):
-            history_current = await self._sync_completed_minutes(now)
+            if self.ctx.position or self._entry_pending_direction:
+                await self._sync_completed_minutes(now)
+                await self._reconcile_transitions(now)
             self._warm_option_snapshot(now)
-        minute = _minute_start(now)
-        if (
-            history_current
-            and not self.ctx.position
-            and not self._entry_pending_direction
-            and not self._cancel_only
-            and not getattr(self.ctx, "order_pending", False)
-            and ENTRIES_FROM <= now.time() < FINAL_MINUTE
-            and self._observed_minute == minute
-            and self._last_exit_minute != minute
-            and self._skip_entry_minute != minute
-        ):
-            # A reference/history request may have gated the tick that crossed. The observed
-            # minute path is retained, so the clock can apply that same tester trigger once the
-            # required completed candles become available even if no new tick arrives.
             await self._maybe_enter(now)
-            await self._reconcile_transitions(now)
         if (self.ctx.position or self._entry_pending_direction or self._cancel_only) and now.time() >= LIVE_SQUARE_OFF:
             await self._request_exit(now, "live end-of-day exit at 15:29:45")
         await self._retry_exit(now)
@@ -1201,29 +1153,10 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         await self._save_checkpoint()
 
     def _observe(self, now: datetime, price: float) -> None:
-        minute = _minute_start(now)
-        if minute != self._observed_minute:
-            previous = self._observed_minute
-            continuous_edge = (
-                previous is not None
-                and minute - previous == timedelta(minutes=1)
-                and self._last_tick_at is not None
-                and timedelta(0) <= minute - self._last_tick_at <= OPEN_EDGE
-                and timedelta(0) <= now - minute <= OPEN_EDGE
-            )
-            timestamped_open = now.second == 0
-            if not (timestamped_open or continuous_edge):
-                # Starting/reconnecting part-way through a minute cannot establish its open or
-                # which boundary crossed first. Do not manufacture a gap from a delayed tick.
-                self._skip_entry_minute = minute
-            else:
-                self._skip_entry_minute = None
-            self._minute_prices = [float(price)]
-            self._minute_scan_index = 0
-        else:
-            self._minute_prices.append(float(price))
-        self._observed_minute = minute
+        self._observed_minute = _minute_start(now)
         self._last_tick_at = now
+        self._observed_price = float(price)
+        self._entry_attempted = False
 
     @staticmethod
     def _reference_range(rows: list[Candle]) -> tuple[float, float]:
@@ -1261,7 +1194,6 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             self.ctx.log(f"session disabled: unusable 09:16 reference ({error})")
             await self._save_checkpoint()
             return False
-        self.long_armed = self.short_armed = True
         self._last_completed_minute = reference_at
         self._history_retry_at = None
         self.ctx.log(f"froze 09:16 NIFTY range: {self.reference_low:.2f}-{self.reference_high:.2f}")
@@ -1315,8 +1247,15 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 and self._exit_reason is None
                 and start not in self._live_risk_minutes
             )
-            outcome: tuple[float, str] | None = None
-            if logical_trade and start == self._entry_minute:
+            outcome: _PathExit | None = None
+            if logical_trade and start == self._entry_minute and self._entry_on_tick:
+                # A re-entry can occur after either extreme. OHLC alone cannot safely
+                # reconstruct any unobserved part of this entry minute after a restart.
+                await self._request_exit(
+                    now, f"cannot recover intraminute entry from completed {start:%H:%M} NIFTY minute",
+                    event_minute=start,
+                )
+            elif logical_trade and start == self._entry_minute:
                 # The deterministic path separates prices before the breakout from prices after
                 # it, so recovery can enforce an entry-minute TP/SL without treating a pre-entry
                 # extreme as a hit.
@@ -1328,17 +1267,15 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                     self._direction < 0,
                 )
                 if breakout is not None and breakout.direction == self._direction:
-                    outcome = self._entry_path_exit(breakout.remaining_path)
+                    outcome = self._trade_path_exit(breakout.remaining_path, older_position=False)
             elif logical_trade and start > self._entry_minute:
-                outcome = self._older_position_exit(candle)
+                outcome = self._trade_path_exit(self._path(candle), older_position=True)
             if outcome is not None:
-                price, reason = outcome
                 await self._request_exit(
                     now,
-                    f"{reason} {price:.2f} detected from completed {start:%H:%M} NIFTY minute",
+                    f"{outcome.reason} {outcome.price:.2f} detected from completed {start:%H:%M} NIFTY minute",
                     event_minute=start,
                 )
-            self._set_armed_from_close(candle.close)
             self._last_completed_minute = start
             self._live_risk_minutes.discard(start)
             if start.time() == FINAL_MINUTE and self.ctx.position:
@@ -1350,78 +1287,51 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         return True
 
     async def _maybe_enter(self, now: datetime) -> None:
-        breakout = self._next_live_breakout()
-        if breakout is None:
+        minute = _minute_start(now)
+        price = self._observed_price
+        if (
+            not ENTRIES_FROM <= now.time() < FINAL_MINUTE
+            or self._observed_minute != minute or self._last_tick_at is None or self._last_tick_at > now
+            or self._entry_attempted or price is None
+            or self.reference_high is None or self.reference_low is None
+            or self.ctx.position or self._entry_pending_direction or self._cancel_only
+            or getattr(self.ctx, "order_pending", False)
+        ):
             return
-        direction = breakout.direction
+        direction = self._outside_side(price, self.reference_high, self.reference_low)
+        if not direction:
+            return
+
+        self._entry_attempted = True
         mark_trace = getattr(self.ctx, "start_execution_trace", None)
         if mark_trace is not None:
             mark_trace()
-        # One fill cancels both entry sides for the rest of this minute. The immediately
-        # completed candle close will set their shared state again for the next minute.
-        self.long_armed = self.short_armed = False
-        self._install_trade(direction, breakout.entry, _minute_start(now))
+        # When flat, historical closes cannot change entry eligibility. Advance the
+        # recovery cursor without waiting for history before submitting a live signal.
+        previous = minute - timedelta(minutes=1)
+        if self._last_completed_minute is None or self._last_completed_minute < previous:
+            self._last_completed_minute = previous
+        self._install_trade(direction, price, minute)
+        self._entry_on_tick = True
         self._entry_pending_direction = direction
         reason = (
-            f"{'long' if direction > 0 else 'short'} fresh cross; {breakout.fill_mode} entry "
-            f"{breakout.entry:.2f}; in-memory stop {self.stop:.2f}; "
-            f"safety target {self.target:.2f}"
+            f"{'long' if direction > 0 else 'short'} outside range; spot tick entry "
+            f"{price:.2f}; in-memory stop {self.stop:.2f}; safety target {self.target:.2f}"
         )
         if direction > 0:
             await self.ctx.buy(reason=reason, product=Product.INTRADAY)
         else:
             await self.ctx.sell(reason=reason, product=Product.INTRADAY)
-        # The broker request is deliberately sent before this durable checkpoint. Reconciliation
-        # can recover an accepted option order after a crash; keeping database I/O out of the
-        # trigger-to-submit path is more important for this latency-sensitive strategy.
+        if self.ctx.position or getattr(self.ctx, "order_pending", False):
+            self._live_risk_minutes.add(minute)
+        # Submit first. The runner separately persists the immutable order snapshot.
         await self._save_checkpoint()
-        await asyncio.sleep(0)  # start the post-dispatch writer without waiting for its I/O
+        await asyncio.sleep(0)
         await self._reconcile_transitions(now)
-        if self.ctx.position or self._entry_pending_direction:
-            for price in breakout.remaining_path[1:]:
-                await self._manage_live_price(price, now)
-                if self._exit_reason is not None or not self._direction:
-                    break
 
-    def _next_live_breakout(self) -> _Breakout | None:
-        """Evaluate only prices appended since the previous live trigger check."""
-        if (not self._minute_prices
-                or self.reference_high is None or self.reference_low is None):
-            return None
-
-        prices = self._minute_prices
-        high, low = self.reference_high, self.reference_low
-        checked = min(self._minute_scan_index, len(prices))
-
-        if checked == 0:
-            opened = prices[0]
-            if self.long_armed and opened >= high:
-                self._minute_scan_index = len(prices)
-                return _Breakout(
-                    1, opened, "gap" if opened > high else "boundary", tuple(prices),
-                )
-            if self.short_armed and opened <= low:
-                self._minute_scan_index = len(prices)
-                return _Breakout(
-                    -1, opened, "gap" if opened < low else "boundary", tuple(prices),
-                )
-            checked = 1
-
-        for end_index in range(max(1, checked), len(prices)):
-            start, end = prices[end_index - 1], prices[end_index]
-            if end > start and self.long_armed and start < high <= end:
-                self._minute_scan_index = len(prices)
-                return _Breakout(
-                    1, high, "boundary", (high,) + tuple(prices[end_index:]),
-                )
-            if end < start and self.short_armed and end <= low < start:
-                self._minute_scan_index = len(prices)
-                return _Breakout(
-                    -1, low, "boundary", (low,) + tuple(prices[end_index:]),
-                )
-
-        self._minute_scan_index = len(prices)
-        return None
+    @staticmethod
+    def _outside_side(price: float, high: float, low: float) -> int:
+        return int(price > high) - int(price < low)
 
     def _install_trade(self, direction: int, entry: float, minute: datetime) -> None:
         self._direction = direction
@@ -1434,13 +1344,6 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self._entry_filled_minute = None
         self._exit_sent_at = None
         self._exit_reason = None
-
-    def _set_armed_from_close(self, close: float) -> None:
-        """Set both entry sides for the next minute from one strict close-inside test."""
-        if self.reference_high is None or self.reference_low is None:
-            return
-        armed = self.reference_low < float(close) < self.reference_high
-        self.long_armed = self.short_armed = armed
 
     async def _manage_live_price(self, price: float, now: datetime) -> None:
         if now.time() >= LIVE_SQUARE_OFF:
@@ -1604,18 +1507,40 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 return _Breakout(-1, low, "boundary", (low,) + path[index + 1 :])
         return None
 
+    @classmethod
+    def _first_outside_breakout(cls, path: tuple[float, ...], high: float, low: float) -> _Breakout | None:
+        opened = path[0]
+        direction = cls._outside_side(opened, high, low)
+        if direction:
+            return _Breakout(direction, opened, "outside", path)
+        for index, (start, end) in enumerate(zip(path, path[1:]), start=1):
+            if start <= high < end:
+                return _Breakout(1, high, "boundary", (high,) + path[index:])
+            if end < low <= start:
+                return _Breakout(-1, low, "boundary", (low,) + path[index:])
+        return None
+
+    @staticmethod
+    def _path_after_level(path: tuple[float, ...], level: float, direction: int) -> tuple[float, ...]:
+        for index, (start, end) in enumerate(zip(path, path[1:]), start=1):
+            if (
+                direction * (end - start) > 0
+                and direction * (level - start) >= 0
+                and direction * (end - level) >= 0
+            ):
+                return (level,) + path[index:]
+        raise RuntimeError("resting level was reachable but missing from the OHLC path")
+
     def _stop_reason(self) -> str:
         return "trailing SL" if self.trail_active else "initial SL"
 
     def _stop_for_best(self, direction: int, entry: float, best: float) -> tuple[float, bool]:
-        favorable = direction * (best - entry)
-        for trigger, locked in reversed(STOP_LOCK_STAGES):
-            if favorable >= trigger:
-                return entry + direction * locked, True
+        if direction * (best - entry) >= STOP_LOCK_TRIGGER:
+            return entry + direction * STOP_LOCK_POINTS, True
         return entry - direction * self.params.stop_points, False
 
     def _ratchet_stop(self, price: float) -> None:
-        """Tighten the in-memory stop at the two favorable price thresholds."""
+        """Lock in the stop once the favorable price reaches the trigger."""
         if not self._direction or self.entry_price is None or self.stop is None or self.best_price is None:
             raise RuntimeError("open option position has incomplete trailing-stop state")
         if self._direction * (price - self.best_price) <= 0:
@@ -1623,7 +1548,9 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         old_stop = self.stop
         was_active = self.trail_active
         self.best_price = float(price)
-        self.stop, self.trail_active = self._stop_for_best(self._direction, self.entry_price, self.best_price)
+        candidate, active = self._stop_for_best(self._direction, self.entry_price, self.best_price)
+        if self._direction * (candidate - old_stop) > 0:
+            self.stop, self.trail_active = candidate, active
         if self.stop != old_stop:
             reason = "ratchet" if was_active else "activation"
             log_stop_change = getattr(self.ctx, "log", None)
@@ -1636,7 +1563,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
 
     def _trade_path_exit(
         self, path: tuple[float, ...], *, older_position: bool,
-    ) -> tuple[float, str] | None:
+    ) -> _PathExit | None:
         """Apply one deterministic OHLC path to the current trade and trailing state.
 
         Entry-bar paths begin at the logical fill and contain only the remaining assumed path.
@@ -1661,14 +1588,14 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             pre_open_stop = self.stop
             if self._direction > 0:
                 if opened <= pre_open_stop:
-                    return opened, self._stop_reason()
+                    return _PathExit(opened, self._stop_reason(), points)
                 if opened >= self.target:
-                    return self.target, "TP"
+                    return _PathExit(self.target, "TP", points)
             else:
                 if opened >= pre_open_stop:
-                    return opened, self._stop_reason()
+                    return _PathExit(opened, self._stop_reason(), points)
                 if opened <= self.target:
-                    return self.target, "TP"
+                    return _PathExit(self.target, "TP", points)
 
             # A favorable opening gap ratchets first. The resulting current stop has priority
             # whenever it is reachable anywhere in the whole older bar. If it is not reachable,
@@ -1681,34 +1608,30 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 resting_stop_hit = max(points) >= self.stop
                 target_hit = min(points) <= self.target
             if resting_stop_hit:
-                return self.stop, self._stop_reason()
+                remaining = self._path_after_level(points, self.stop, -self._direction)
+                return _PathExit(self.stop, self._stop_reason(), remaining)
             if target_hit:
-                return self.target, "TP"
+                remaining = self._path_after_level(points, self.target, self._direction)
+                return _PathExit(self.target, "TP", remaining)
 
         start = points[0]
-        for end in points[1:]:
+        for index, end in enumerate(points[1:], start=1):
             if self._direction > 0:
                 if end < start and end <= self.stop <= start:
-                    return self.stop, self._stop_reason()
+                    return _PathExit(self.stop, self._stop_reason(), (self.stop,) + points[index:])
                 if end > start:
                     if start <= self.target <= end:
-                        return self.target, "TP"
+                        return _PathExit(self.target, "TP", (self.target,) + points[index:])
                     self._ratchet_stop(end)
             else:
                 if end > start and start <= self.stop <= end:
-                    return self.stop, self._stop_reason()
+                    return _PathExit(self.stop, self._stop_reason(), (self.stop,) + points[index:])
                 if end < start:
                     if end <= self.target <= start:
-                        return self.target, "TP"
+                        return _PathExit(self.target, "TP", (self.target,) + points[index:])
                     self._ratchet_stop(end)
             start = end
         return None
-
-    def _entry_path_exit(self, remaining: tuple[float, ...]) -> tuple[float, str] | None:
-        return self._trade_path_exit(remaining, older_position=False)
-
-    def _older_position_exit(self, candle: Candle) -> tuple[float, str] | None:
-        return self._trade_path_exit(self._path(candle), older_position=True)
 
     async def on_backtest_candle(self, candle: Candle) -> None:
         """Replay the strategy over a deterministic one-minute OHLC path."""
@@ -1732,7 +1655,6 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                     start.date().isoformat(), self.ctx.symbol, error,
                 )
             else:
-                self.long_armed = self.short_armed = True
                 self._last_completed_minute = datetime.combine(start.date(), REFERENCE_MINUTE, tzinfo=IST)
         if self.reference_high is None or self.reference_low is None:
             self.ctx.mark(float(candle.close), start)
@@ -1741,52 +1663,47 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             self.ctx.mark(float(candle.close), start)
             return
 
-        exited = False
-        if self.ctx.position:
-            outcome = self._older_position_exit(candle)
-            if outcome is not None:
-                await self.ctx.exit_at(outcome[0], start, outcome[1])
-                self._last_exit_minute = start
-                self._clear_trade()
-                exited = True
-
-        if start.time() == FINAL_MINUTE:
+        path = self._path(candle)
+        older_position = bool(self.ctx.position)
+        while path:
             if self.ctx.position:
-                await self.ctx.exit_at(float(candle.close), start, "EOD after 15:29 close")
+                outcome = self._trade_path_exit(path, older_position=older_position)
+                if outcome is None:
+                    for price in path:
+                        self.ctx.mark(price, start)
+                    break
+                traversed = len(path) - len(outcome.remaining_path) + 1
+                for price in path[:traversed]:
+                    self.ctx.mark(price, start)
+                self.ctx.mark(outcome.price, start)
+                await self.ctx.exit_at(outcome.price, start, outcome.reason)
                 self._last_exit_minute = start
                 self._clear_trade()
-            self.ctx.mark(float(candle.close), start)
-            self._set_armed_from_close(candle.close)
-            self._last_completed_minute = start
-            return
-
-        if not self.ctx.position and not exited:
-            breakout = self._first_breakout(
-                self._path(candle),
-                self.reference_high,
-                self.reference_low,
-                self.long_armed,
-                self.short_armed,
+                path = outcome.remaining_path
+                older_position = False
+                continue
+            if start.time() == FINAL_MINUTE:
+                break
+            breakout = self._first_outside_breakout(path, self.reference_high, self.reference_low)
+            if breakout is None:
+                break
+            self._install_trade(breakout.direction, breakout.entry, start)
+            reason = (
+                f"{'long' if breakout.direction > 0 else 'short'} {breakout.fill_mode} "
+                f"entry {breakout.entry:.2f}; stop {self.stop:.2f}; target {self.target:.2f}"
             )
-            if breakout is not None:
-                self._install_trade(breakout.direction, breakout.entry, start)
-                reason = (
-                    f"{'long' if breakout.direction > 0 else 'short'} {breakout.fill_mode} "
-                    f"entry {breakout.entry:.2f}; stop {self.stop:.2f}; target {self.target:.2f}"
-                )
-                if breakout.direction > 0:
-                    await self.ctx.buy_at(breakout.entry, start, reason)
-                else:
-                    await self.ctx.sell_at(breakout.entry, start, reason)
-                self.long_armed = self.short_armed = False
-                if self.ctx.position:
-                    outcome = self._entry_path_exit(breakout.remaining_path)
-                    if outcome is not None:
-                        await self.ctx.exit_at(outcome[0], start, outcome[1])
-                        self._last_exit_minute = start
-                        self._clear_trade()
+            if breakout.direction > 0:
+                await self.ctx.buy_at(breakout.entry, start, reason)
+            else:
+                await self.ctx.sell_at(breakout.entry, start, reason)
+            if not self.ctx.position:
+                self._clear_trade()
+                break
+            path = breakout.remaining_path
 
-        for price in self._path(candle)[1:]:
-            self.ctx.mark(price, start)
-        self._set_armed_from_close(candle.close)
+        if start.time() == FINAL_MINUTE and self.ctx.position:
+            await self.ctx.exit_at(float(candle.close), start, "EOD after 15:29 close")
+            self._last_exit_minute = start
+            self._clear_trade()
+        self.ctx.mark(float(candle.close), start)
         self._last_completed_minute = start
