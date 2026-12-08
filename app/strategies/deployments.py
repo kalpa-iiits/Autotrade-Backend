@@ -83,8 +83,6 @@ DEPLOYMENTS: list[Deployment] = [
             max_close_seconds=5,
         ),
         quantity=65,
-        # The strategy itself enforces one current exchange lot; retain the shared
-        # platform ceiling so deployment validation remains consistent.
         max_order_qty=1_800,
         max_position=1_800,
         max_orders_per_day=1_000,

@@ -168,9 +168,9 @@ class _OpeningCloseATMOptions(ATMOptionLegs):
             return None
         await self._wait_for_initial_book(contract.symbol, dispatch_before_ns)
         self.held = contract.symbol
-        self.expected_lot = int(contract.lot)
+        self.expected_quantity = int(contract.lot)
         return await self._ctx.buy(
-            self.expected_lot,
+            self.expected_quantity,
             f"{reason} on ATM {contract.kind} {contract.strike:g} {contract.expiry:%d %b}",
             symbol=contract.symbol,
             product=Product.INTRADAY,
@@ -647,7 +647,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         legs = self.legs
         if not self._finished and not self._halted:
             has_exposure = bool(self.ctx.position or getattr(self.ctx, "positions", {}))
-            expected_fill = self._entry_requested * legs.position == legs.expected_lot
+            expected_fill = self._entry_requested * legs.position == legs.expected_quantity
             # Invalidating a pending entry clears its direction until the order settles.
             if has_exposure and self._direction != self._entry_requested:
                 if not self._spot_recovery_pending or not expected_fill:
@@ -666,7 +666,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         if (
             not self.retry_zero_position_after_fill or mismatch.actual != 0
             or self._finished or self._halted or self.ctx.order_pending
-            or self.ctx.position != mismatch.expected or mismatch.expected != self.legs.expected_lot
+            or self.ctx.position != mismatch.expected or mismatch.expected != self.legs.expected_quantity
             or getattr(self.ctx, "positions", {}) != {mismatch.symbol: mismatch.expected}
         ):
             return False

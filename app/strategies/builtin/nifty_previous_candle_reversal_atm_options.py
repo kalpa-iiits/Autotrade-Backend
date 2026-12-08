@@ -5,8 +5,8 @@ The first candle starts at 09:15 IST and supplies the reference for the initial
 LONG at the second candle's open. A fresh late live start enters LONG on its first
 tick and waits for a fully observed candle to set the reversal boundary. Every
 boundary comes from the immediately preceding completed candle. Live execution maps
-LONG to one ATM call and SHORT to one ATM put. A reversal closes the held option
-before opening the opposite option.
+LONG to an ATM call and SHORT to an ATM put at the instance's configured quantity.
+A reversal closes the held option before opening the opposite option.
 
 The live hot path keeps candle state and the option catalogue in memory, pre-subscribes
 nearby ATM contracts, and opts into the runner's streamed-BBO pricing and monotonic
@@ -121,14 +121,14 @@ class _LiveBar:
 
 
 class ATMOptionLegs:
-    """Select and execute one live exchange lot of the current ATM CE or PE."""
+    """Select and execute the current ATM CE or PE in valid exchange lots."""
 
     def __init__(self, ctx, *, max_quote_age_ms: float, max_spread_pct: float) -> None:
         self._ctx = ctx
         self.max_quote_age_ms = float(max_quote_age_ms)
         self.max_spread_pct = float(max_spread_pct)
         self.held = ctx.held_symbol
-        self.expected_lot: int | None = None
+        self.expected_quantity: int | None = None
         self._contracts: tuple[OptionContract, ...] = ()
         self._contracts_day: date | None = None
         self._desired_preselected: set[str] = set()
@@ -175,7 +175,7 @@ class ATMOptionLegs:
         if held:
             contract = next((row for row in rows if row.symbol == held), None)
             if contract is not None:
-                self.expected_lot = int(contract.lot)
+                self.expected_quantity = int(contract.lot)
 
     def pick(self, direction: int, spot: float, today: date) -> OptionContract | None:
         return pick_atm_contract(
@@ -243,16 +243,24 @@ class ATMOptionLegs:
                 f"{'CE' if direction > 0 else 'PE'} contract"
             )
             return None
-        if contract.lot <= 0:
-            self._ctx.log(f"skipped ({reason}): invalid live lot size {contract.lot}")
+        lot = int(contract.lot)
+        if lot <= 0:
+            self._ctx.log(f"skipped ({reason}): invalid live lot size {lot}")
+            return None
+        quantity = self._ctx.quantity
+        if quantity < lot or quantity % lot:
+            self._ctx.log(
+                f"skipped ({reason}): configured quantity {quantity} must be a positive "
+                f"multiple of the {lot}-unit exchange lot"
+            )
             return None
         self.held = contract.symbol
-        self.expected_lot = int(contract.lot)
+        self.expected_quantity = quantity
         result = await self._ctx.buy(
-            int(contract.lot),
+            quantity,
             (
                 f"{reason}; ATM {'CE' if direction > 0 else 'PE'} "
-                f"{contract.strike:g} {contract.expiry:%d %b}; one live lot {contract.lot}"
+                f"{contract.strike:g} {contract.expiry:%d %b}; {quantity} units"
             ),
             symbol=contract.symbol,
             product=Product.INTRADAY,
@@ -269,7 +277,7 @@ class ATMOptionLegs:
             and not self._ctx.position
         ):
             self.held = None
-            self.expected_lot = None
+            self.expected_quantity = None
         return result
 
     async def exit(self, reason: str):
@@ -290,7 +298,7 @@ class ATMOptionLegs:
     def clear_held(self) -> None:
         if not self._ctx.position and not getattr(self._ctx, "order_pending", False):
             self.held = None
-            self.expected_lot = None
+            self.expected_quantity = None
 
     async def stop(self) -> None:
         task, self._preselection_task = self._preselection_task, None
@@ -314,7 +322,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
     description = (
         "Start LONG at the second NIFTY candle's open, or on the first live tick after a late "
         "start. Reverse 0.25 points beyond the prior "
-        "candle extreme and trade one ATM CE/PE lot after the old leg closes. Candles start "
+        "candle extreme and trade the configured ATM CE/PE quantity after the old leg closes. Candles start "
         "from 09:15 IST on the selected timeframe."
     )
     tags = ("NIFTY", "Reversal", "ATM options", "Low latency")
@@ -359,12 +367,12 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 "Equality is a hit; a gap is detected from the first live tick of the candle",
                 "At most one reversal per candle; there is no cooldown or daily signal cap",
             ]},
-            {"kind": "entry_long", "title": "LONG buys one ATM call", "conditions": [
+            {"kind": "entry_long", "title": "LONG buys the ATM call", "conditions": [
                 "Choose the nearest unexpired listed expiry, including same-day expiry",
                 "Choose the strike closest to live NIFTY; an exact tie chooses the lower strike",
-                "Use exactly one current exchange lot from the selected contract metadata",
+                "Use the configured quantity in whole exchange lots for the selected contract",
             ]},
-            {"kind": "entry_short", "title": "SHORT buys one ATM put", "conditions": [
+            {"kind": "entry_short", "title": "SHORT buys the ATM put", "conditions": [
                 "All signals come from NIFTY spot; option premium never creates a reversal",
                 "Sell the held option and wait for its terminal fill before selecting the new ATM",
                 f"New entries require BBO age <= {p.max_quote_age_ms:g} ms and spread <= "
@@ -551,7 +559,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
     def submission_recovery_state(self) -> dict:
         """Immutable pre-send state for the exact ATM entry being dispatched."""
         held = getattr(self.ctx, "held", None)
-        expected_lot = getattr(self.ctx, "expected_lot", None)
+        expected_quantity = getattr(self.ctx, "expected_quantity", None)
         direction = self._pending_direction
         if (
             direction not in (-1, 1)
@@ -574,8 +582,8 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             or bool(self.ctx.position)
             or bool(self.ctx.positions)
             or bool(getattr(self.ctx, "order_pending", False))
-            or not isinstance(expected_lot, int)
-            or expected_lot <= 0
+            or not isinstance(expected_quantity, int)
+            or expected_quantity <= 0
             or not isinstance(held, str)
             or not held.endswith(("CE", "PE"))
             or (-1 if held.endswith("PE") else 1) != direction
@@ -1052,14 +1060,14 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                     continue  # flatten any fills that raced the cutoff cancellation
                 if (
                     actual == requested == self._target_direction
-                    and self.ctx.expected_lot is not None
-                    and self.ctx.positions == {self.ctx.held: self.ctx.expected_lot}
+                    and self.ctx.expected_quantity is not None
+                    and self.ctx.positions == {self.ctx.held: self.ctx.expected_quantity}
                 ):
                     self._transition_started_at = None
                     self._last_action_at = None
                     return
                 self._begin_execution_recovery(
-                    "ATM entry did not fill the requested lot; syncing and closing residuals",
+                    "ATM entry did not fill the requested quantity; syncing and closing residuals",
                     skip_entry=self._target_direction == requested,
                 )
                 continue
@@ -1085,11 +1093,11 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
 
             if actual and actual == self._target_direction:
                 if (
-                    self.ctx.expected_lot is not None
-                    and self.ctx.actual_units != self.ctx.expected_lot
+                    self.ctx.expected_quantity is not None
+                    and self.ctx.actual_units != self.ctx.expected_quantity
                 ):
                     self._begin_execution_recovery(
-                        "live option quantity differs from one exchange lot", skip_entry=True,
+                        "live option quantity differs from the submitted quantity", skip_entry=True,
                     )
                     continue
                 self._transition_started_at = None

@@ -699,14 +699,18 @@ def test_flat_same_day_restart_after_a_put_entry(monkeypatch, manual_start):
         assert ctx.strategy_state["halted"]
 
 
-def test_equality_reversal_closes_the_call_before_opening_the_put():
+@pytest.mark.parametrize(("entry_quantity", "reversal_quantity"), [(65, 65), (130, 130), (130, 65)])
+def test_equality_reversal_closes_the_call_before_opening_the_put(entry_quantity, reversal_quantity):
     async def scenario():
         ctx = LiveOptionContext(defer_closes=True)
+        ctx.quantity = entry_quantity
         strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, 60)
         start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
         await strategy.on_start()
         await seed_0915_candle(strategy, ctx, start)
         await send_tick(strategy, ctx, 25_000, start + timedelta(minutes=1))
+        assert ctx.position == entry_quantity
+        ctx.quantity = reversal_quantity
 
         # Previous low 24,990 minus the fixed 0.25 buffer. Equality must trigger.
         await send_tick(
@@ -722,14 +726,30 @@ def test_equality_reversal_closes_the_call_before_opening_the_put():
         ctx.complete_pending_close()
         await strategy.on_clock(start + timedelta(minutes=1, seconds=11))
         await strategy.on_stop()
+        assert ctx.position == reversal_quantity
         return ctx
 
     ctx = asyncio.run(scenario())
-    assert [(o["side"], o["symbol"]) for o in ctx.orders] == [
-        ("BUY", "NFO:NIFTY26D0325000CE"),
-        ("SELL", "NFO:NIFTY26D0325000CE"),
-        ("BUY", "NFO:NIFTY26D0325000PE"),
+    assert [(o["side"], o["symbol"], o["quantity"]) for o in ctx.orders] == [
+        ("BUY", "NFO:NIFTY26D0325000CE", entry_quantity),
+        ("SELL", "NFO:NIFTY26D0325000CE", entry_quantity),
+        ("BUY", "NFO:NIFTY26D0325000PE", reversal_quantity),
     ]
+
+
+def test_configured_quantity_must_match_the_selected_contract_lot():
+    async def scenario():
+        ctx = LiveOptionContext()
+        ctx.quantity = 100
+        legs = ATMOptionLegs(ctx, max_quote_age_ms=250, max_spread_pct=2)
+        await legs.load_contracts(DAY)
+
+        assert await legs.open_direction(1, 25_000, DAY, "initial LONG") is None
+        assert not ctx.orders
+        assert "configured quantity 100" in ctx.logs[-1]
+        assert "65-unit exchange lot" in ctx.logs[-1]
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(("spot", "kind", "strike"), [
