@@ -8,8 +8,8 @@ strategy("NIFTY Second-Candle Breakout · 09:16 · Intraminute Re-entry",
 const string TZ = "Asia/Kolkata"
 const int REFERENCE_MINUTE = 9 * 60 + 16
 const int FIRST_ENTRY_MINUTE = 9 * 60 + 17
-const int LAST_ENTRY_MINUTE = 15 * 60 + 28
-const int SQUARE_OFF_MINUTE = 15 * 60 + 29
+const int CUTOFF_MINUTE = 15 * 60 + 10
+const int LAST_ENTRY_MINUTE = CUTOFF_MINUTE - 1
 const float INITIAL_STOP = 5.0
 const float TARGET = 440.0
 const float LOCK_TRIGGER = 80.0
@@ -21,7 +21,7 @@ if not (chart.is_standard and timeframe.isminutes and timeframe.multiplier == 1)
 
 int minuteIST = hour(time, TZ) * 60 + minute(time, TZ)
 int dayIST = year(time, TZ) * 10000 + month(time, TZ) * 100 + dayofmonth(time, TZ)
-int cutoff = timestamp(TZ, year(time, TZ), month(time, TZ), dayofmonth(time, TZ), 15, 29, 45)
+int cutoff = timestamp(TZ, year(time, TZ), month(time, TZ), dayofmonth(time, TZ), 15, 10)
 bool entryWindow = minuteIST >= FIRST_ENTRY_MINUTE and minuteIST <= LAST_ENTRY_MINUTE
 int direction = strategy.position_size > 0 ? 1 : strategy.position_size < 0 ? -1 : 0
 
@@ -66,8 +66,8 @@ float observedSpot = barstate.isrealtime or closeExecution ? close :
 if direction == 0 and awaitingInside and rangeReady and observedSpot > rangeLow and observedSpot < rangeHigh
     awaitingInside := false
 
-bool squareOff = minuteIST > SQUARE_OFF_MINUTE or (minuteIST == SQUARE_OFF_MINUTE and
-     (closeExecution or (barstate.isrealtime and timenow >= cutoff)))
+bool squareOff = minuteIST >= CUTOFF_MINUTE or (minuteIST == LAST_ENTRY_MINUTE and
+     (barstate.isrealtime ? timenow >= cutoff : closeExecution))
 bool historyEntryWindow = rangeReady and ((minuteIST == REFERENCE_MINUTE and closeExecution) or
      (entryWindow and (minuteIST < LAST_ENTRY_MINUTE or not closeExecution)))
 

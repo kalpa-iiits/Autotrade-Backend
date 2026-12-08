@@ -1225,24 +1225,36 @@ def test_replay_does_not_enter_on_equality_without_an_outside_tick():
     assert ctx.entries == []
 
 
-def test_1529_flattens_at_close_and_cannot_open_a_new_position():
+@pytest.mark.parametrize(
+    ("cutoff_bar", "exit_price"),
+    [
+        (candle("15:09", 110.4, 110.8, 108, 109), 109),
+        (candle("15:10", 106, 115, 99, 111), 106),
+    ],
+)
+def test_replay_flattens_at_1510(cutoff_bar, exit_price):
     strategy, ctx = make_replay()
     replay(
         strategy,
         *reference_minutes(),
         candle("09:17", 100, 110.5, 99, 110.4),
-        candle("15:29", 110.4, 110.8, 108, 109),
+        cutoff_bar,
+        candle("15:11", 100, 115, 99, 111),
     )
-    assert ctx.exits[-1][0] == 109
-    assert "15:29" in ctx.exits[-1][2] or "eod" in ctx.exits[-1][2].lower()
+    assert len(ctx.entries) == 1
+    assert [event[:2] for event in ctx.exits] == [(exit_price, at("15:10"))]
+    assert "15:10" in ctx.exits[0][2]
 
-    flat_strategy, flat_ctx = make_replay()
+
+def test_replay_can_enter_during_final_pre_cutoff_minute():
+    strategy, ctx = make_replay()
     replay(
-        flat_strategy,
+        strategy,
         *reference_minutes(),
-        candle("15:29", 100, 115, 99, 111),
+        candle("15:09", 100, 112, 99, 111),
     )
-    assert flat_ctx.entries == []
+    assert [event[:3] for event in ctx.entries] == [("BUY", 110, at("15:09"))]
+    assert [event[:2] for event in ctx.exits] == [(111, at("15:10"))]
 
 
 def test_rules_and_deployment_describe_exact_option_execution():
@@ -1256,7 +1268,7 @@ def test_rules_and_deployment_describe_exact_option_execution():
         + [rule["title"] for rule in rules]
         + [condition for rule in rules for condition in rule["conditions"]]
     ).lower()
-    assert "09:16" in text and "09:17" in text and "15:29" in text
+    assert "09:16" in text and "09:17" in text and "15:10" in text
     assert ("0.50" in text or "0.5" in text) and "call" in text and "put" in text
     assert "440" in text and "breakeven" not in text
     assert "80 favorable" in text and "lock 50" in text
@@ -2213,7 +2225,7 @@ def test_failed_zero_fill_cancellation_is_retried_on_the_next_tick():
     assert strategy._entry_pending_direction == 0
 
 
-def test_live_clock_cancels_zero_fill_entry_at_152945():
+def test_live_clock_cancels_zero_fill_entry_at_1510():
     class CancellableCtx(LiveStrategyCtx):
         async def cancel_pending_entry(self, reason):
             self.order_pending = False
@@ -2222,12 +2234,12 @@ def test_live_clock_cancels_zero_fill_entry_at_152945():
     strategy.day = DAY
     strategy.reference_high = 110.0
     strategy.reference_low = 95.0
-    strategy._last_completed_minute = at("15:28")
-    strategy._install_trade(1, 110.0, at("15:28"))
+    strategy._last_completed_minute = at("15:09")
+    strategy._install_trade(1, 110.0, at("15:09"))
     strategy._entry_pending_direction = 1
     ctx.order_pending = True
 
-    asyncio.run(strategy.on_clock(at("15:29").replace(second=45)))
+    asyncio.run(strategy.on_clock(at("15:10")))
 
     assert not ctx.order_pending
     assert strategy._entry_pending_direction == 0
@@ -2260,18 +2272,39 @@ def test_partial_fill_uses_broker_first_fill_minute_for_history_recovery():
     assert strategy._exit_reason is not None and "10:01" in strategy._exit_reason
 
 
-def test_live_clock_submits_end_of_day_exit_at_152945():
+@pytest.mark.parametrize("event", ["clock", "tick"])
+def test_live_submits_end_of_day_exit_at_1510(event):
     strategy, ctx = make_live()
     prime_live_trade(strategy, ctx)
-    strategy._last_completed_minute = at("15:28")
+    strategy._last_completed_minute = at("15:08")
 
-    asyncio.run(strategy.on_clock(at("15:29").replace(second=44)))
+    async def handle(moment):
+        if event == "clock":
+            await strategy.on_clock(moment)
+        else:
+            await strategy.on_tick(Tick(ctx.symbol, 112.0, moment))
+
+    asyncio.run(handle(at("15:09").replace(second=59)))
     assert ctx.exit_calls == []
 
-    asyncio.run(strategy.on_clock(at("15:29").replace(second=45)))
+    asyncio.run(handle(at("15:10")))
     assert len(ctx.exit_calls) == 1
-    assert "15:29:45" in ctx.exit_calls[0][0]
+    assert "15:10" in ctx.exit_calls[0][0]
     assert ctx.position == 0
+
+
+def test_live_cutoff_blocks_fresh_entry_on_clock_and_ticks():
+    strategy, ctx = make_live()
+    strategy.day = DAY
+    strategy.reference_high = 110.0
+    strategy.reference_low = 95.0
+
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 112.0, at("15:10"))))
+    asyncio.run(strategy.on_clock(at("15:10")))
+    asyncio.run(strategy.on_tick(Tick(ctx.symbol, 93.0, at("15:11"))))
+
+    assert strategy.entry_armed
+    assert ctx.entry_sides == []
 
 
 def test_mid_minute_cold_start_enters_without_waiting_for_a_new_minute():
