@@ -262,6 +262,9 @@ class ATMOptionLegs:
             selected = self.signal_option or f"ATM {'CE' if direction > 0 else 'PE'}"
             self._ctx.log(f"skipped ({reason}): {selected} is unavailable for entry")
             return None
+        if contract.symbol in getattr(self._ctx, "external_long_options", ()):
+            self._ctx.log(f"skipped ({reason}): {contract.symbol} has a separate manual long position")
+            return None
         lot = int(contract.lot)
         if lot <= 0:
             self._ctx.log(f"skipped ({reason}): invalid live lot size {lot}")
@@ -358,11 +361,17 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
     default_timeframe = "1m"
     capital_sizing = False
     reconcile_option_positions = True
+    reconcile_external_nifty_longs = True
     trade_without_periodic_snapshot = True
     resume_pending_option_entries = False
     low_latency_option_pricing = True
     low_latency_order_submission = True
     clock_interval = 0.25
+
+    @classmethod
+    def reconciles_all_options(cls, symbol: str) -> bool:
+        return cls.reconcile_option_positions and NIFTY_OPTION_SYMBOL.fullmatch(symbol) is None
+
     backtest_note = (
         f"Select NIFTY spot, a listed option, or a futures contract in the instrument search. "
         f"The reversal uses the selected instrument's candles and exits at the first 1-minute "

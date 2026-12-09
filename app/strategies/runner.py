@@ -3061,6 +3061,7 @@ class StrategyRunner:
             snapshot_unavailable = False
             acquired: list[asyncio.Lock] = []
             reconciled: dict[int, dict[str, int]] = {}
+            instance_failures: dict[int, str] = {}
             live_audit = {
                 inst: inst.execution_revision for inst in instances
                 if inst.strategy.reconcile_external_nifty_longs or inst.strategy.independent_option_legs
@@ -3091,7 +3092,10 @@ class StrategyRunner:
                     raise PeriodicSnapshotUnavailable(f"Could not read broker positions/orders: {exc}") from exc
                 for inst in instances:
                     if self.running.get(inst.id) is inst:
-                        reconciled[inst.id] = await self._reconcile_broker_state(inst.config, service, snapshot)
+                        try:
+                            reconciled[inst.id] = await self._reconcile_broker_state(inst.config, service, snapshot)
+                        except StrategyError as exc:
+                            instance_failures[inst.id] = f"{type(exc).__name__}: {exc}"
             except Exception as exc:
                 failure = f"{type(exc).__name__}: {exc}"
                 retry = _retryable(exc)
@@ -3108,16 +3112,16 @@ class StrategyRunner:
                 continue
             if failure is None:
                 self._external_nifty_longs.update(reconciled)
-            if failure:
-                for inst in instances:
-                    if self.running.get(inst.id) is inst:
-                        if snapshot_unavailable and inst.strategy.trade_without_periodic_snapshot:
-                            log.warning("Strategy %s: periodic audit deferred; trading continues (%s)",
-                                        inst.id, failure)
-                            continue
-                        await self.stop(inst.id, "error", _with_retry_note(failure) if retry else failure)
-                        if retry:
-                            self._schedule_retry(inst.id)
+            for inst in instances:
+                error = failure or instance_failures.get(inst.id)
+                if error is None or self.running.get(inst.id) is not inst:
+                    continue
+                if snapshot_unavailable and inst.strategy.trade_without_periodic_snapshot:
+                    log.warning("Strategy %s: periodic audit deferred; trading continues (%s)", inst.id, error)
+                    continue
+                await self.stop(inst.id, "error", _with_retry_note(error) if retry else error)
+                if retry:
+                    self._schedule_retry(inst.id)
 
     # ---------- retrying instances stopped by a temporary broker problem ----------
 
@@ -5535,6 +5539,7 @@ class StrategyRunner:
         owned_ids: set[str] = set()
         recorded_open: set[str] = set()
         instance_symbols: set[str] = set()
+        instance_history_symbols: set[str] = set()
         positions_by_owner: dict[int, dict[str, int]] = {}
         owned_open_symbols: set[str] = set()
         terminal = {status.value for status in TERMINAL}
@@ -5548,10 +5553,14 @@ class StrategyRunner:
             if order_status not in terminal:
                 owned_open_symbols.add(symbol)
             if owner == config.id:
-                instance_symbols.add(symbol)
+                instance_history_symbols.add(symbol)
                 owned_ids.add(order_id)
                 if order_status not in terminal:
+                    instance_symbols.add(symbol)
                     recorded_open.add(order_id)
+        instance_symbols.update(
+            symbol for symbol, quantity in positions_by_owner.get(config.id, {}).items() if quantity
+        )
 
         # Direct-instrument strategies trade their configured symbol. Option-executing and
         # option-hedged strategies may select contracts dynamically, so reconcile every option
@@ -5559,9 +5568,12 @@ class StrategyRunner:
         # the deployment's explicit capability rather than its display/persistence name; names
         # can change while the safety requirement cannot.
         deployment = self.deployments.get(config.deployment_key)
-        options_strategy = bool(
-            deployment and deployment.strategy.reconcile_option_positions
-        )
+        strategy = deployment.strategy if deployment else Strategy
+        options_strategy = strategy.reconciles_all_options(config.symbol)
+        # An exact-option deployment still owns open orders and unsettled exposure from
+        # an earlier setup. Historical round trips do not claim a contract indefinitely.
+        if options_strategy or not strategy.reconcile_option_positions:
+            instance_symbols.update(instance_history_symbols)
         if options_strategy:
             instance_symbols.update(symbol for symbol in expected if OPTION_SYMBOL.search(symbol))
             instance_symbols.update(
@@ -5576,7 +5588,7 @@ class StrategyRunner:
             actual[position.symbol] = actual.get(position.symbol, 0) + position.quantity
         external_longs: dict[str, int] = {}
         external_orders: set[str] = set()
-        if deployment and deployment.strategy.reconcile_external_nifty_longs:
+        if options_strategy and strategy.reconcile_external_nifty_longs:
             claimed_symbols = owned_open_symbols | {
                 symbol for owner_positions in positions_by_owner.values()
                 for symbol, quantity in owner_positions.items() if quantity

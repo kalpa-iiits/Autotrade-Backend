@@ -177,6 +177,11 @@ class Strategy(ABC):
     timeframes: ClassVar[tuple[str, ...]] = tuple(TIMEFRAMES)
     default_timeframe: ClassVar[str] = "5m"
 
+    @classmethod
+    def reconciles_all_options(cls, symbol: str) -> bool:
+        """Whether this deployment can select option contracts beyond its configured symbol."""
+        return cls.reconcile_option_positions
+
     def __init__(self, params: BaseModel, ctx: "StrategyContext", bar_seconds: int = 60) -> None:
         self.params = params
         self.ctx = ctx

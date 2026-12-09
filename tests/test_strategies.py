@@ -369,11 +369,21 @@ def test_changed_settings_come_back_stopped(deploy):
 
 def test_previous_candle_strategy_deploys_a_listed_option_as_its_signal_symbol(deploy, monkeypatch):
     key = "nifty-previous-candle-reversal-atm-options"
-    c = deploy(dep(key, strategy=NiftyPreviousCandleReversalATMOptions, quantity=65, max_position=65))
-    broker = c.app.state.accounts.get(ACCOUNT).service.broker
-    symbol = "NFO:NIFTY26DEC26000PE"
-    broker.prices[symbol] = 100
-    option = OptionContract(symbol, "PE", 26_000, datetime.now(IST).date() + timedelta(days=2), 65)
+    symbol = "NSE:NIFTY26D1525500CE"
+    put, call = "NSE:NIFTY26D1525000PE", "NSE:NIFTY26D1527000CE"
+    c = deploy(dep(key, strategy=NiftyPreviousCandleReversalATMOptions, quantity=65, max_position=65),
+               dep("other", symbol=put))
+    service = c.app.state.accounts.get(ACCOUNT).service
+    broker = service.broker
+    broker.prices.update({symbol: 100, put: 100})
+    monkeypatch.setattr(service, "name", "fyers")
+    monkeypatch.setattr(service, "resync", AsyncMock(return_value=0))
+    get_positions = AsyncMock(return_value=[])
+    monkeypatch.setattr(broker, "get_positions", get_positions)
+    other = start_strategy(c, "other")
+    hedges = [Position(symbol=contract, quantity=130, avg_price=10) for contract in (put, call)]
+    get_positions.return_value = hedges
+    option = OptionContract(symbol, "CE", 25_500, datetime.now(IST).date() + timedelta(days=2), 65)
     monkeypatch.setattr(broker, "get_option_catalogue", AsyncMock(return_value={"NIFTY": [option]}))
     chain = AsyncMock(side_effect=AssertionError("Selected options must not be resolved as an underlying"))
     monkeypatch.setattr(broker, "get_option_contracts", chain)
@@ -387,6 +397,39 @@ def test_previous_candle_strategy_deploys_a_listed_option_as_its_signal_symbol(d
     assert response.json()["symbol"] == symbol
     assert symbol in c.app.state.accounts.get(ACCOUNT).service.watched_symbols()
     chain.assert_not_called()
+
+    runner = c.app.state.strategy_runner
+    run(c, runner._reconcile_running)
+    assert instance(c, row["id"])["status"] == "running"
+    assert instance(c, other["id"])["status"] == "error"
+    get_positions.return_value = [*hedges, Position(symbol=symbol, quantity=65, avg_price=100)]
+    run(c, runner._reconcile_running)
+    stopped = instance(c, row["id"])
+    assert stopped["status"] == "error"
+    assert f"{symbol}: database 0, broker 65" in stopped["last_error"]
+    assert not signals(c, row["id"])
+
+
+def test_previous_candle_atm_starts_with_separate_manual_hedges(deploy, monkeypatch):
+    key = "nifty-previous-candle-reversal-atm-options"
+    c = deploy(dep(key, strategy=NiftyPreviousCandleReversalATMOptions, quantity=65, max_position=65))
+    service = runtime(c).service
+    put, call = "NSE:NIFTY26D1525000PE", "NSE:NIFTY26D1527000CE"
+    expiry = datetime.now(IST).date() + timedelta(days=2)
+    chain = [OptionContract(put, "PE", 25_000, expiry, 65), OptionContract(call, "CE", 27_000, expiry, 65)]
+    hedges = [Position(symbol=contract, quantity=130, avg_price=10) for contract in (put, call)]
+    monkeypatch.setattr(service, "name", "fyers")
+    monkeypatch.setattr(service, "resync", AsyncMock(return_value=0))
+    monkeypatch.setattr(service.broker, "get_option_contracts", AsyncMock(return_value=chain))
+    monkeypatch.setattr(service.broker, "get_positions", AsyncMock(return_value=hedges))
+    row = start_strategy(c, key)
+
+    runner = c.app.state.strategy_runner
+    run(c, runner._reconcile_running)
+    running = runner.running[row["id"]]
+    assert set(running.strategy.ctx.external_long_options) == {put, call}
+    assert not running.positions
+    assert not signals(c, row["id"])
 
 
 def test_removed_and_readded(deploy):

@@ -211,6 +211,20 @@ def test_atm_picker_uses_same_day_nearest_expiry_and_lower_strike_on_a_tie():
     assert pick_atm_contract(contracts, "CE", 25_000, DAY + timedelta(days=8)) is None
 
 
+def test_atm_entry_leaves_manual_long_on_the_selected_strike_alone():
+    async def scenario():
+        ctx = LiveOptionContext()
+        ctx.external_long_options = {contract("CE", 25_000).symbol}
+        legs = ATMOptionLegs(ctx, max_quote_age_ms=250, max_spread_pct=2)
+        await legs.load_contracts(DAY)
+        assert await legs.open_direction(1, 25_000, DAY, "initial LONG") is None
+        assert "separate manual long position" in ctx.logs[-1]
+        assert not ctx.orders
+        assert not ctx.positions
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(("kind", "partial_fill"), [
     ("CE", None), ("PE", None), ("CE", 0), ("CE", 65), ("CE", 130), ("PE", 195),
 ])
