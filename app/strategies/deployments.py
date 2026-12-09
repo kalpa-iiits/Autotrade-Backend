@@ -22,7 +22,6 @@ from app.strategies.builtin.nifty_adaptive_premium_reset_13l import (
     NiftyAdaptivePremiumReset13LStrategy,
 )
 from app.strategies.builtin.nifty_immediate_100_reversal_atm_options import NiftyImmediate100ReversalATMOptions
-from app.strategies.builtin.nifty_intraday_limited_options import NiftyIntradayLimitedOptions
 from app.strategies.builtin.nifty_opening_close_reversal_atm_options import (
     NIFTY_SPOT,
     NiftyOpeningCloseReversalATMOptions,
@@ -41,11 +40,7 @@ from app.strategies.builtin.nifty_trailing_reversal_hedged_futures import (
 from app.strategies.builtin.nifty_trailing_reversal_itm_option_seller import (
     NiftyTrailingReversalOptimizedITMOptionSeller,
 )
-from app.strategies.builtin.sma_crossover import SmaCrossover
-from app.strategies.builtin.smart_money_concepts_options import (
-    InternalChoch3RCalls,
-    InternalChoch3RPuts,
-)
+from app.strategies.builtin.smart_money_concepts_options import InternalChoch3RCalls
 from app.strategies.deployment import Deployment
 
 NIFTY_SECOND_CANDLE_BREAKOUT = Deployment(
@@ -124,27 +119,6 @@ DEPLOYMENTS: list[Deployment] = [
         key="nifty-0922-range-breakout-options",
         label="NIFTY 09:22 Range Breakout · SL5/+80 Lock50/+190 Lock120/TP440 · 200+ ITM Shorts",
         strategy=Nifty0922RangeBreakoutOptions,
-    ),
-    Deployment(
-        key="nifty-intraday-limited",
-        label="NIFTY Limited-Trade Strategy · 700-point ITM Options",
-        strategy=NiftyIntradayLimitedOptions,
-        symbol="NSE:NIFTY50-INDEX",
-        timeframe="5m",
-        params=NiftyIntradayLimitedOptions.Params(
-            lookback=18,
-            z_threshold=1.0,
-            stop_points=50,
-            target_points=300,
-            max_entries_per_day=3,
-            itm_points=700,
-        ),
-        quantity=65,
-        max_order_qty=1_800,
-        max_position=1_800,
-        max_orders_per_day=10,
-        backtest_initial_capital=500_000,
-        backtest_fixed_quantity=65,
     ),
     # Hedged current-month futures: buy the 500-point OTM option before opening/reversing the
     # future, so the broker can apply the lower hedged margin. Update the future at monthly roll.
@@ -272,30 +246,5 @@ DEPLOYMENTS: list[Deployment] = [
         max_orders_per_day=100,
         backtest_initial_capital=200_000,
         backtest_fixed_quantity=65,
-    ),
-    Deployment(
-        key="smart-money-concepts-puts",
-        label="Internal CHoCH 25% 3R · 500 ITM Puts",
-        strategy=InternalChoch3RPuts,
-        symbol="NSE:NIFTY50-INDEX",
-        timeframe="5m",
-        params=InternalChoch3RPuts.Params(itm_points=500),
-        quantity=65,
-        max_order_qty=1_800,
-        max_position=1_800,
-        max_orders_per_day=100,
-        backtest_initial_capital=200_000,
-        backtest_fixed_quantity=65,
-    ),
-    Deployment(
-        key="sbin-sma-1m",
-        strategy=SmaCrossover,
-        symbol="NSE:SBIN-EQ",
-        timeframe="5m",
-        params=SmaCrossover.Params(fast=9, slow=21),
-        quantity=1,
-        max_order_qty=1_800,
-        max_position=1_800,
-        max_orders_per_day=10,
     ),
 ]

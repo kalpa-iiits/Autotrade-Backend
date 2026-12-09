@@ -1,9 +1,4 @@
-"""Independent 500-ITM option legs for the supplied Internal CHoCH 25% / 3R scripts.
-
-The call and put systems are deliberately separate strategy classes and deployments. The
-runner tracks one physical option symbol per instance, so separate instances let both legs be
-held at once without netting a call against a put or sharing their bracket state.
-"""
+"""500-ITM call execution for the Internal CHoCH 25% / 3R strategy."""
 
 from collections import deque
 from dataclasses import asdict, dataclass
@@ -95,7 +90,7 @@ class InternalChoch3ROptions(Strategy):
     tags = ("Internal CHoCH", "Options", "25% retracement", "3R target")
     backtest_note = (
         "Backtests replay the underlying-index entries and brackets, not historical option "
-        "premiums. Run both catalog entries to operate the call and put legs simultaneously."
+        "premiums."
     )
 
     class Params(BaseModel):
@@ -122,7 +117,6 @@ class InternalChoch3ROptions(Strategy):
              "title": f"Buy the {kind}", "conditions": [
                 f"Underlying limit is {p.retrace:g} of the signal candle range from its {entry_from}",
                 f"On a fill, buys the nearest-expiry {kind} {p.itm_points:g} points ITM",
-                "This leg is independent of the opposite option strategy",
             ]},
             {"kind": "risk", "title": "Bracket", "conditions": [
                 f"Underlying stop is the {stop_at}",
@@ -425,14 +419,3 @@ class InternalChoch3RCalls(InternalChoch3ROptions):
     )
     direction = 1
     option_kind = "CE"
-
-
-class InternalChoch3RPuts(InternalChoch3ROptions):
-    name = "internal_choch_3r_puts_options"
-    description = (
-        "Confirmed internal bearish CHoCH: buy a 500-point ITM put on a 25% retracement, "
-        "with the structure high as stop and a 3R target."
-    )
-    direction = -1
-    option_kind = "PE"
-
