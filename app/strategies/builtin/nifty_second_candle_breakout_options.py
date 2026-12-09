@@ -326,6 +326,9 @@ class HalfDeltaOptionLegs:
         held = self._refresh_held()
         return -units if units and held and held.endswith("PE") else units
 
+    def signal_direction(self, symbol: str) -> int:
+        return -1 if symbol.endswith("PE") else 1
+
     @property
     def last_fill_price(self) -> None:
         """Stops and targets use the NIFTY signal price, never option premium."""
@@ -464,23 +467,19 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         "uses spot ticks; the tester approximates them with a one-minute OHLC path."
     )
 
-    class Params(BaseModel):
+    class SpotParams(BaseModel):
         model_config = ConfigDict(extra="forbid")
         stop_points: float = Field(5, gt=0, description="Initial stop in NIFTY spot points")
         target_points: float = Field(440, gt=0, description="Safety target in NIFTY spot points")
+
+    class Params(SpotParams):
         target_abs_delta: float = Field(
             0.50, gt=0, lt=1, description="Absolute live delta for the CE/PE entry",
         )
 
     @classmethod
-    def rules(cls, p: "NiftySecondCandleBreakoutOptions.Params") -> list[dict]:
+    def _entry_rules(cls, p: "NiftySecondCandleBreakoutOptions.Params") -> list[dict]:
         return [
-            {"kind": "filter", "title": "Freeze the reference candle", "conditions": [
-                f"Use the completed {cls.reference_minute:%H:%M} IST one-minute NIFTY spot candle",
-                "A missing, duplicate, or invalid reference candle disables that session",
-                "Freeze its high and low for the whole session",
-                f"Entries are allowed from {cls.entries_from:%H:%M} through 15:09; only one position may be open",
-            ]},
             {"kind": "entry_long", "title": "Buy a 0.50-delta call (CE)", "conditions": [
                 "While flat, buy when the latest NIFTY spot tick is above the fixed high",
                 f"Buy the nearest-expiry listed CE closest to +{p.target_abs_delta:.2f} delta "
@@ -491,6 +490,18 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 f"Buy the nearest-expiry listed PE closest to -{p.target_abs_delta:.2f} delta "
                 f"from a live snapshot no more than {OPTION_SNAPSHOT_FRESH_SECONDS:g}s old",
             ]},
+        ]
+
+    @classmethod
+    def rules(cls, p: "NiftySecondCandleBreakoutOptions.SpotParams") -> list[dict]:
+        return [
+            {"kind": "filter", "title": "Freeze the reference candle", "conditions": [
+                f"Use the completed {cls.reference_minute:%H:%M} IST one-minute NIFTY spot candle",
+                "A missing, duplicate, or invalid reference candle disables that session",
+                "Freeze its high and low for the whole session",
+                f"Entries are allowed from {cls.entries_from:%H:%M} through 15:09; only one breakout leg may be open",
+            ]},
+            *cls._entry_rules(p),
             {"kind": "risk", "title": "Live in-memory stop and profit locks", "conditions": [
                 f"Initial NIFTY stop is {p.stop_points:g} points from the logical breakout entry",
                 f"After {STOP_LOCK_TRIGGER} favorable NIFTY points from entry, "
@@ -516,14 +527,17 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 "A profit-lock stop can activate and exit within the current minute",
                 "After an exit, wait for a spot price strictly inside the range before re-entering on a fresh breakout",
                 "The return inside and fresh breakout may occur in the exit minute",
-                "At 15:10 IST, stop entering, cancel pending entries, and close open positions",
+                "At 15:10 IST, stop entering, cancel pending entries, and close the open breakout leg",
                 "Strategy Tester uses the 15:09 candle close for the 15:10 exit",
             ]},
         ]
 
+    def _option_legs(self) -> HalfDeltaOptionLegs:
+        return HalfDeltaOptionLegs(self.ctx, self.params.target_abs_delta)
+
     async def on_start(self) -> None:
         if hasattr(self.ctx, "option_contracts"):
-            self.ctx = HalfDeltaOptionLegs(self.ctx, self.params.target_abs_delta)
+            self.ctx = self._option_legs()
         self.day: date | None = None
         self.reference_high: float | None = None
         self.reference_low: float | None = None
@@ -644,7 +658,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         held = self.ctx._refresh_held() if isinstance(self.ctx, HalfDeltaOptionLegs) else None
         now = datetime.now(IST)
         if held and held.endswith(("CE", "PE")):
-            self._direction = -1 if held.endswith("PE") else 1
+            self._direction = self.ctx.signal_direction(held)
             self._entry_pending_direction = self._direction
         self._entry_minute = self._entry_minute or _minute_start(now)
         self._cancel_only = True
@@ -661,7 +675,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 "broker option position exists but its contract symbol cannot be recovered safely"
             )
         now = datetime.now(IST)
-        self._direction = -1 if held.endswith("PE") else 1
+        self._direction = self.ctx.signal_direction(held)
         filled_at = getattr(self.ctx, "entry_fill_at", None) or now
         self._entry_minute = self._entry_minute or _minute_start(filled_at)
         self._entry_filled_minute = self._entry_filled_minute or _minute_start(filled_at)
@@ -711,7 +725,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             "held_symbol": getattr(self.ctx, "held", None),
         }
 
-    def submission_recovery_state(self) -> dict:
+    def submission_recovery_state(self) -> dict | None:
         """Immutable pre-send state used to recover protection for this exact entry."""
         risk = (self.entry_price, self.stop, self.target, self.best_price)
         held = getattr(self.ctx, "held", None)
@@ -728,7 +742,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             or self._cancel_only
             or not isinstance(held, str)
             or not held.endswith(("CE", "PE"))
-            or (-1 if held.endswith("PE") else 1) != self._direction
+            or self.ctx.signal_direction(held) != self._direction
         ):
             raise RuntimeError("entry risk state is incomplete; refusing broker submission")
         return self._checkpoint()
@@ -1763,11 +1777,3 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         await self.ctx.exit_at(price, at, TIME_EXIT_REASON)
         self._last_exit_minute = at
         self._clear_trade()
-
-
-class Nifty0922RangeBreakoutOptions(NiftySecondCandleBreakoutOptions):
-    name = "nifty_0922_range_breakout_options"
-    reference_minute = time(9, 22)
-    entries_from = time(9, 23)
-    description = NiftySecondCandleBreakoutOptions.description.replace("09:16", "09:22")
-    tags = ("NIFTY", "1-minute", "09:22 range", "0.50 delta", "In-memory trail")

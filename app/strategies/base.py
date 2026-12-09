@@ -142,6 +142,7 @@ class Strategy(ABC):
     # broker account. This catches an order accepted just before a crash even when no database
     # signal was saved for its dynamically selected contract.
     reconcile_option_positions: ClassVar[bool] = False
+    reconcile_external_nifty_longs: ClassVar[bool] = False
     # Continue with normal order-level checks when a periodic broker snapshot is unavailable.
     # Startup reconciliation and a periodic audit that finds a mismatch still fail closed.
     trade_without_periodic_snapshot: ClassVar[bool] = False

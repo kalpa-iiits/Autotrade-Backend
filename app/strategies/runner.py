@@ -28,6 +28,7 @@ import asyncio
 import logging
 import re
 from collections import OrderedDict
+from collections.abc import KeysView
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, time
@@ -64,6 +65,7 @@ IST = ZoneInfo("Asia/Kolkata")
 TERMINAL = {OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED}
 # Option contracts end in strike + CE/PE on every broker: NSE:NIFTY25O2825000CE, NFO:NIFTY25OCT25000CE.
 OPTION_SYMBOL = re.compile(r"\d(CE|PE)$")
+NIFTY_OPTION_SYMBOL = re.compile(r"^(?:NSE|NFO):NIFTY\d.*\d(?:CE|PE)$")
 OPTION_TICK = Decimal("0.05")
 # An option-chain response was just observed by CloudTrader and already contains executable
 # bid/ask fields. Reusing that very recent book avoids a redundant depth REST round trip on
@@ -311,6 +313,10 @@ class StrategyContext:
         return dict(self._inst.positions)
 
     @property
+    def external_long_options(self) -> KeysView[str]:
+        return self._runner._external_nifty_longs.get(self._inst.id, {}).keys()
+
+    @property
     def last_price(self) -> float | None:
         return self._inst.last_price
 
@@ -493,11 +499,13 @@ class StrategyContext:
             option_price_guard, option_entry_limits=option_entry_limits,
         )
 
-    async def close_position(self, symbol: str, quantity: int, reason: str) -> None:
+    async def close_position(
+        self, symbol: str, quantity: int, reason: str, *, product: Product = Product.INTRADAY,
+    ) -> None:
         """Close a signed strategy position, rechecking that the order reduces exposure."""
         side = Side.SELL if quantity > 0 else Side.BUY
         await self._runner.request(
-            self._inst, side, abs(quantity), reason, symbol, Product.INTRADAY, reduce_only=True,
+            self._inst, side, abs(quantity), reason, symbol, product, reduce_only=True,
         )
 
     async def basket(self, legs: list[dict], reason: str | None = None) -> list[StrategySignal]:
@@ -697,6 +705,7 @@ class RunningInstance:
         self.strategy: Strategy | None = None
         self.position = 0
         self.positions: dict[str, int] = {}
+        self.execution_revision = 0
         self.last_price: float | None = None
         self.lot_size = 1  # the instrument's trading lot, for capital sizing
         self.tick_size: float | None = None
@@ -806,6 +815,7 @@ class StrategyRunner:
         self._active_recovery_locks: list[asyncio.Lock] = []
         self._durable_unknown_symbols: set[tuple[int, str]] = set()
         self._manual_reconciliation_symbols: set[tuple[int, str]] = set()
+        self._external_nifty_longs: dict[int, dict[str, int]] = {}
         # A recovery pass and a finishing live request may refresh this derived gate at the same
         # time. Serializing the DB snapshot plus replacement prevents an older blocked snapshot
         # from being assigned after the live request has committed its final outcome.
@@ -2605,7 +2615,8 @@ class StrategyRunner:
                 raise BrokerUnavailable(f"Broker order reconciliation failed: {service.last_resync_error}")
             if not service.records_reliable():
                 raise BrokerUnavailable("Trade ledger has unsaved broker updates")
-            await self._reconcile_broker_state(config, service)
+            external_longs = await self._reconcile_broker_state(config, service)
+            self._external_nifty_longs[instance_id] = external_longs
 
         inst = RunningInstance(config, self.settings.strategy_queue_size)
         if service.broker is not None:
@@ -2939,6 +2950,7 @@ class StrategyRunner:
         self._active_recovery_symbols.clear()
         self._active_recovery_locks.clear()
         self._manual_reconciliation_symbols.clear()
+        self._external_nifty_longs.clear()
         self._pending_submissions.clear()
         self._intent_persistence_by_signal.clear()
         self._durability_by_signal.clear()
@@ -2972,12 +2984,20 @@ class StrategyRunner:
             retry = False
             snapshot_unavailable = False
             acquired: list[asyncio.Lock] = []
+            reconciled: dict[int, dict[str, int]] = {}
+            live_audit = {
+                inst: inst.execution_revision for inst in instances
+                if inst.strategy.reconcile_external_nifty_longs
+            }
             try:
-                # Freeze strategy order submission on this account while broker and database
-                # snapshots are compared, avoiding a false mismatch mid-placement.
+                # A low-latency instance can dispatch during a broker audit. If it does,
+                # discard the overlapping snapshot and compare again on the next audit.
                 for inst in sorted(instances, key=lambda item: item.id):
-                    await inst.lock.acquire()
-                    acquired.append(inst.lock)
+                    if inst not in live_audit:
+                        await inst.lock.acquire()
+                        acquired.append(inst.lock)
+                if any(inst.lock.locked() for inst in live_audit):
+                    continue
                 if service is None or not service.connected:
                     reason = service.not_connected_reason if service else "account unavailable"
                     raise BrokerUnavailable(f"Periodic broker reconciliation unavailable: {reason}")
@@ -2995,7 +3015,7 @@ class StrategyRunner:
                     raise PeriodicSnapshotUnavailable(f"Could not read broker positions/orders: {exc}") from exc
                 for inst in instances:
                     if self.running.get(inst.id) is inst:
-                        await self._reconcile_broker_state(inst.config, service, snapshot)
+                        reconciled[inst.id] = await self._reconcile_broker_state(inst.config, service, snapshot)
             except Exception as exc:
                 failure = f"{type(exc).__name__}: {exc}"
                 retry = _retryable(exc)
@@ -3007,6 +3027,11 @@ class StrategyRunner:
                 for lock in reversed(acquired):
                     lock.release()
 
+            if any(inst.lock.locked() or inst.execution_revision != revision
+                   for inst, revision in live_audit.items()):
+                continue
+            if failure is None:
+                self._external_nifty_longs.update(reconciled)
             if failure:
                 for inst in instances:
                     if self.running.get(inst.id) is inst:
@@ -3287,6 +3312,7 @@ class StrategyRunner:
                 self._apply_order(inst, update)
 
     def _apply_order(self, inst: RunningInstance, order: Order) -> None:
+        inst.execution_revision += 1
         trace = inst.execution_traces_by_order.get(order.id)
         if trace is not None:
             if order.fyers_id:
@@ -3785,6 +3811,7 @@ class StrategyRunner:
         )
         async with submission_lock:
             async with inst.lock:
+                inst.execution_revision += 1
                 preselected = symbol in inst.preselected_option_symbols
                 # Do not fetch an option LTP up front: pricing checks executable depth first and
                 # requests LTP only as its fallback.
@@ -5348,7 +5375,8 @@ class StrategyRunner:
                 return False
             if service.name != "paper":
                 try:
-                    await self._reconcile_broker_state(inst.config, service, running=inst)
+                    external_longs = await self._reconcile_broker_state(inst.config, service, running=inst)
+                    self._external_nifty_longs[inst.id] = external_longs
                 except (StrategyError, SQLAlchemyError) as exc:
                     log.warning("Strategy %s: execution recovery waiting for sync: %s", inst.id, exc)
                     return False
@@ -5360,12 +5388,13 @@ class StrategyRunner:
         self, config: StrategyInstance, service: BrokerService,
         snapshot: tuple[list, list] | list | None = None,
         *, running: RunningInstance | None = None,
-    ) -> None:
+    ) -> dict[str, int]:
         """Require recorded strategy execution state to match live broker truth.
 
         Positions are account-level at a broker, so expected quantities include every strategy
         instance on the account, including stopped instances that still own an open position.
         Open-order comparison is scoped to this instance's recorded order ids.
+        Opted-in deployments also return the broker's separate external NIFTY longs.
         """
         if snapshot is None:
             broker = service.require()
@@ -5426,11 +5455,58 @@ class StrategyRunner:
             instance_symbols.add(config.symbol)
             expected.setdefault(config.symbol, 0)
 
-        actual = {position.symbol: position.quantity for position in positions if position.quantity}
+        actual: dict[str, int] = {}
+        for position in positions:
+            actual[position.symbol] = actual.get(position.symbol, 0) + position.quantity
+        external_longs: dict[str, int] = {}
+        external_orders: set[str] = set()
+        if deployment and deployment.strategy.reconcile_external_nifty_longs:
+            owned_open_symbols = {
+                o.symbol for o in orders if o.id in all_owned_ids and o.status not in TERMINAL
+            }
+            tagged_exposure = {
+                o.symbol for o in orders if o.id not in all_owned_ids and o.client_order_id
+                and (o.filled_quantity or o.status not in TERMINAL)
+            }
+
+            def can_reconcile_external(symbol: str) -> bool:
+                key = (config.account_id, symbol)
+                return bool(
+                    NIFTY_OPTION_SYMBOL.fullmatch(symbol)
+                    and not expected.get(symbol, 0)
+                    and symbol not in owned_open_symbols
+                    and symbol not in tagged_exposure
+                    and key not in self._durable_unknown_symbols
+                    and key not in self._unbound_submission_ids
+                    and key not in self._manual_reconciliation_symbols
+                )
+
+            external_longs = {
+                symbol: quantity for symbol, quantity in actual.items()
+                if quantity > 0 and can_reconcile_external(symbol)
+            }
+            external_open = [
+                o for o in orders
+                if o.id not in all_owned_ids and o.status not in TERMINAL and not o.client_order_id
+                and can_reconcile_external(o.symbol)
+            ]
+            external_sells: dict[str, int] = {}
+            for order in external_open:
+                if order.side == Side.SELL:
+                    external_sells[order.symbol] = (
+                        external_sells.get(order.symbol, 0) + order.quantity - order.filled_quantity
+                    )
+            external_orders = {
+                o.id for o in external_open
+                if (
+                    o.side == Side.BUY and actual.get(o.symbol, 0) >= 0
+                    or o.side == Side.SELL and external_sells[o.symbol] <= external_longs.get(o.symbol, 0)
+                )
+            }
         mismatches = [
             f"{symbol}: database {expected.get(symbol, 0)}, broker {actual.get(symbol, 0)}"
             for symbol in sorted(instance_symbols)
-            if expected.get(symbol, 0) != actual.get(symbol, 0)
+            if symbol not in external_longs and expected.get(symbol, 0) != actual.get(symbol, 0)
         ]
         broker_open = {
             order.id for order in orders
@@ -5451,11 +5527,13 @@ class StrategyRunner:
             and (order.symbol in instance_symbols or
                  (options_strategy and OPTION_SYMBOL.search(order.symbol)))
             and order.id not in all_owned_ids
+            and order.id not in external_orders
         )
         if unmatched_open:
             mismatches.append(f"unmatched broker open orders: {unmatched_open}")
         if mismatches:
             raise StrategyError("Broker state mismatch; strategy not resumed (" + "; ".join(mismatches) + ")")
+        return external_longs
 
     async def save_strategy_state(self, inst: RunningInstance, state: dict) -> None:
         """Atomically replace an instance's durable checkpoint and its in-memory copy."""

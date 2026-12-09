@@ -29,9 +29,9 @@ from app.strategies.builtin.nifty_opening_close_reversal_atm_options import (
 from app.strategies.builtin.nifty_previous_candle_reversal_atm_options import (
     NiftyPreviousCandleReversalATMOptions,
 )
-from app.strategies.builtin.nifty_second_candle_breakout_options import (
+from app.strategies.builtin.nifty_second_candle_itm_options import (
     Nifty0922RangeBreakoutOptions,
-    NiftySecondCandleBreakoutOptions,
+    NiftySecondCandleITMOptions,
 )
 from app.strategies.builtin.nifty_trailing_reversal_hedged_futures import (
     NiftyTrailingReversalHedgedFutures,
@@ -49,8 +49,8 @@ from app.strategies.deployment import Deployment
 
 NIFTY_SECOND_CANDLE_BREAKOUT = Deployment(
     key="nifty-second-candle-breakout-options",
-    label="NIFTY Second-Candle Breakout · 09:16/SL5/+80 Lock50/+190 Lock120/TP440 · 0.50 Delta Options",
-    strategy=NiftySecondCandleBreakoutOptions,
+    label="NIFTY Second-Candle Breakout · 09:16/SL5/+80 Lock50/+190 Lock120/TP440 · 200+ ITM Shorts",
+    strategy=NiftySecondCandleITMOptions,
     symbol="NSE:NIFTY50-INDEX",
     timeframe="1m",
     quantity=65,
@@ -111,7 +111,7 @@ DEPLOYMENTS: list[Deployment] = [
     replace(
         NIFTY_SECOND_CANDLE_BREAKOUT,
         key="nifty-0922-range-breakout-options",
-        label="NIFTY 09:22 Range Breakout · SL5/+80 Lock50/+190 Lock120/TP440 · 0.50 Delta Options",
+        label="NIFTY 09:22 Range Breakout · SL5/+80 Lock50/+190 Lock120/TP440 · 200+ ITM Shorts",
         strategy=Nifty0922RangeBreakoutOptions,
     ),
     Deployment(

@@ -6,14 +6,18 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from app.brokers.base import Candle, OptionContract, OptionGreeks, OrderError
+from app.orders.schemas import Product
 from app.strategies.base import Tick
 from app.strategies.builtin.nifty_second_candle_breakout_options import (
     EXIT_RETRY,
     HalfDeltaOptionLegs,
-    Nifty0922RangeBreakoutOptions,
     NiftySecondCandleBreakoutOptions,
     OPTION_SNAPSHOT_FRESH_SECONDS,
     pick_half_delta_contract,
+)
+from app.strategies.builtin.nifty_second_candle_itm_options import (
+    Nifty0922RangeBreakoutOptions,
+    NiftySecondCandleITMOptions,
 )
 from app.strategies.deployments import DEPLOYMENTS
 
@@ -982,6 +986,8 @@ def test_0922_variant_replays_using_its_own_reference_and_entry_window():
     variant = deployments["nifty-0922-range-breakout-options"]
     assert variant.strategy is Nifty0922RangeBreakoutOptions
     assert variant == replace(original, key=variant.key, label=variant.label, strategy=variant.strategy)
+    assert "200+ ITM Shorts" in variant.label
+    assert variant.strategy.broker_dispatch_target_ms == 2.0
 
     ctx = ReplayCtx()
     strategy = variant.strategy(variant.params, ctx, 60)
@@ -1312,7 +1318,8 @@ def test_rules_and_deployment_describe_exact_option_execution():
     deployment = next(
         item for item in DEPLOYMENTS if item.key == "nifty-second-candle-breakout-options"
     )
-    assert deployment.strategy is NiftySecondCandleBreakoutOptions
+    assert deployment.strategy is NiftySecondCandleITMOptions
+    assert "200+ ITM Shorts" in deployment.label
     assert deployment.params.stop_points == 5
     assert deployment.params.target_points == 440
     assert deployment.symbol == "NSE:NIFTY50-INDEX"
@@ -1369,6 +1376,104 @@ class LiveStrategyCtx:
 
     def log(self, message):
         self.logs.append(message)
+
+
+@pytest.mark.parametrize("strategy_type", [NiftySecondCandleITMOptions, Nifty0922RangeBreakoutOptions])
+@pytest.mark.parametrize(
+    ("breakout", "stop", "short_symbol", "manual_longs"),
+    [
+        (25_011, 25_006, "25300PE", set()),
+        (24_989, 24_994, "24700CE", {"26000CE", "24000PE"}),
+    ],
+)
+def test_itm_breakout_uses_warm_strikes_without_waiting_for_hedges(
+    monkeypatch, strategy_type, breakout, stop, short_symbol, manual_longs,
+):
+    import app.strategies.builtin.nifty_second_candle_breakout_options as breakout_module
+    import app.strategies.builtin.nifty_second_candle_itm_options as itm_module
+
+    session = date(2026, 12, 9)
+    reference_at = datetime.combine(session, strategy_type.reference_minute, tzinfo=IST)
+    entry_at = datetime.combine(session, strategy_type.entries_from, tzinfo=IST)
+    expiry = date(2026, 12, 15)
+    current = reference_at
+
+    class Now(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current.astimezone(tz)
+
+    monkeypatch.setattr(breakout_module, "datetime", Now)
+    monkeypatch.setattr(itm_module, "datetime", Now)
+
+    class BrokerCtx(LiveStrategyCtx):
+        def __init__(self):
+            super().__init__()
+            self.positions = {}
+            self.orders = []
+            self.external_long_options = manual_longs
+            self.contract_reads = 0
+
+        async def option_contracts(self):
+            self.contract_reads += 1
+            return [
+                OptionContract(f"{strike}{kind}", kind, strike, expiry, 65)
+                for kind, strikes in [
+                    ("CE", (24_700, 24_750, 24_800, 26_000)),
+                    ("PE", (24_000, 25_200, 25_250, 25_300)),
+                ]
+                for strike in strikes
+            ]
+
+        async def preselect_option_symbols(self, symbols):
+            return True
+
+        async def sell(self, quantity, reason, *, symbol, product, option_entry_limits):
+            assert option_entry_limits.stream_only
+            assert self.contract_reads == 1
+            self.positions[symbol] = -quantity
+            self.position = -quantity
+            self.entry_fill_at = current
+            self.orders.append(("sell", symbol, quantity, product))
+
+        async def close_position(self, symbol, quantity, reason, *, product):
+            assert self.positions.pop(symbol) == quantity
+            self.position = 0
+            self.orders.append(("close", symbol, quantity, product))
+
+    async def scenario():
+        nonlocal current
+        ctx = BrokerCtx()
+        strategy = strategy_type(strategy_type.Params(), ctx)
+
+        async def tick(price, at):
+            nonlocal current
+            current = at
+            ctx.last_price = price
+            await strategy.on_tick(Tick(ctx.symbol, price, at))
+
+        await strategy.on_start()
+        await tick(25_000, reference_at)
+        await asyncio.sleep(0)
+        await tick(25_000, reference_at + timedelta(seconds=1))
+        await asyncio.sleep(0)
+        ctx.history_candles = [
+            Candle(reference_at, 25_000, 25_010, 24_990, 25_000, 0),
+        ]
+        await tick(breakout, entry_at)
+        assert ctx.positions == {short_symbol: -65}
+        assert strategy.ctx.position == (65 if breakout > 25_000 else -65)
+        await tick(stop, entry_at + timedelta(seconds=1))
+        assert ctx.positions == {}
+        await strategy.on_clock(datetime.combine(expiry, time(15, 10), tzinfo=IST))
+        assert ctx.orders == [
+            ("sell", short_symbol, 65, Product.DELIVERY),
+            ("close", short_symbol, -65, Product.DELIVERY),
+        ]
+        assert ctx.external_long_options == manual_longs
+        await strategy.on_stop()
+
+    asyncio.run(scenario())
 
 
 def test_live_retries_on_the_next_outside_tick_when_snapshot_warms(monkeypatch):

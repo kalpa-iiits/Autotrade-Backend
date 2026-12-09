@@ -488,7 +488,11 @@ async def second_candle_bbo(
     broker = service.broker if service is not None else None
     legs: dict[str, dict | None] = {"CE": None, "PE": None}
     if live is not None:
-        for symbol in sorted(live.preselected_option_symbols):
+        selected = getattr(getattr(strategy, "ctx", None), "selected_entry_symbols", None)
+        symbols = live.preselected_option_symbols
+        if selected is not None:
+            symbols = symbols & selected
+        for symbol in sorted(symbols):
             kind = symbol[-2:]
             if kind not in legs:
                 continue
@@ -520,6 +524,7 @@ async def second_candle_bbo(
         "last_price": live.last_price if live is not None else None,
         "position": live.position if live is not None else None,
         "order_pending": bool(live.pending_order_ids or live.unknown_submission_ids) if live is not None else None,
+        "external_long_options": runner._external_nifty_longs.get(row.id, {}) if live is not None else {},
         "legs": legs,
     }
 

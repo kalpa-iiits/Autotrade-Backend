@@ -11,11 +11,12 @@ from sqlalchemy import select
 from app.brokers.base import Depth
 from app.core.config import settings
 from app.main import app
-from app.orders.schemas import Order, OrderStatus, OrderType, Product, Side
+from app.orders.schemas import Order, OrderStatus, OrderType, Position, Product, Side
 from app.strategies import deployments
 from app.strategies.base import Bar, BarBuilder, Strategy, Tick
 from app.strategies.builtin.sma_crossover import SmaCrossover
 from app.strategies.deployment import Deployment
+from app.strategies.runner import StrategyError
 from tests.conftest import ACCOUNT, TOKEN, add_user, run, runtime
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -132,6 +133,68 @@ def latency(client, instance_id):
 
 def instance(client, instance_id):
     return client.get(f"/api/strategies/{instance_id}", headers=AUTH).json()
+
+
+@pytest.mark.parametrize("key", ["nifty-second-candle-breakout-options", "nifty-0922-range-breakout-options"])
+def test_second_candle_reconciles_external_longs_without_adopting_their_orders(deploy, monkeypatch, key):
+    deployment = next(item for item in deployments.DEPLOYMENTS if item.key == key)
+    client = deploy(deployment)
+    row = start_strategy(client, deployment.key)
+    runner = client.app.state.strategy_runner
+    running = runner.running[row["id"]]
+    service = runtime(client).service
+    call, put = "NSE:NIFTY26D1526000CE", "NSE:NIFTY26D1524000PE"
+    positions = [Position(symbol=call, quantity=65, avg_price=10)]
+    manual_buy = Order(
+        symbol=put, side=Side.BUY, quantity=65, order_type=OrderType.LIMIT,
+        product=Product.DELIVERY, limit_price=10,
+    )
+    manual_exit = manual_buy.model_copy(update={"id": "manual-exit", "symbol": call, "side": Side.SELL})
+    entered_snapshot = asyncio.Event()
+    release_snapshot = asyncio.Event()
+
+    async def overlapping_positions():
+        entered_snapshot.set()
+        await release_snapshot.wait()
+        return [Position(symbol=put, quantity=-65, avg_price=10)]
+
+    async def scenario():
+        external = await runner._reconcile_broker_state(
+            running.config, service, (positions, [manual_buy, manual_exit]), running=running,
+        )
+        assert external == {call: 65}
+        assert running.positions == {}
+        assert not running.pending_order_ids
+
+        with pytest.raises(StrategyError, match="unmatched broker open orders"):
+            tagged = manual_buy.model_copy(update={"client_order_id": "unresolvedAppOrder"})
+            await runner._reconcile_broker_state(running.config, service, (positions, [tagged]))
+        with pytest.raises(StrategyError, match="broker -65"):
+            short = Position(symbol=put, quantity=-65, avg_price=10)
+            await runner._reconcile_broker_state(running.config, service, (positions + [short], []))
+
+        with monkeypatch.context() as patches:
+            patches.setattr(service, "name", "fyers")
+            patches.setattr(service, "resync", AsyncMock(return_value=0))
+            patches.setattr(service.broker, "get_orders", AsyncMock(return_value=[manual_buy]))
+            patches.setattr(service.broker, "get_positions", overlapping_positions)
+            audit = asyncio.create_task(runner._reconcile_running())
+            try:
+                await entered_snapshot.wait()
+                assert not running.lock.locked()
+                # An overlapping execution invalidates this broker snapshot.
+                running.execution_revision += 1
+            finally:
+                release_snapshot.set()
+                await audit
+            assert runner.running.get(running.id) is running
+            patches.setattr(service.broker, "get_positions", AsyncMock(return_value=positions))
+            await runner._reconcile_running()
+            assert set(running.strategy.ctx.external_long_options) == {call}
+
+    run(client, scenario)
+    response = client.get(f"/api/strategies/{row['id']}/bbo", headers=AUTH)
+    assert response.json()["external_long_options"] == {call: 65}
 
 
 @pytest.mark.parametrize("key", ["nifty-second-candle-breakout-options", "nifty-0922-range-breakout-options"])
