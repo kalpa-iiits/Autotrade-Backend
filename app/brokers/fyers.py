@@ -59,8 +59,8 @@ FYERS_NSE_MASTER = "https://public.fyers.in/sym_details/NSE_CM.csv"
 FYERS_NSE_FO_MASTER = "https://public.fyers.in/sym_details/NSE_FO.csv"
 _nse_instruments: tuple[date, list[Instrument]] | None = None
 _nse_instruments_lock = asyncio.Lock()
-_options: tuple[date, dict[str, list[OptionContract]]] | None = None  # underlying name -> options
-_options_lock = asyncio.Lock()
+_derivatives: tuple[date, dict[str, list[OptionContract]], list[Instrument]] | None = None
+_derivatives_lock = asyncio.Lock()
 # The SDK's ceiling. Its backoff grows 5s every 5 tries, so this is ~20 minutes of retrying.
 SOCKET_RECONNECT_RETRIES = 50
 SOCKET_WATCHDOG_INTERVAL = 10.0  # seconds between liveness checks
@@ -149,20 +149,26 @@ def parse_symbol_specs(text: str) -> dict[str, tuple[float, int]]:
     return specs
 
 
-def parse_option_contracts(text: str) -> dict[str, list[OptionContract]]:
-    """Options in a FYERS F&O master by underlying name ("NIFTY"): column 16 is CE/PE, 15 the
-    strike, 8 the expiry time (epoch seconds), 3 the lot and 13 the underlying."""
-    out: dict[str, list[OptionContract]] = {}
+def parse_derivative_instruments(
+    text: str, today: date,
+) -> tuple[dict[str, list[OptionContract]], list[Instrument]]:
+    """Parse options by underlying and unexpired futures from the F&O master."""
+    options: dict[str, list[OptionContract]] = {}
+    futures: list[Instrument] = []
     for row in csv.reader(io.StringIO(text)):
-        if len(row) < 17 or row[16] not in ("CE", "PE"):
+        if len(row) < 14:
             continue
+        symbol, ticker = row[9].strip(), row[13].strip()
         try:
             expiry = datetime.fromtimestamp(int(row[8]), tz=IST).date()
-            contract = OptionContract(row[9].strip(), row[16], float(row[15]), expiry, max(int(float(row[3])), 1))
+            if symbol.startswith("NSE:") and symbol.endswith("FUT") and ticker and expiry >= today:
+                futures.append(Instrument(symbol, ticker, f"{ticker} Futures {expiry:%d %b %Y}", "future"))
+            elif len(row) >= 17 and row[16] in ("CE", "PE"):
+                contract = OptionContract(symbol, row[16], float(row[15]), expiry, max(int(float(row[3])), 1))
+                options.setdefault(ticker, []).append(contract)
         except ValueError:
             continue
-        out.setdefault(row[13].strip(), []).append(contract)
-    return out
+    return options, futures
 
 
 def parse_option_greeks(response: dict, expiry: date) -> list[OptionGreeks]:
@@ -866,13 +872,22 @@ class FyersBroker(Broker):
         return [contract for contract in catalogue.get(name, []) if contract.expiry >= today]
 
     async def get_option_catalogue(self) -> dict[str, list[OptionContract]]:
-        global _options
+        options, _ = await self._get_derivative_instruments()
+        return options
+
+    async def get_future_instruments(self) -> list[Instrument]:
+        _, futures = await self._get_derivative_instruments()
+        return futures
+
+    async def _get_derivative_instruments(self) -> tuple[dict[str, list[OptionContract]], list[Instrument]]:
+        global _derivatives
         today = datetime.now(IST).date()
-        async with _options_lock:
-            if _options is None or _options[0] != today:
+        async with _derivatives_lock:
+            if _derivatives is None or _derivatives[0] != today:
                 master = await _download_master(FYERS_NSE_FO_MASTER)
-                _options = today, await asyncio.to_thread(parse_option_contracts, master)
-        return _options[1]
+                options, futures = await asyncio.to_thread(parse_derivative_instruments, master, today)
+                _derivatives = today, options, futures
+            return _derivatives[1], _derivatives[2]
 
     async def get_option_greeks(
         self, underlying: str, expiry: date, strike_count: int = 50,
@@ -1341,24 +1356,38 @@ class FyersBroker(Broker):
     async def get_history(
         self, symbol: str, resolution: Resolution, start: date, end: date
     ) -> list[Candle]:
+        return await self._get_history_range(symbol, resolution, start, end, continuous=True)
+
+    async def get_contract_history(
+        self, symbol: str, resolution: Resolution, start: date, end: date
+    ) -> list[Candle]:
+        return await self._get_history_range(symbol, resolution, start, end, continuous=False)
+
+    async def _get_history_range(
+        self, symbol: str, resolution: Resolution, start: date, end: date, *, continuous: bool
+    ) -> list[Candle]:
         # Fyers rejects daily/weekly/monthly history windows longer than 366 calendar days.
         # The strategy tester asks for extra daily warm-up data, so split it transparently.
         chunks: list[Candle] = []
         chunk_start = start
         while chunk_start <= end:
             chunk_end = min(end, chunk_start + timedelta(days=365))
-            chunks.extend(await self._get_history_chunk(symbol, resolution, chunk_start, chunk_end))
+            chunks.extend(await self._get_history_chunk(
+                symbol, resolution, chunk_start, chunk_end, continuous=continuous,
+            ))
             chunk_start = chunk_end + timedelta(days=1)
         return chunks
 
     async def _get_history_chunk(
-        self, symbol: str, resolution: Resolution, start: date, end: date
+        self, symbol: str, resolution: Resolution, start: date, end: date, *, continuous: bool
     ) -> list[Candle]:
         resp = await asyncio.to_thread(self._model.history, {
             "symbol": symbol, "resolution": resolution, "date_format": "1",
             "range_from": start.isoformat(), "range_to": end.isoformat(),
-            "cont_flag": "1",  # futures: continuous across expiries
+            "cont_flag": "1" if continuous else "0",
         })
+        if resp.get("s") == "no_data":
+            return []
         if resp.get("s") != "ok":
             raise OrderError(resp.get("message", f"Could not fetch history for {symbol}"))
         return [

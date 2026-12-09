@@ -15,6 +15,7 @@ import re
 import struct
 from datetime import date, datetime, time
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
 from kiteconnect import KiteConnect, KiteTicker
 from kiteconnect.exceptions import KiteException
@@ -25,6 +26,7 @@ from app.brokers.base import Broker, Candle, Depth, Instrument, MissingCredentia
 from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Position, Product, Side
 
 log = logging.getLogger(__name__)
+IST = ZoneInfo("Asia/Kolkata")
 KITE_WS_URL = "wss://ws.kite.trade"
 RECONNECT_DELAY = 1.0  # pause after a dropped connection before reconnecting
 VARIETY = "regular"
@@ -139,8 +141,8 @@ class ZerodhaBroker(Broker):
         self._symbol_of: dict[int, str] = {}
         self._subscribed: set[int] = set()
         self._instrument_cache: tuple[date, list[Instrument]] | None = None
-        self._options_cache: tuple[date, dict[str, list[OptionContract]]] | None = None
-        self._options_lock = asyncio.Lock()
+        self._derivatives_cache: tuple[date, dict[str, list[OptionContract]], list[Instrument]] | None = None
+        self._derivatives_lock = asyncio.Lock()
         self._spec_cache: dict[str, tuple[date, dict[str, tuple[float, int]]]] = {}  # exchange -> symbol -> (tick, lot)
 
     # ---------- lifecycle ----------
@@ -298,25 +300,39 @@ class ZerodhaBroker(Broker):
         return [contract for contract in catalogue.get(name, []) if contract.expiry >= today]
 
     async def get_option_catalogue(self) -> dict[str, list[OptionContract]]:
-        today = datetime.now().date()
-        async with self._options_lock:
-            if self._options_cache is None or self._options_cache[0] != today:
+        options, _ = await self._get_derivative_instruments()
+        return options
+
+    async def get_future_instruments(self) -> list[Instrument]:
+        _, futures = await self._get_derivative_instruments()
+        return futures
+
+    async def _get_derivative_instruments(self) -> tuple[dict[str, list[OptionContract]], list[Instrument]]:
+        today = datetime.now(IST).date()
+        async with self._derivatives_lock:
+            if self._derivatives_cache is None or self._derivatives_cache[0] != today:
                 try:
                     rows = await asyncio.to_thread(self._kite.instruments, "NFO")
                 except KiteException as e:
-                    log.warning("option contracts unavailable: %s", e)
-                    return {}
+                    log.warning("derivative contracts unavailable: %s", e)
+                    return {}, []
                 options: dict[str, list[OptionContract]] = {}
+                futures: list[Instrument] = []
                 for row in rows:
-                    if not row.get("name") or row.get("instrument_type") not in ("CE", "PE") or not row.get("expiry"):
+                    ticker, expiry, kind = row.get("name"), row.get("expiry"), row.get("instrument_type")
+                    if not ticker or not expiry:
                         continue
-                    contract = OptionContract(
-                        f"NFO:{row['tradingsymbol']}", row["instrument_type"], float(row["strike"]),
-                        row["expiry"], max(int(row.get("lot_size") or 1), 1),
-                    )
-                    options.setdefault(row["name"], []).append(contract)
-                self._options_cache = today, options
-            return self._options_cache[1]
+                    if kind == "FUT" and expiry >= today:
+                        futures.append(Instrument(f"NFO:{row['tradingsymbol']}", ticker,
+                                                  f"{ticker} Futures {expiry:%d %b %Y}", "future"))
+                    elif kind in ("CE", "PE"):
+                        contract = OptionContract(
+                            f"NFO:{row['tradingsymbol']}", kind, float(row["strike"]),
+                            expiry, max(int(row.get("lot_size") or 1), 1),
+                        )
+                        options.setdefault(ticker, []).append(contract)
+                self._derivatives_cache = today, options, futures
+            return self._derivatives_cache[1], self._derivatives_cache[2]
 
     # ---------- orders ----------
 

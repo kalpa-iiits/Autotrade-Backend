@@ -27,7 +27,7 @@ from app.core import db
 from app.core.http import broker_errors, broker_or_503
 from app.strategies.backtest import DEFAULT_CAPITAL, DEFAULT_SIZE_PCT, DEPLOYMENT_SIZE, Backtester, BacktestError, Run
 from app.strategies.deployment import Deployment
-from app.strategies.instruments import search_instruments, search_option_instruments
+from app.strategies.instruments import search_future_instruments, search_instruments, search_option_instruments
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.strategies.runner import StrategyError, StrategyRunner, signal_dict, sized_quantity
 
@@ -377,8 +377,9 @@ async def list_catalog(request: Request, page: int = Query(1, ge=1),
 @router.get("/instruments/search")
 async def instrument_search(request: Request, account_id: int, q: str = Query(min_length=1, max_length=64),
                             limit: int = Query(12, ge=1, le=30), include_options: bool = False,
+                            include_futures: bool = False,
                             user: User = Depends(require_user)):
-    """Find cash instruments and optionally listed options in the selected broker's symbol format."""
+    """Find cash instruments and optionally listed derivatives in the selected broker's symbol format."""
     if not owns(user, await store.get_account(account_id)):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")
     service = _runner(request).service(account_id)
@@ -396,13 +397,27 @@ async def instrument_search(request: Request, account_id: int, q: str = Query(mi
             log.warning("Option suggestions unavailable for account %s: %s", account_id, error)
         else:
             options = await asyncio.to_thread(search_option_instruments, catalogue, q, datetime.now(IST).date(), limit)
-    if options:
-        if options[0].symbol.casefold() == q.strip().casefold():
-            cash = options + cash
+    futures = []
+    if include_futures:
+        try:
+            instruments = await broker.get_future_instruments()
+        except (OrderError, RuntimeError) as error:
+            log.warning("Futures suggestions unavailable for account %s: %s", account_id, error)
         else:
-            cash_count = min(len(cash), max(limit // 2, limit - len(options)))
-            cash = cash[:cash_count] + options + cash[cash_count:]
-    return [item.__dict__ for item in cash[:limit]]
+            futures = search_future_instruments(instruments, q, limit)
+    query = q.strip().casefold()
+    exact = next((item for item in futures + options
+                  if query in (item.symbol.casefold(), item.symbol.partition(":")[2].casefold())), None)
+    if exact:
+        results = [exact, *(item for item in cash + futures + options if item != exact)]
+    else:
+        # Keep both derivative types visible for broad searches such as "NIFTY".
+        if options and futures:
+            futures = futures[:max(1, limit // 4, limit - len(cash) - len(options))]
+        derivatives = futures + options
+        cash_count = min(len(cash), max(limit // 2, limit - len(derivatives)))
+        results = cash[:cash_count] + derivatives + cash[cash_count:]
+    return [item.__dict__ for item in results[:limit]]
 
 
 @router.get("/catalog/{key}")

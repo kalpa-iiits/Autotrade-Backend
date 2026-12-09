@@ -52,7 +52,7 @@ class Instrument:
     symbol: str
     ticker: str
     name: str
-    kind: Literal["stock", "index", "option"]
+    kind: Literal["stock", "index", "option", "future"]
 
 
 @dataclass(frozen=True)
@@ -372,6 +372,10 @@ class Broker(ABC):
         """Listed options grouped by the broker's underlying ticker."""
         return {}
 
+    async def get_future_instruments(self) -> list[Instrument]:
+        """Listed futures in the broker's own symbol format."""
+        return []
+
     async def get_option_greeks(
         self, underlying: str, expiry: date, strike_count: int = 50,
         *, request_permit: RequestPermit | None = None,
@@ -385,3 +389,9 @@ class Broker(ABC):
         """Candles from `start` to `end` (inclusive), oldest first. May include today's
         unfinished candle."""
         raise OrderError(f"{type(self).__name__} does not provide price history")
+
+    async def get_contract_history(
+        self, symbol: str, resolution: Resolution, start: date, end: date
+    ) -> list[Candle]:
+        """History for the exact symbol, with no rollover into other expiries."""
+        return await self.get_history(symbol, resolution, start, end)

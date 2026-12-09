@@ -68,6 +68,7 @@ def test_instrument_search_suggests_listed_options(client, monkeypatch, prefix):
     expiry = today + timedelta(days=7)
     call = f"{prefix}:NIFTY26DEC26000CE"
     put = f"{prefix}:NIFTY26DEC26000PE"
+    future = f"{prefix}:NIFTY26DECFUT"
 
     async def instruments(_exchange):
         return [Instrument("NSE:NIFTY50-INDEX", "NIFTY", "NIFTY50-INDEX", "index")]
@@ -82,9 +83,14 @@ def test_instrument_search_suggests_listed_options(client, monkeypatch, prefix):
     monkeypatch.setattr(broker, "get_instruments", instruments)
     monkeypatch.setattr(broker, "get_option_catalogue", catalogue)
 
-    def search(query, include_options=True):
+    async def futures():
+        return [Instrument(future, "NIFTY", "NIFTY Futures 29 Dec 2026", "future")]
+
+    monkeypatch.setattr(broker, "get_future_instruments", futures)
+
+    def search(query, include_options=True, include_futures=False):
         response = client.get("/api/strategies/instruments/search", params={
-            "account_id": 1, "q": query, "include_options": include_options,
+            "account_id": 1, "q": query, "include_options": include_options, "include_futures": include_futures,
         }, headers=AUTH)
         assert response.status_code == 200
         return response.json()
@@ -95,3 +101,8 @@ def test_instrument_search_suggests_listed_options(client, monkeypatch, prefix):
     }]
     assert [item["symbol"] for item in search(put.lower())] == [put]
     assert [item["kind"] for item in search("nifty", include_options=False)] == ["index"]
+    assert [item["symbol"] for item in search("nifty", include_futures=True)] == [
+        "NSE:NIFTY50-INDEX", future, call, put,
+    ]
+    assert [item["symbol"] for item in search("nifty dec fut", include_futures=True)] == [future]
+    assert [item["symbol"] for item in search(future.lower(), include_futures=True)] == [future]

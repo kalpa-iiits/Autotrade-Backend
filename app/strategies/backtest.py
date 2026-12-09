@@ -445,7 +445,7 @@ async def fetch_minutes(broker: Broker, symbol: str, first: date, last: date) ->
     while end >= first:
         start = max(first, end - timedelta(days=CHUNK_DAYS - 1))
         try:
-            got = await broker.get_history(symbol, "1", start, end)
+            got = await broker.get_contract_history(symbol, "1", start, end)
         except OrderError:
             if not chunks:
                 raise
@@ -534,7 +534,7 @@ class Backtester:
             minutes, exhausted = await fetch_minutes(broker, symbol, start, today)
             if not minutes:
                 raise BacktestError(f"The broker has no 1-minute history for {symbol}")
-            daily = await broker.get_history(symbol, "D", today - timedelta(days=MAX_RANGE_DAYS + 60), today)
+            daily = await broker.get_contract_history(symbol, "D", today - timedelta(days=MAX_RANGE_DAYS + 60), today)
             h = self._histories[key] = History(minutes, daily, start, exhausted, await broker.get_tick_size(symbol))
             while len(self._histories) > self.max_histories:
                 self._histories.popitem(last=False)

@@ -70,3 +70,27 @@ def search_option_instruments(
                 yield rank, Instrument(contract.symbol, ticker, name, "option")
 
     return [item for _, item in nsmallest(limit, matches(), key=lambda match: match[0])]
+
+
+def search_future_instruments(instruments: list[Instrument], query: str, limit: int) -> list[Instrument]:
+    """Find futures by broker symbol or terms such as ‘NIFTY DEC FUT’."""
+    needle = _normalise(query)
+    terms = [term for word in query.split() if (term := _normalise(word))]
+    if not terms:
+        return []
+
+    def matches():
+        for item in instruments:
+            ticker = _normalise(item.ticker)
+            code = _normalise(item.symbol.split(":", 1)[-1])
+            symbol = _normalise(item.symbol)
+            name = _normalise(item.name)
+            if needle in (code, symbol):
+                rank = 0
+            elif all(term in name or term in symbol for term in terms):
+                rank = 1 if terms[0] == ticker else 2
+            else:
+                continue
+            yield rank, item
+
+    return [item for _, item in nsmallest(limit, matches(), key=lambda match: (match[0], match[1].symbol))]

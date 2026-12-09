@@ -10,8 +10,8 @@ A reversal closes the held option before opening the opposite option.
 
 The live hot path keeps candle state and the option catalogue in memory, pre-subscribes
 nearby ATM contracts, and opts into the runner's streamed-BBO pricing and monotonic
-execution telemetry. Strategy Tester reports spot-signal points with the same 15:15 IST
-cutoff as live trading.
+execution telemetry. Strategy Tester runs the reversal on the selected instrument's
+historical candles with the same 15:15 IST cutoff as live trading.
 """
 
 from __future__ import annotations
@@ -336,10 +336,11 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
     low_latency_order_submission = True
     clock_interval = 0.25
     backtest_note = (
-        f"Strategy Tester reports NIFTY spot points x quantity. It exits at the first 1-minute "
+        f"Select NIFTY spot, a listed option, or a futures contract in the instrument search. "
+        f"The reversal uses the selected instrument's candles and exits at the first 1-minute "
         f"open from {SQUARE_OFF:%H:%M} IST, or the last complete candle close if no cutoff "
         "price is available. Historical OHLC replay models at most one reversal per candle "
-        "because candle data lacks intrabar tick order. It does not simulate historical ATM-option fills."
+        "because candle data lacks intrabar tick order."
     )
 
     class Params(BaseModel):
@@ -393,7 +394,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             ]},
             {"kind": "exit", "title": "End-of-day liquidation", "conditions": [
                 f"Live options begin liquidation at {SQUARE_OFF:%H:%M} IST; no new entries",
-                f"Spot backtests close at the {SQUARE_OFF:%H:%M} candle open",
+                f"Backtests close at the {SQUARE_OFF:%H:%M} candle open",
                 "There is no profit target, fixed stop, or daily P&L target in the signal rules",
             ]},
         ]
@@ -1205,7 +1206,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             )
 
     async def on_backtest_candle(self, candle: Candle) -> None:
-        """Replay the exact spot fills; never manufacture historical option premiums."""
+        """Replay fills from the selected instrument's candles."""
         start = candle.start.astimezone(IST).replace(second=0, microsecond=0)
         if start.date() != self._backtest_day:
             await self._backtest_close_without_cutoff()

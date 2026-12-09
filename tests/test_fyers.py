@@ -4,7 +4,7 @@ import asyncio
 import json
 import threading
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, time as wall_time, timedelta
 
 import httpx
 import pytest
@@ -1402,6 +1402,51 @@ def test_long_history_ranges_are_chunked_for_fyers_limit():
         assert all((end - start).days <= 365 for start, end in ranges)
         assert all(ranges[i][1] + timedelta(days=1) == ranges[i + 1][0]
                    for i in range(len(ranges) - 1))
+
+    asyncio.run(run())
+
+
+def test_fyers_lists_futures_and_loads_only_the_selected_expiry(monkeypatch):
+    from app.brokers import fyers
+
+    today = datetime.now(fyers.IST).date()
+    expiry = today + timedelta(days=10)
+    symbol = "NSE:NIFTY26DECFUT"
+    option = "NSE:NIFTY26DEC26000CE"
+    downloads = []
+
+    def row(contract, expires, strike="", kind=""):
+        epoch = int(datetime.combine(expires, wall_time(15, 30), fyers.IST).timestamp())
+        return f"201,contract,11,65,0.05,,x,listing,{epoch},{contract},10,11,61471,NIFTY,0,{strike},{kind}"
+
+    async def download(url):
+        downloads.append(url)
+        return "\n".join((
+            row("NSE:NIFTY26NOVFUT", today - timedelta(days=1)),
+            row(symbol, expiry),
+            row(option, expiry, "26000", "CE"),
+        ))
+
+    monkeypatch.setattr(fyers, "_download_master", download)
+    monkeypatch.setattr(fyers, "_derivatives", None)
+
+    async def run():
+        broker, model = make_broker()
+        futures = await broker.get_future_instruments()
+        assert [(future.symbol, future.kind) for future in futures] == [(symbol, "future")]
+        assert [contract.symbol for contract in (await broker.get_option_catalogue())["NIFTY"]] == [option]
+        assert downloads == [fyers.FYERS_NSE_FO_MASTER]
+
+        def history(request):
+            model.history_requests.append(request)
+            return {"s": "no_data"} if len(model.history_requests) == 1 else {
+                "s": "ok", "candles": [[1_800_000_000, 100, 102, 99, 101, 1]],
+            }
+
+        monkeypatch.setattr(model, "history", history)
+        candles = await broker.get_contract_history(symbol, "D", today - timedelta(days=400), today)
+        assert [candle.close for candle in candles] == [101]
+        assert all(r["symbol"] == symbol and r["cont_flag"] == "0" for r in model.history_requests)
 
     asyncio.run(run())
 

@@ -1,7 +1,8 @@
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+import pytest
 from pydantic import BaseModel
 
 from app.brokers.base import Candle
@@ -10,6 +11,7 @@ from app.strategies.base import Bar, Strategy
 from app.strategies.builtin.sma_crossover import SmaCrossover
 from app.strategies.builtin.intraday_breakout import IntradayBreakout
 from app.strategies.deployment import Deployment
+from app.strategies.deployments import DEPLOYMENTS
 from tests.test_strategies import AUTH, SYM, deploy  # noqa: F401  (fixture)
 from tests.conftest import ACCOUNT
 
@@ -208,3 +210,45 @@ def test_catalog_and_performance(deploy):
     assert status(f"account_id={ACCOUNT}&symbol={SYM}&timeframe=1m&start={today}&end={today - timedelta(days=1)}") == 422
     assert status(f"account_id={ACCOUNT}&symbol={SYM}&timeframe=1m&start={today - timedelta(days=900)}") == 422
     assert status(f"account_id=999&symbol={SYM}&timeframe=1m") == 404
+
+
+@pytest.mark.parametrize("symbol", [
+    "NSE:NIFTY26OCT26000CE", "NFO:NIFTY26OCT26000PE", "NSE:NIFTY26OCTFUT", "NFO:NIFTY26OCTFUT",
+])
+def test_previous_candle_reversal_runs_on_the_selected_contract_candles(deploy, monkeypatch, symbol):
+    key = "nifty-previous-candle-reversal-atm-options"
+    dep = next(dep for dep in DEPLOYMENTS if dep.key == key)
+    client = deploy(dep)
+    broker = client.app.state.accounts.get(ACCOUNT).service.broker
+    day = date(2026, 10, 26)
+
+    async def history(instrument, resolution, start, end):
+        assert instrument == symbol
+        assert start <= day <= end
+        if resolution == "D":
+            return []
+        return [
+            Candle(datetime.combine(day, at, IST), opening, high, low, close)
+            for at, opening, high, low, close in [
+                (time(9, 15), 100, 105, 95, 101),
+                (time(9, 16), 102, 103, 94, 95),
+                (time(15, 15), 90, 91, 89, 90),
+            ]
+        ]
+
+    async def contracts(_underlying):
+        pytest.fail("A direct contract backtest should only load the selected instrument's history")
+
+    monkeypatch.setattr(broker, "get_history", history)
+    monkeypatch.setattr(broker, "get_option_contracts", contracts)
+    response = client.get(f"/api/strategies/catalog/{key}/performance", headers=AUTH, params={
+        "account_id": ACCOUNT, "symbol": symbol, "timeframe": "1m",
+        "start": day, "end": day,
+    })
+    assert response.is_success, response.text
+    report = response.json()
+    assert report["symbol"] == symbol
+    assert [
+        (trade["direction"], trade["entry_price"], trade["exit_price"])
+        for trade in report["trades"]
+    ] == [("LONG", 102, 94.75), ("SHORT", 94.75, 90)]

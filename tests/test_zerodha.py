@@ -4,12 +4,13 @@ import asyncio
 import json
 import struct
 import time
+from datetime import datetime, timedelta
 
 import pytest
 from kiteconnect.exceptions import InputException, OrderException
 
 from app.brokers import MissingCredentials, OrderError
-from app.brokers.zerodha import ZerodhaBroker, parse_ticks
+from app.brokers.zerodha import IST, ZerodhaBroker, parse_ticks
 from tests.conftest import AUTH, TOKEN
 from app.orders.schemas import OrderStatus, OrderType, PlaceOrder, Side
 
@@ -138,6 +139,33 @@ def test_parse_ticks():
     cds = (1 << 8) | 3
     frame = struct.pack(">HHII", 1, 8, cds, 832_500_000)
     assert parse_ticks(frame) == [(cds, 83.25)]
+
+
+def test_zerodha_lists_futures_with_broker_symbols(monkeypatch):
+    today = datetime.now(IST).date()
+    expiry = today + timedelta(days=10)
+    downloads = []
+
+    def instruments(exchange):
+        downloads.append(exchange)
+        return [
+            {"name": "NIFTY", "tradingsymbol": "NIFTY26NOVFUT", "instrument_type": "FUT",
+             "expiry": today - timedelta(days=1)},
+            {"name": "NIFTY", "tradingsymbol": "NIFTY26DECFUT", "instrument_type": "FUT", "expiry": expiry},
+            {"name": "NIFTY", "tradingsymbol": "NIFTY26DEC26000CE", "instrument_type": "CE", "expiry": expiry,
+             "strike": 26000, "lot_size": 65},
+        ]
+
+    async def run():
+        broker, kite, _ = make_broker()
+        monkeypatch.setattr(kite, "instruments", instruments, raising=False)
+        options = await broker.get_option_catalogue()
+        futures = await broker.get_future_instruments()
+        assert [contract.symbol for contract in options["NIFTY"]] == ["NFO:NIFTY26DEC26000CE"]
+        assert [(future.symbol, future.kind) for future in futures] == [("NFO:NIFTY26DECFUT", "future")]
+        assert downloads == ["NFO"]
+
+    asyncio.run(run())
 
 
 def test_orders_and_order_updates():
