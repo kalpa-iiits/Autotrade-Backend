@@ -330,6 +330,10 @@ def test_stop_orders_and_product_map_to_kite():
                               "quantity": 1, "order_type": "SL", "price": 812.0, "trigger_price": 810.0,
                               "status": "TRIGGER PENDING"})
     assert (order.order_type, order.limit_price, order.trigger_price) == (OrderType.SL, 812.0, 810.0)
+    assert _order_from_kite({
+        "order_id": "2", "exchange": "NFO", "tradingsymbol": "NIFTY26D1525500CE",
+        "transaction_type": "SELL", "quantity": 65, "product": "NRML",
+    }).product == Product.DELIVERY
 
 
 def test_market_depth_and_modify():

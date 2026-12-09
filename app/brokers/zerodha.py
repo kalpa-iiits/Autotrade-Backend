@@ -37,6 +37,7 @@ KITE_STATUS = {
     "CANCELLED AMO": OrderStatus.CANCELLED,
     "REJECTED": OrderStatus.REJECTED,
 }  # everything else (OPEN, TRIGGER PENDING, ... PENDING) is still open
+KITE_PRODUCTS = {"MIS": Product.INTRADAY, "CNC": Product.DELIVERY, "NRML": Product.DELIVERY}
 
 _SEGMENT = KiteTicker.EXCHANGE_MAP
 
@@ -110,6 +111,7 @@ def _order_from_kite(data: dict) -> Order:
         filled_quantity=int(data.get("filled_quantity") or 0),
         filled_price=data.get("average_price") or None,
         reason=data.get("status_message") or None,
+        product=KITE_PRODUCTS.get(data.get("product")),
     )
 
 

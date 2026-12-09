@@ -40,6 +40,7 @@ log = logging.getLogger(__name__)
 
 SQUARE_OFF = time(15, 15)
 SQUARE_OFF_REASON = f"End-of-day square-off at {SQUARE_OFF:%H:%M} IST"
+OPTION_ORDER_PRODUCT = Product.DELIVERY
 PENETRATION_POINTS = 0.25
 ONE_MINUTE = timedelta(minutes=1)
 OPEN_EDGE = timedelta(seconds=2)
@@ -135,6 +136,7 @@ class ATMOptionLegs:
         self.max_quote_age_ms = float(max_quote_age_ms)
         self.max_spread_pct = float(max_spread_pct)
         self.held = ctx.held_symbol
+        self.order_product = OPTION_ORDER_PRODUCT
         self.expected_quantity: int | None = None
         self._contracts: tuple[OptionContract, ...] = ()
         self._contracts_day: date | None = None
@@ -144,6 +146,20 @@ class ATMOptionLegs:
 
     def __getattr__(self, name):
         return getattr(self._ctx, name)
+
+    def restore_order_product(self, *checkpoints: dict | None) -> None:
+        """Use the product previously recorded for the recovered position or pending entry."""
+        held = self._refresh_held() or self.signal_option
+        for state in checkpoints:
+            if not isinstance(state, dict) or (held and state.get("held_symbol") != held):
+                continue
+            try:
+                self.order_product = Product(state.get("option_product", Product.INTRADAY))
+            except ValueError:
+                continue
+            return
+        # Existing positions from before this change used the intraday product.
+        self.order_product = Product.INTRADAY
 
     @property
     def position(self) -> int:
@@ -280,6 +296,7 @@ class ATMOptionLegs:
             self._ctx.log(f"skipped ({reason}): existing position is not in whole {lot}-unit exchange lots")
             return None
         self.held = contract.symbol
+        self.order_product = OPTION_ORDER_PRODUCT
         self.expected_quantity = quantity
         submit = self._ctx.sell if self.signal_option and direction < 0 else self._ctx.buy
         order_quantity = quantity + abs(position_before)
@@ -290,7 +307,7 @@ class ATMOptionLegs:
                 f"{contract.strike:g} {contract.expiry:%d %b}; {order_quantity} units"
             ),
             symbol=contract.symbol,
-            product=Product.INTRADAY,
+            product=self.order_product,
             option_entry_limits=OptionEntryLimits(
                 submit_before=datetime.combine(today, SQUARE_OFF, IST),
                 max_quote_age_ms=self.max_quote_age_ms,
@@ -312,20 +329,23 @@ class ATMOptionLegs:
         if self.signal_option and held:
             quantity = self._ctx.positions.get(held, 0)
             if quantity:
-                await self._ctx.close_position(held, quantity, reason)
+                await self.close_position(held, quantity, reason)
             return None
         if self._ctx.position and held:
             return await self._ctx.sell(
                 abs(int(self._ctx.position)),
                 reason,
                 symbol=held,
-                product=Product.INTRADAY,
+                product=self.order_product,
             )
         if self._ctx.position:
             self._ctx.log(
                 f"cannot flatten recovered option position: held contract is unknown; {reason}"
             )
         return None
+
+    async def close_position(self, symbol: str, quantity: int, reason: str) -> None:
+        await self._ctx.close_position(symbol, quantity, reason, product=self.order_product)
 
     def clear_held(self) -> None:
         if not self._ctx.position and not getattr(self._ctx, "order_pending", False):
@@ -430,7 +450,8 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 "order limits, connectivity gates, and trigger/submit/ack/fill telemetry",
             ]},
             {"kind": "exit", "title": "End-of-day liquidation", "conditions": [
-                f"Live options begin liquidation at {SQUARE_OFF:%H:%M} IST; no new entries",
+                "Live option orders use the broker's overnight product",
+                f"Liquidation starts at {SQUARE_OFF:%H:%M} IST and new entries stop",
                 f"Backtests close at the {SQUARE_OFF:%H:%M} candle open",
                 "There is no profit target, fixed stop, or daily P&L target in the signal rules",
             ]},
@@ -513,6 +534,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             # A restart creates an unknowable live-tick gap. Contain broker exposure instead of
             # pretending the exact always-in signal remained observable while the process was down.
             if actual or self.ctx.positions or pending:
+                self.ctx.restore_order_product(recoverable, getattr(self.ctx, "strategy_state", None))
                 self._halt(
                     "recovered option exposure/order after a process gap; flattening and "
                     "disabling this session"
@@ -600,6 +622,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             "halt_reason": self._halt_reason,
             "held_symbol": getattr(self.ctx, "held", None),
             **({"signal_option": self._signal_option} if self._signal_option else {}),
+            **({"option_product": self.ctx.order_product.value} if isinstance(self.ctx, ATMOptionLegs) else {}),
         }
 
     def submission_recovery_state(self) -> dict:

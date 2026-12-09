@@ -128,7 +128,7 @@ class LiveOptionContext:
         )
         quantity = quantity or self.quantity
         self.orders.append({
-            "side": "BUY", "quantity": quantity, "symbol": symbol, "reason": reason,
+            "side": "BUY", "quantity": quantity, "symbol": symbol, "reason": reason, "product": product,
         })
         self.position += quantity
         self.held_symbol = symbol
@@ -142,7 +142,7 @@ class LiveOptionContext:
     ):
         quantity = quantity or self.position or self.quantity
         self.orders.append({
-            "side": "SELL", "quantity": quantity, "symbol": symbol, "reason": reason,
+            "side": "SELL", "quantity": quantity, "symbol": symbol, "reason": reason, "product": product,
         })
         if self.defer_closes:
             self.order_pending = True
@@ -161,9 +161,9 @@ class LiveOptionContext:
     async def cancel_pending_close(self, _reason):
         self.order_pending = False
 
-    async def close_position(self, symbol, quantity, reason):
+    async def close_position(self, symbol, quantity, reason, *, product=Product.INTRADAY):
         assert self.positions[symbol] == quantity > 0
-        await self.sell(quantity, reason, symbol)
+        await self.sell(quantity, reason, symbol, product)
 
     async def save_strategy_state(self, state):
         self.strategy_state = dict(state)
@@ -253,13 +253,15 @@ def test_selected_option_uses_one_reversal_order(monkeypatch, kind, partial_fill
             assert checkpoint["held_symbol"] == selected.symbol
             assert checkpoint["target_direction"] == 1
             assert checkpoint.get("option_reversal_from", 0) == self.position
+            assert checkpoint["option_product"] == Product.DELIVERY.value
+            assert kwargs["product"] == Product.DELIVERY
             return await super().buy(*args, **kwargs)
 
         async def sell(self, quantity, reason, *, symbol, product, option_entry_limits):
             checkpoint = strategy.submission_recovery_state()
             assert checkpoint["signal_option"] == checkpoint["held_symbol"] == selected.symbol
             assert checkpoint["target_direction"] == -1
-            assert product == Product.INTRADAY
+            assert product == Product.DELIVERY
             assert option_entry_limits.max_quote_age_ms == 250
             assert option_entry_limits.submit_before == opening.replace(hour=15)
             assert checkpoint["option_reversal_from"] == self.position == self.quantity
@@ -271,8 +273,9 @@ def test_selected_option_uses_one_reversal_order(monkeypatch, kind, partial_fill
             self.order_pending = partial_fill not in (None, 0)
             return SimpleNamespace(outcome="rejected" if partial_fill == 0 else "placed", message=None)
 
-        async def close_position(self, symbol, quantity, reason):
+        async def close_position(self, symbol, quantity, reason, *, product):
             assert self.positions[symbol] == quantity
+            assert product == Product.DELIVERY
             self.orders.append({"side": "SELL" if quantity > 0 else "BUY", "symbol": symbol,
                                 "quantity": abs(quantity), "reason": reason})
             self.complete_pending_close()
@@ -398,7 +401,8 @@ def test_submission_recovery_state_refuses_an_incomplete_transition():
     asyncio.run(scenario())
 
 
-def test_restart_prefers_exact_entry_snapshot_then_flattens_without_reopening():
+@pytest.mark.parametrize("original_product", [Product.INTRADAY, Product.DELIVERY])
+def test_restart_flattens_with_the_original_product_without_reopening(original_product):
     class SnapshotContext(LiveOptionContext):
         def __init__(self):
             super().__init__()
@@ -418,6 +422,8 @@ def test_restart_prefers_exact_entry_snapshot_then_flattens_without_reopening():
         await seed_0915_candle(original, source, start)
         await send_tick(original, source, 25_000, start + timedelta(minutes=1))
         snapshot = source.snapshot
+        if original_product == Product.INTRADAY:
+            snapshot.pop("option_product")  # Pre-upgrade snapshots had no product field.
         await original.on_stop()
 
         restarted_ctx = LiveOptionContext()
@@ -441,6 +447,7 @@ def test_restart_prefers_exact_entry_snapshot_then_flattens_without_reopening():
         ("SELL", "CE"),
     ]
     assert ctx.position == 0
+    assert ctx.orders[0]["product"] == original_product
     assert any("recovered option exposure" in message for message in ctx.logs)
 
 
@@ -1193,6 +1200,7 @@ def test_live_squares_off_without_opening_another_leg_at_1515(
     ctx = asyncio.run(scenario())
     assert ctx.position == 0
     assert [(o["side"], o["symbol"][-2:]) for o in ctx.orders] == [("BUY", "CE"), ("SELL", "CE")]
+    assert all(o["product"] == Product.DELIVERY for o in ctx.orders)
     if not close_already_filled:
         assert "15:15 IST" in ctx.orders[-1]["reason"]
 
