@@ -5423,17 +5423,21 @@ class StrategyRunner:
         owned_ids: set[str] = set()
         recorded_open: set[str] = set()
         instance_symbols: set[str] = set()
-        owned_positions: dict[str, int] = {}
+        positions_by_owner: dict[int, dict[str, int]] = {}
+        owned_open_symbols: set[str] = set()
         terminal = {status.value for status in TERMINAL}
         for owner, symbol, order_id, side, filled, order_status in rows:
             all_owned_ids.add(order_id)
             quantity = filled or 0
             delta = quantity if side == Side.BUY.value else -quantity
             expected[symbol] = expected.get(symbol, 0) + delta
+            owner_positions = positions_by_owner.setdefault(owner, {})
+            owner_positions[symbol] = owner_positions.get(symbol, 0) + delta
+            if order_status not in terminal:
+                owned_open_symbols.add(symbol)
             if owner == config.id:
                 instance_symbols.add(symbol)
                 owned_ids.add(order_id)
-                owned_positions[symbol] = owned_positions.get(symbol, 0) + delta
                 if order_status not in terminal:
                     recorded_open.add(order_id)
 
@@ -5461,24 +5465,33 @@ class StrategyRunner:
         external_longs: dict[str, int] = {}
         external_orders: set[str] = set()
         if deployment and deployment.strategy.reconcile_external_nifty_longs:
-            owned_open_symbols = {
+            claimed_symbols = owned_open_symbols | {
+                symbol for owner_positions in positions_by_owner.values()
+                for symbol, quantity in owner_positions.items() if quantity
+            }
+            claimed_symbols.update(
                 o.symbol for o in orders if o.id in all_owned_ids and o.status not in TERMINAL
-            }
-            tagged_exposure = {
-                o.symbol for o in orders if o.id not in all_owned_ids and o.client_order_id
-                and (o.filled_quantity or o.status not in TERMINAL)
-            }
+            )
+            claimed_symbols.update(
+                pending.symbol for (account_id, _), pending in self._pending_submissions.items()
+                if account_id == config.account_id
+            )
+            claimed_symbols.update(
+                symbol for (account_id, _), symbol in self._order_symbols.items()
+                if account_id == config.account_id
+            )
 
             def can_reconcile_external(symbol: str) -> bool:
+                # Brokers and the manual order API can tag manual orders too. Ownership
+                # comes from the strategy ledger or a pending strategy submission.
                 key = (config.account_id, symbol)
                 return bool(
                     NIFTY_OPTION_SYMBOL.fullmatch(symbol)
-                    and not expected.get(symbol, 0)
-                    and symbol not in owned_open_symbols
-                    and symbol not in tagged_exposure
+                    and symbol not in claimed_symbols
                     and key not in self._durable_unknown_symbols
                     and key not in self._unbound_submission_ids
                     and key not in self._manual_reconciliation_symbols
+                    and key not in self._recovery_submission_symbols
                 )
 
             external_longs = {
@@ -5487,7 +5500,7 @@ class StrategyRunner:
             }
             external_open = [
                 o for o in orders
-                if o.id not in all_owned_ids and o.status not in TERMINAL and not o.client_order_id
+                if o.id not in all_owned_ids and o.status not in TERMINAL
                 and can_reconcile_external(o.symbol)
             ]
             external_sells: dict[str, int] = {}
@@ -5517,7 +5530,9 @@ class StrategyRunner:
                 f"open orders: database {sorted(recorded_open)}, broker {sorted(broker_open)}"
             )
         if running is not None and (
-            running.positions != {symbol: qty for symbol, qty in owned_positions.items() if qty}
+            running.positions != {
+                symbol: qty for symbol, qty in positions_by_owner.get(config.id, {}).items() if qty
+            }
             or running.pending_order_ids != recorded_open
         ):
             mismatches.append("running positions or orders differ from the synchronized ledger")

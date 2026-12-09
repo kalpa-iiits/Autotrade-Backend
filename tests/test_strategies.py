@@ -143,13 +143,21 @@ def test_second_candle_reconciles_external_longs_without_adopting_their_orders(d
     runner = client.app.state.strategy_runner
     running = runner.running[row["id"]]
     service = runtime(client).service
-    call, put = "NSE:NIFTY26D1526000CE", "NSE:NIFTY26D1524000PE"
-    positions = [Position(symbol=call, quantity=65, avg_price=10)]
+    call, put = "NSE:NIFTY26D1527000CE", "NSE:NIFTY26D1525000PE"
+    positions = [Position(symbol=symbol, quantity=130, avg_price=10) for symbol in (call, put)]
+    hedges = {call: 130, put: 130}
     manual_buy = Order(
         symbol=put, side=Side.BUY, quantity=65, order_type=OrderType.LIMIT,
-        product=Product.DELIVERY, limit_price=10,
+        product=Product.DELIVERY, limit_price=10, client_order_id="manualHedgeOrder",
     )
     manual_exit = manual_buy.model_copy(update={"id": "manual-exit", "symbol": call, "side": Side.SELL})
+    filled_hedges = [
+        manual_buy.model_copy(update={
+            "id": f"filled-{symbol}", "symbol": symbol, "status": OrderStatus.FILLED,
+            "quantity": 130, "filled_quantity": 130,
+        })
+        for symbol in (call, put)
+    ]
     entered_snapshot = asyncio.Event()
     release_snapshot = asyncio.Event()
 
@@ -159,24 +167,29 @@ def test_second_candle_reconciles_external_longs_without_adopting_their_orders(d
         return [Position(symbol=put, quantity=-65, avg_price=10)]
 
     async def scenario():
+        from app.core import db
+        from app.strategies.models import StrategySignal
+
         external = await runner._reconcile_broker_state(
-            running.config, service, (positions, [manual_buy, manual_exit]), running=running,
+            running.config, service,
+            (positions, [*filled_hedges, manual_buy, manual_exit]), running=running,
         )
-        assert external == {call: 65}
+        assert external == hedges
         assert running.positions == {}
         assert not running.pending_order_ids
 
-        with pytest.raises(StrategyError, match="unmatched broker open orders"):
-            tagged = manual_buy.model_copy(update={"client_order_id": "unresolvedAppOrder"})
-            await runner._reconcile_broker_state(running.config, service, (positions, [tagged]))
+        with monkeypatch.context() as patches:
+            patches.setattr(runner, "_durable_unknown_symbols", {(running.account_id, put)})
+            with pytest.raises(StrategyError, match="unmatched broker open orders"):
+                await runner._reconcile_broker_state(running.config, service, (positions, [manual_buy]))
         with pytest.raises(StrategyError, match="broker -65"):
             short = Position(symbol=put, quantity=-65, avg_price=10)
-            await runner._reconcile_broker_state(running.config, service, (positions + [short], []))
+            await runner._reconcile_broker_state(running.config, service, ([positions[0], short], []))
 
         with monkeypatch.context() as patches:
             patches.setattr(service, "name", "fyers")
             patches.setattr(service, "resync", AsyncMock(return_value=0))
-            patches.setattr(service.broker, "get_orders", AsyncMock(return_value=[manual_buy]))
+            patches.setattr(service.broker, "get_orders", AsyncMock(return_value=filled_hedges))
             patches.setattr(service.broker, "get_positions", overlapping_positions)
             audit = asyncio.create_task(runner._reconcile_running())
             try:
@@ -190,11 +203,25 @@ def test_second_candle_reconciles_external_longs_without_adopting_their_orders(d
             assert runner.running.get(running.id) is running
             patches.setattr(service.broker, "get_positions", AsyncMock(return_value=positions))
             await runner._reconcile_running()
-            assert set(running.strategy.ctx.external_long_options) == {call}
+            assert set(running.strategy.ctx.external_long_options) == set(hedges)
+
+        owned_short = manual_buy.model_copy(update={
+            "id": "owned-short", "symbol": put, "side": Side.SELL, "status": OrderStatus.FILLED,
+            "filled_quantity": 65, "filled_price": 10,
+        })
+        service.broker.orders[owned_short.id] = owned_short
+        await service.resync()
+        async with db.session() as session, session.begin():
+            session.add(StrategySignal(
+                instance_id=running.id, symbol=put, side=Side.SELL.value,
+                quantity=65, outcome="placed", order_id=owned_short.id,
+            ))
+        with pytest.raises(StrategyError, match="database -65, broker 130"):
+            await runner._reconcile_broker_state(running.config, service, (positions, filled_hedges))
 
     run(client, scenario)
     response = client.get(f"/api/strategies/{row['id']}/bbo", headers=AUTH)
-    assert response.json()["external_long_options"] == {call: 65}
+    assert response.json()["external_long_options"] == hedges
 
 
 @pytest.mark.parametrize("key", ["nifty-second-candle-breakout-options", "nifty-0922-range-breakout-options"])
