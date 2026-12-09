@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from app.brokers.base import Candle, OptionContract
+from app.orders.schemas import Product
 from app.strategies.backtest import Simulation
 from app.strategies.base import ENTRY_LEDGER_PAUSED, TIMEFRAMES, Tick
 from app.strategies.builtin import nifty_previous_candle_reversal_atm_options as reversal
@@ -208,6 +209,109 @@ def test_atm_picker_uses_same_day_nearest_expiry_and_lower_strike_on_a_tie():
     assert call is not None and (call.expiry, call.strike) == (DAY, 25_000)
     assert put is not None and (put.expiry, put.strike) == (DAY, 25_000)
     assert pick_atm_contract(contracts, "CE", 25_000, DAY + timedelta(days=8)) is None
+
+
+@pytest.mark.parametrize(("kind", "partial_fill"), [
+    ("CE", None), ("PE", None), ("CE", 0), ("CE", 65), ("CE", 130), ("PE", 195),
+])
+def test_selected_option_uses_one_reversal_order(monkeypatch, kind, partial_fill):
+    opening = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+    selected = contract(kind, 25_050)
+
+    class StartClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (opening - timedelta(minutes=5)).astimezone(tz)
+
+    class PremiumContext(LiveOptionContext):
+        symbol = selected.symbol
+
+        async def option_contracts(self):
+            pytest.fail("A selected contract does not use the ATM option chain")
+
+        async def listed_nifty_option(self, symbol):
+            assert symbol == selected.symbol
+            return selected
+
+        async def buy(self, *args, **kwargs):
+            checkpoint = strategy.submission_recovery_state()
+            assert checkpoint["signal_option"] == selected.symbol
+            assert checkpoint["held_symbol"] == selected.symbol
+            assert checkpoint["target_direction"] == 1
+            assert checkpoint.get("option_reversal_from", 0) == self.position
+            return await super().buy(*args, **kwargs)
+
+        async def sell(self, quantity, reason, *, symbol, product, option_entry_limits):
+            checkpoint = strategy.submission_recovery_state()
+            assert checkpoint["signal_option"] == checkpoint["held_symbol"] == selected.symbol
+            assert checkpoint["target_direction"] == -1
+            assert product == Product.INTRADAY
+            assert option_entry_limits.max_quote_age_ms == 250
+            assert option_entry_limits.submit_before == opening.replace(hour=15)
+            assert checkpoint["option_reversal_from"] == self.position == self.quantity
+            assert quantity == 2 * self.quantity
+            self.orders.append({"side": "SELL", "symbol": symbol, "quantity": quantity, "reason": reason})
+            filled = quantity if partial_fill is None else partial_fill
+            self.position -= filled
+            self.held_symbol = symbol if self.position else None
+            self.order_pending = partial_fill not in (None, 0)
+            return SimpleNamespace(outcome="rejected" if partial_fill == 0 else "placed", message=None)
+
+        async def close_position(self, symbol, quantity, reason):
+            assert self.positions[symbol] == quantity
+            self.orders.append({"side": "SELL" if quantity > 0 else "BUY", "symbol": symbol,
+                                "quantity": abs(quantity), "reason": reason})
+            self.complete_pending_close()
+
+    monkeypatch.setattr(reversal, "datetime", StartClock)
+    ctx = PremiumContext()
+    ctx.quantity = 130
+    strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, 60)
+
+    async def scenario():
+        async def premium(price, seconds):
+            at = opening + timedelta(seconds=seconds)
+            ctx.quote_at = at
+            ctx.last_price = price
+            await strategy.on_tick(Tick(selected.symbol, price, at))
+
+        await strategy.on_start()
+        await premium(100, 8)
+        await premium(102, 25)
+        await premium(99, 35)
+        await premium(101, 65)
+        await strategy.on_tick(Tick(SYM, 1, opening + timedelta(seconds=70)))
+        assert [o["side"] for o in ctx.orders] == ["BUY"]
+        await premium(98.75, 75)
+        assert [(o["side"], o["quantity"]) for o in ctx.orders[:2]] == [("BUY", 130), ("SELL", 260)]
+        if partial_fill is not None:
+            residual = 130 - partial_fill
+            if partial_fill:
+                assert ctx.position == residual and len(ctx.orders) == 2
+            ctx.order_pending = False
+            await strategy.on_clock(opening + timedelta(seconds=76))
+            await strategy.on_clock(opening + timedelta(seconds=79))
+            assert ctx.position == 0
+            assert [(o["side"], o["quantity"]) for o in ctx.orders[2:]] == (
+                [("SELL" if residual > 0 else "BUY", abs(residual))] if residual else []
+            )
+            await strategy.on_stop()
+            return
+        assert ctx.position == -130
+        await premium(102.25, 90)
+        assert ctx.position == 130
+        await premium(98.75, 100)
+        assert ctx.position == -130
+        await strategy.on_clock(opening.replace(hour=15))
+        assert ctx.position == 0
+        assert [(o["side"], o["quantity"]) for o in ctx.orders] == [
+            ("BUY", 130), ("SELL", 260), ("BUY", 260), ("SELL", 260), ("BUY", 130),
+        ]
+        assert {o["symbol"] for o in ctx.orders} == {selected.symbol}
+        assert ctx.orders[-1]["reason"] == reversal.SQUARE_OFF_REASON
+        await strategy.on_stop()
+
+    asyncio.run(scenario())
 
 
 def test_strategy_declares_the_latency_and_option_safety_capabilities():

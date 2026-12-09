@@ -54,6 +54,7 @@ from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Produc
 from app.strategies.backtest import Backtester
 from app.strategies.base import ENTRY_LEDGER_PAUSED, TIMEFRAMES, OptionEntryLimits, Strategy, Tick
 from app.strategies.deployment import Deployment
+from app.strategies.instruments import NIFTY_OPTION_SYMBOL
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.trades.models import Fill, Position as TradePosition
 
@@ -65,7 +66,6 @@ IST = ZoneInfo("Asia/Kolkata")
 TERMINAL = {OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED}
 # Option contracts end in strike + CE/PE on every broker: NSE:NIFTY25O2825000CE, NFO:NIFTY25OCT25000CE.
 OPTION_SYMBOL = re.compile(r"\d(CE|PE)$")
-NIFTY_OPTION_SYMBOL = re.compile(r"^(?:NSE|NFO):NIFTY\d.*\d(?:CE|PE)$")
 OPTION_TICK = Decimal("0.05")
 # An option-chain response was just observed by CloudTrader and already contains executable
 # bid/ask fields. Reusing that very recent book avoids a redundant depth REST round trip on
@@ -224,6 +224,23 @@ def _recovery_has_live_exposure(
     """Whether this non-closing submission still contributes signed exposure."""
     quantity = positions.get(recovery.symbol, 0)
     return quantity > 0 if recovery.side == Side.BUY else quantity < 0
+
+
+def _stopped_entry_residual(
+    signal: StrategySignal, side: Side, actual: int, account_baseline: int, maximum: int,
+    *, total_filled: int | None = None,
+) -> int:
+    """Contain only exposure opened by the order, including an order that crosses zero."""
+    snapshot = (signal.timings or {}).get(SUBMISSION_STRATEGY_STATE)
+    if isinstance(snapshot, dict) and snapshot.get("signal_option") == signal.symbol:
+        origin = snapshot.get("option_reversal_from")
+        if type(origin) is int and (origin < 0 if side == Side.BUY else origin > 0):
+            # The opposite-side portion closed the strategy's original position.
+            account_baseline -= origin
+            filled = maximum if total_filled is None else total_filled
+            maximum = min(maximum, max(filled - abs(origin), 0))
+    delta = actual - account_baseline
+    return min(maximum, max(delta if side == Side.BUY else -delta, 0))
 
 
 class StrategyError(ValueError):
@@ -560,6 +577,13 @@ class StrategyContext:
         if service is None:
             raise OrderError("Broker account not available")
         return await service.require().get_option_contracts(self.symbol)
+
+    async def listed_nifty_option(self, symbol: str) -> OptionContract | None:
+        service = self._runner.service(self._inst.account_id)
+        if service is None:
+            raise OrderError("Broker account not available")
+        catalogue = await service.require().get_option_catalogue()
+        return next((contract for contract in catalogue.get("NIFTY", ()) if contract.symbol == symbol), None)
 
     async def option_session_opens(self, symbols: list[str]) -> dict[str, float]:
         service = self._runner.service(self._inst.account_id)
@@ -2197,16 +2221,9 @@ class StrategyRunner:
                          if position.symbol == current.symbol),
                         0,
                     )
-                    attributed_delta = actual - account_baseline
-                    exposed = (
-                        attributed_delta
-                        if current.side == Side.BUY
-                        else -attributed_delta
+                    containment_quantity = _stopped_entry_residual(
+                        signal, current.side, actual, account_baseline, filled,
                     )
-                    # Restore the exact account position captured in the durable pre-send intent.
-                    # A manual/broker square-off while we were down therefore produces zero
-                    # residual instead of an accidental reverse order.
-                    containment_quantity = min(filled, max(exposed, 0))
                 if (
                     not closing
                     and containment_quantity > 0
@@ -3594,9 +3611,10 @@ class StrategyRunner:
             (position.quantity for position in positions if position.symbol == order.symbol),
             0,
         )
-        attributed_delta = actual - account_baseline
-        exposed = attributed_delta if order.side == Side.BUY else -attributed_delta
-        return min(maximum, max(exposed, 0))
+        return _stopped_entry_residual(
+            signal, order.side, actual, account_baseline, maximum,
+            total_filled=inst.filled.get(order.id, 0),
+        )
 
     def _start_stopped_entry_containment(self, inst: RunningInstance, order: Order) -> None:
         """Undo fills that arrived only after a risk-increasing entry's strategy was stopped."""

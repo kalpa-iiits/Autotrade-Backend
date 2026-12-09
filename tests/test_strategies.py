@@ -8,15 +8,17 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 from sqlalchemy import select
 
-from app.brokers.base import Depth
+from app.brokers.base import Depth, OptionContract
 from app.core.config import settings
 from app.main import app
 from app.orders.schemas import Order, OrderStatus, OrderType, Position, Product, Side
 from app.strategies import deployments
 from app.strategies.base import Bar, BarBuilder, Strategy, Tick
+from app.strategies.builtin.nifty_previous_candle_reversal_atm_options import IST, NiftyPreviousCandleReversalATMOptions
 from app.strategies.builtin.sma_crossover import SmaCrossover
 from app.strategies.deployment import Deployment
-from app.strategies.runner import StrategyError
+from app.strategies.models import StrategySignal
+from app.strategies.runner import SUBMISSION_STRATEGY_STATE, StrategyError, _stopped_entry_residual
 from tests.conftest import ACCOUNT, TOKEN, add_user, run, runtime
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -363,6 +365,28 @@ def test_changed_settings_come_back_stopped(deploy):
     assert (a["status"], a["max_orders_per_day"]) == ("stopped", 7)
     assert "changed in code" in a["last_error"]
     assert b["status"] == "running"  # unchanged: resumes
+
+
+def test_previous_candle_strategy_deploys_a_listed_option_as_its_signal_symbol(deploy, monkeypatch):
+    key = "nifty-previous-candle-reversal-atm-options"
+    c = deploy(dep(key, strategy=NiftyPreviousCandleReversalATMOptions, quantity=65, max_position=65))
+    broker = c.app.state.accounts.get(ACCOUNT).service.broker
+    symbol = "NFO:NIFTY26DEC26000PE"
+    broker.prices[symbol] = 100
+    option = OptionContract(symbol, "PE", 26_000, datetime.now(IST).date() + timedelta(days=2), 65)
+    monkeypatch.setattr(broker, "get_option_catalogue", AsyncMock(return_value={"NIFTY": [option]}))
+    chain = AsyncMock(side_effect=AssertionError("Selected options must not be resolved as an underlying"))
+    monkeypatch.setattr(broker, "get_option_contracts", chain)
+    response = c.post("/api/strategies", headers=AUTH, json={
+        "deployment_key": key, "account_id": ACCOUNT, "symbol": symbol, "timeframe": "1m",
+    })
+    assert response.status_code == 201, response.text
+    row = response.json()
+    response = c.post(f"/api/strategies/{row['id']}/start", headers=AUTH)
+    assert response.status_code == 200, response.text
+    assert response.json()["symbol"] == symbol
+    assert symbol in c.app.state.accounts.get(ACCOUNT).service.watched_symbols()
+    chain.assert_not_called()
 
 
 def test_removed_and_readded(deploy):
@@ -3044,6 +3068,26 @@ def test_stopped_recovery_reprices_open_containment_and_replaces_partial_termina
     assert OPT not in broker.positions
     assert not runner._recovery_chase_by_order
     assert (ACCOUNT, OPT) not in runner._recovery_submission_symbols
+
+
+@pytest.mark.parametrize(("side", "origin", "filled", "expected"), [
+    (Side.SELL, 130, 65, 0),
+    (Side.SELL, 130, 130, 0),
+    (Side.SELL, 130, 195, 65),
+    (Side.SELL, 130, 260, 130),
+    (Side.BUY, -130, 195, 65),
+])
+def test_stopped_reversal_recovery_only_contains_the_new_side(side, origin, filled, expected):
+    signal = StrategySignal(symbol=OPT, timings={
+        SUBMISSION_STRATEGY_STATE: {"signal_option": OPT, "option_reversal_from": origin},
+    })
+    baseline = origin + 20  # Other account exposure is outside this strategy.
+    actual = baseline + (filled if side == Side.BUY else -filled)
+    assert _stopped_entry_residual(signal, side, actual, baseline, filled) == expected
+    assert _stopped_entry_residual(signal, side, 20, baseline, filled) == 0
+    additional_account_trade = -1000 if side == Side.SELL else 1000
+    assert _stopped_entry_residual(signal, side, actual + additional_account_trade, baseline, filled) == expected
+    assert _stopped_entry_residual(signal, side, actual, baseline, 10, total_filled=filled) == min(10, expected)
 
 
 def test_stopped_recovery_does_not_overclose_durable_presubmit_baseline(

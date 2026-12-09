@@ -6,6 +6,8 @@ from heapq import nsmallest
 
 from app.brokers.base import Instrument, OptionContract
 
+NIFTY_OPTION_SYMBOL = re.compile(r"^(?:NSE|NFO):NIFTY\d.*\d(?:CE|PE)$")
+
 
 def _normalise(value: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", value.upper())
