@@ -1369,16 +1369,28 @@ def test_entry_is_cancelled_rather_than_chase_too_far(options, monkeypatch):
 
 def test_entry_is_cancelled_after_max_reprices(options, monkeypatch):
     monkeypatch.setattr(settings, "option_entry_max_reprices", 2)
-    # Leave a deterministic margin between the first assertion and the third check that
-    # cancels the order; the fixture's 20 ms interval is too close under scheduler jitter.
-    monkeypatch.setattr(settings, "option_reprice_interval", 0.05)
     quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    chase_order = runner._chase
+    release_chase = asyncio.Event()
+
+    async def held_chase(*args):
+        await release_chase.wait()
+        await chase_order(*args)
+
+    monkeypatch.setattr(runner, "_chase", held_chase)
     BOOK["ask"] = 190.0  # stays stale: nothing to move to, it just sits
     SCRIPT.append(("buy", None, "entry", OPT))
     tick(quiet)
-    wait(quiet, 0.03)
-    assert option_orders(quiet)[0][2] == "OPEN"
-    wait(quiet, 0.2)
+    assert option_orders(quiet) == [("BUY", 190.95, "OPEN")]
+
+    async def finish_chase():
+        task = runner._chase_by_order[(ACCOUNT, running.pending_order_id)]
+        release_chase.set()
+        await asyncio.wait_for(asyncio.shield(task), timeout=5)
+
+    run(quiet, finish_chase)
     assert option_orders(quiet) == [("BUY", 190.95, "CANCELLED")]
 
 
