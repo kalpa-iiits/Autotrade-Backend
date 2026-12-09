@@ -41,6 +41,7 @@ class Context:
     def __init__(self):
         self.positions = {}
         self.pending_order_symbols = set()
+        self.external_long_options = set()
         self.fills = {}
         self.strategy_state = {}
         self.buy = AsyncMock()
@@ -96,6 +97,41 @@ def test_reference_band_boundaries(kind, high, low, close, band):
     assert leg.reference is band
     assert leg.buy_at / 20 == round(high + band.buy.buffer + 0.05, 2)
     assert leg.sell_at / 20 == round(low - band.sell.buffer - 0.05, 2)
+
+
+@pytest.mark.anyio
+async def test_manual_hedge_blocks_only_entries_on_its_contract():
+    ctx = Context()
+    ctx.external_long_options.add(CE)
+    strategy = Nifty1100CEPEBreakout(Nifty1100CEPEBreakout.Params(), ctx)
+    await strategy.on_start()
+    strategy.day = DAY
+    strategy.legs = {
+        CE: prepared_leg("CE", 151, 147, 150),
+        PE: prepared_leg("PE", 150, 140, 145),
+    }
+
+    async def tick(symbol, price):
+        await strategy.on_tick(Tick(symbol, price, at(11, 1), monotonic_ns()))
+
+    await tick(CE, 154)
+    await tick(CE, 154.05)
+    await tick(CE, 144)
+    await tick(CE, 143.95)
+    ctx.buy.assert_not_awaited()
+    ctx.sell.assert_not_awaited()
+    await tick(PE, 153)
+    await tick(PE, 153.05)
+    ctx.buy.assert_awaited_once()
+    assert ctx.buy.call_args.kwargs["symbol"] == PE
+
+    ctx.external_long_options.clear()
+    await tick(CE, 143.90)
+    ctx.sell.assert_not_awaited()
+    await tick(CE, 144)
+    await tick(CE, 143.95)
+    ctx.sell.assert_awaited_once()
+    assert ctx.sell.call_args.kwargs["symbol"] == CE
 
 
 @pytest.mark.anyio

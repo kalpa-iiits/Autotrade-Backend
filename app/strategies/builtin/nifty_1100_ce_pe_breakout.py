@@ -121,6 +121,7 @@ class Nifty1100CEPEBreakout(Strategy):
     primary_symbol_only = True
     independent_option_legs = True
     reconcile_option_positions = True
+    reconcile_external_nifty_longs = True
     resume_pending_option_entries = False
     required_execution_broker = "fyers"
     low_latency_option_pricing = True
@@ -143,6 +144,7 @@ class Nifty1100CEPEBreakout(Strategy):
                 "Buy one tick above the buffered high or short one tick below the buffered low.",
                 "Price must return to the buffered level before another same-side crossing. "
                 "Each contract has its own combined long and short entry cap.",
+                "Skip entries on contracts held as manual long hedges.",
             ]},
         ]
         for kind, metric, bands in (("CE", "range", CE_BANDS), ("PE", "close", PE_BANDS)):
@@ -364,6 +366,9 @@ class Nifty1100CEPEBreakout(Strategy):
             return
         cutoff = min(rules.cutoff, live_square_off(self.day))
         if now.time() >= cutoff:
+            return
+        if tick.symbol in self.ctx.external_long_options:
+            self.ctx.log(f"Skipped 11:00 entry on {tick.symbol}: manual long hedge on the account")
             return
         leg.requested_cutoff = cutoff
         self.ctx.start_execution_trace("entry")

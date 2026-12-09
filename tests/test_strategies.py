@@ -224,6 +224,29 @@ def test_second_candle_reconciles_external_longs_without_adopting_their_orders(d
     assert response.json()["external_long_options"] == hedges
 
 
+def test_1100_breakout_starts_with_manual_fyers_hedges(deploy, monkeypatch):
+    key = "nifty-1100-ce-pe-breakout"
+    deployment = next(item for item in deployments.DEPLOYMENTS if item.key == key)
+    client = deploy(deployment)
+    service = runtime(client).service
+    hedges = {"NSE:NIFTY26D1525000PE": 130, "NSE:NIFTY26D1527000CE": 130}
+    positions = [Position(symbol=symbol, quantity=qty, avg_price=10) for symbol, qty in hedges.items()]
+    monkeypatch.setattr(service, "name", "fyers")
+    monkeypatch.setattr(service, "resync", AsyncMock(return_value=0))
+    monkeypatch.setattr(service.broker, "get_positions", AsyncMock(return_value=positions))
+    monkeypatch.setattr(service.broker, "get_orders", AsyncMock(return_value=[]))
+
+    row = start_strategy(client, key)
+    runner = client.app.state.strategy_runner
+    running = runner.running[row["id"]]
+    assert set(running.strategy.ctx.external_long_options) == set(hedges)
+    assert running.positions == {}
+    assert not running.pending_order_ids
+    assert not signals(client, row["id"])
+    run(client, runner._reconcile_running)
+    assert runner.running[row["id"]] is running
+
+
 @pytest.mark.parametrize("key", ["nifty-second-candle-breakout-options", "nifty-0922-range-breakout-options"])
 def test_second_candle_bbo_is_owner_scoped_and_reads_only_cached_stream_depth(deploy, monkeypatch, key):
     client = deploy(dep(key), dep("other"))
