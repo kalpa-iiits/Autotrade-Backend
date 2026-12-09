@@ -496,6 +496,8 @@ class Backtester:
                   fixed_quantity: int | None = DEPLOYMENT_SIZE) -> Run:
         """`fixed_quantity` units per entry, or None to size from `size_pct` of equity
         (default: the deployment's backtest_fixed_quantity)."""
+        if dep.strategy.backtest_unavailable:
+            raise BacktestError(dep.strategy.backtest_unavailable)
         today = datetime.now(IST).date()
         if fixed_quantity == DEPLOYMENT_SIZE:
             fixed_quantity = dep.backtest_fixed_quantity

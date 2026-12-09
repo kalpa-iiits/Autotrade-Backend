@@ -324,6 +324,10 @@ class Broker(ABC):
         """Last traded price per symbol. Unknown symbols are left out."""
         raise OrderError(f"{type(self).__name__} does not provide quotes")
 
+    async def get_session_opens(self, symbols: list[str]) -> dict[str, float]:
+        """Current session opening prices for symbols that have traded."""
+        raise OrderError(f"{type(self).__name__} does not provide session opening quotes")
+
     async def get_instruments(self, exchange: str = "NSE") -> list[Instrument]:
         """Tradable cash-market instruments, using this broker's exact symbol spelling."""
         raise OrderError(f"{type(self).__name__} does not provide an instrument catalogue")

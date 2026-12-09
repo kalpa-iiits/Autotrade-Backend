@@ -17,6 +17,7 @@ from dataclasses import replace
 
 from app.strategies.builtin.intraday_breakout import IntradayBreakout
 from app.strategies.builtin.intraday_breakout_options import IntradayBreakoutOptions
+from app.strategies.builtin.nifty_1100_ce_pe_breakout import Nifty1100CEPEBreakout
 from app.strategies.builtin.nifty_adaptive_premium_reset_13l import (
     NiftyAdaptivePremiumReset13LStrategy,
 )
@@ -64,6 +65,16 @@ NIFTY_SECOND_CANDLE_BREAKOUT = Deployment(
 
 
 DEPLOYMENTS: list[Deployment] = [
+    Deployment(
+        key="nifty-1100-ce-pe-breakout",
+        label="NIFTY 11:00 CE/PE Breakout",
+        strategy=Nifty1100CEPEBreakout,
+        symbol=NIFTY_SPOT,
+        quantity=65,
+        max_order_qty=1_800,
+        max_position=1_800,
+        max_orders_per_day=200,
+    ),
     Deployment(
         key="nifty-opening-close-reversal-atm-options",
         label="NIFTY Opening-Close Reversal · ATM Options",

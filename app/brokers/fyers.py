@@ -1410,3 +1410,24 @@ class FyersBroker(Broker):
             raise OrderError(resp.get("message", "Could not fetch quotes"))
         return {d["n"]: d["v"]["lp"] for d in resp.get("d", [])
                 if d.get("s") == "ok" and isinstance(d.get("v"), dict) and "lp" in d["v"]}
+
+    async def get_session_opens(self, symbols: list[str]) -> dict[str, float]:
+        prices: dict[str, float] = {}
+        # Standard-plan quotes are limited to 50 symbols per request.
+        for offset in range(0, len(symbols), 50):
+            batch = set(symbols[offset:offset + 50])
+            resp = await asyncio.to_thread(self._model.quotes, {"symbols": ",".join(sorted(batch))})
+            if resp.get("s") != "ok":
+                raise OrderError(resp.get("message", "Could not fetch session opens"))
+            rows = {row.get("n"): row for row in resp.get("d", []) if row.get("s") == "ok"}
+            if not batch <= rows.keys():
+                raise OrderError("FYERS did not return quotes for all listed contracts")
+            for symbol in batch:
+                try:
+                    quote = rows[symbol]["v"]
+                    opening, volume = float(quote["open_price"]), float(quote["volume"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise OrderError(f"Invalid FYERS opening quote for {symbol}") from exc
+                if math.isfinite(opening) and opening > 0 and volume > 0:
+                    prices[symbol] = opening
+        return prices

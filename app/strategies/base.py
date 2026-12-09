@@ -126,6 +126,7 @@ class Strategy(ABC):
 
     # Shown above its Strategy Tester results, when the backtest differs from live trading.
     backtest_note: ClassVar[str | None] = None
+    backtest_unavailable: ClassVar[str | None] = None
     backtest_realized_drawdown: ClassVar[bool] = False
 
     @classmethod
@@ -138,6 +139,8 @@ class Strategy(ABC):
     # Multi-leg strategies may trade auxiliary symbols without letting those quantities alter
     # the configured instrument's directional position, sizing, or protective stops.
     primary_symbol_only: ClassVar[bool] = False
+    # Independent option legs receive their preselected ticks and may have one order each.
+    independent_option_legs: ClassVar[bool] = False
     # Strategies whose execution or hedge legs are options must reconcile every option on the
     # broker account. This catches an order accepted just before a crash even when no database
     # signal was saved for its dynamically selected contract.

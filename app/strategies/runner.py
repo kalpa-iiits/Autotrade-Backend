@@ -6,7 +6,7 @@ order updates, and its orders go to that account's broker, with that account's r
 Every running instance places real orders on its account's broker (no dry-run mode: use a
 paper account to try a strategy). Safety rules, applied to every buy/sell before it's sent:
   - the broker must be connected
-  - one open order at a time per instance
+  - one open order at a time per instance, or per symbol for independent option legs
   - max order quantity, max absolute position, max orders per day (IST) — except for orders
     that only shrink the position (exits are never blocked by limits)
   - live orders also pause while the trade ledger has updates it couldn't save
@@ -31,7 +31,7 @@ from collections import OrderedDict
 from collections.abc import KeysView
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from itertools import chain
 from math import isfinite
@@ -312,6 +312,32 @@ class StrategyContext:
         """Filled quantity by symbol, including auxiliary hedge legs."""
         return dict(self._inst.positions)
 
+    def symbol_position(self, symbol: str) -> int:
+        return self._inst.positions.get(symbol, 0)
+
+    def symbol_entry_fill(self, symbol: str) -> tuple[float, int] | None:
+        """Average entry fill and local receipt time, retained through partial exits."""
+        return self._inst.symbol_entry_fills.get(symbol)
+
+    def symbol_order_pending(self, symbol: str) -> bool:
+        return bool(
+            self._runner._pending_orders_for(self._inst, symbol)
+            or self._runner._unknown_submissions_for(self._inst, symbol)
+        )
+
+    @property
+    def pending_order_symbols(self) -> set[str]:
+        return {
+            symbol for order_id in self._inst.pending_order_ids
+            if (symbol := self._runner._order_symbols.get((self._inst.account_id, order_id)))
+        }
+
+    async def cancel_symbol_entry(self, symbol: str, reason: str) -> None:
+        for order_id in self._runner._pending_orders_for(self._inst, symbol):
+            key = (self._inst.account_id, order_id)
+            if self._runner._order_closing.get(key) is False:
+                await self._runner._cancel_unfilled(self._inst, order_id, reason)
+
     @property
     def external_long_options(self) -> KeysView[str]:
         return self._runner._external_nifty_longs.get(self._inst.id, {}).keys()
@@ -336,6 +362,14 @@ class StrategyContext:
     def quantity(self) -> int:
         """The instance's trade size at the last price (see sized_quantity)."""
         return sized_quantity(self._inst.config, self._inst.last_price, self._inst.lot_size)
+
+    def option_quantity(self, lot: int) -> int:
+        """Use one current exchange lot by default, or the configured whole-lot quantity."""
+        config = self._inst.config
+        quantity = config.fixed_quantity or lot
+        return quantity if quantity % lot == 0 and quantity <= min(
+            config.max_order_qty, config.max_position,
+        ) else 0
 
     @property
     def tick_size(self) -> float | None:
@@ -527,6 +561,31 @@ class StrategyContext:
             raise OrderError("Broker account not available")
         return await service.require().get_option_contracts(self.symbol)
 
+    async def option_session_opens(self, symbols: list[str]) -> dict[str, float]:
+        service = self._runner.service(self._inst.account_id)
+        if service is None:
+            raise OrderError("Broker account not available")
+        return await service.require().get_session_opens(symbols)
+
+    async def filled_entry_counts(self, reason: str, day: date) -> dict[str, int]:
+        """Count distinct entry orders with any fill, including partial fills."""
+        start = datetime.combine(day, time.min, IST)
+        async with db.session() as s:
+            rows = await s.execute(
+                select(OrderRecord.symbol, func.count(OrderRecord.id.distinct()))
+                .join(StrategySignal, (StrategySignal.order_id == OrderRecord.id)
+                      & (OrderRecord.account_id == self._inst.account_id))
+                .where(
+                    StrategySignal.instance_id == self._inst.id,
+                    StrategySignal.reason == reason,
+                    OrderRecord.filled_quantity > 0,
+                    OrderRecord.created_at >= start,
+                    OrderRecord.created_at < start + timedelta(days=1),
+                )
+                .group_by(OrderRecord.symbol)
+            )
+            return dict(rows.all())
+
     async def fyers_position_quantity(self, symbol: str, product: Product) -> int:
         """Read FYERS' exact product position before a strategy submits a closing order."""
         service = self._runner.service(self._inst.account_id)
@@ -645,17 +704,16 @@ class StrategyContext:
         elif self.position < 0:
             await self.buy(-self.position, reason, product=product)
 
-    async def history(self, resolution: str = "D", days: int = 30) -> list:
+    async def history(self, resolution: str = "D", days: int = 30, *,
+                      symbol: str | None = None) -> list:
         """Candles for this symbol over the last `days` calendar days (oldest first), from the
         broker. Raises OrderError if the broker isn't connected or has no history."""
-        from datetime import timedelta
-
         today = datetime.now(IST).date()
         service = self._runner.service(self._inst.account_id)
         if service is None:
             raise OrderError("Broker account not available")
         broker = service.require()
-        return await broker.get_history(self.symbol, resolution, today - timedelta(days=days), today)
+        return await broker.get_history(symbol or self.symbol, resolution, today - timedelta(days=days), today)
 
     def take_opening_close_recovery_day(self) -> date | None:
         recoveries = self._runner._opening_close_recoveries
@@ -705,6 +763,7 @@ class RunningInstance:
         self.strategy: Strategy | None = None
         self.position = 0
         self.positions: dict[str, int] = {}
+        self.symbol_entry_fills: dict[str, tuple[float, int]] = {}
         self.execution_revision = 0
         self.last_price: float | None = None
         self.lot_size = 1  # the instrument's trading lot, for capital sizing
@@ -2987,7 +3046,7 @@ class StrategyRunner:
             reconciled: dict[int, dict[str, int]] = {}
             live_audit = {
                 inst: inst.execution_revision for inst in instances
-                if inst.strategy.reconcile_external_nifty_longs
+                if inst.strategy.reconcile_external_nifty_longs or inst.strategy.independent_option_legs
             }
             try:
                 # A low-latency instance can dispatch during a broker audit. If it does,
@@ -3212,7 +3271,12 @@ class StrategyRunner:
         self._stream_prices[(account_id, symbol)] = (received_ns / 1_000_000_000, float(price))
         tick = None
         for inst in list(self.running.values()):
-            if inst.account_id != account_id or inst.symbol != symbol:
+            if inst.account_id != account_id or (
+                inst.symbol != symbol and not (
+                    inst.strategy and inst.strategy.independent_option_legs
+                    and symbol in inst.preselected_option_symbols
+                )
+            ):
                 continue
             tick = tick or Tick(symbol=symbol, price=price, at=utcnow(), received_ns=received_ns)
             inst.enqueue(tick)
@@ -3365,6 +3429,13 @@ class StrategyRunner:
                 inst.positions[order.symbol] = updated
             else:
                 inst.positions.pop(order.symbol, None)
+            if inst.strategy is not None and inst.strategy.independent_option_legs:
+                if not updated:
+                    inst.symbol_entry_fills.pop(order.symbol, None)
+                elif abs(updated) > abs(symbol_position) and order.filled_price is not None:
+                    inst.symbol_entry_fills[order.symbol] = (
+                        float(order.filled_price), order.broker_update_ns or monotonic_ns(),
+                    )
             tracks_primary = not inst.strategy or not inst.strategy.primary_symbol_only
             if tracks_primary or order.symbol == inst.symbol:
                 inst.position += delta
@@ -3388,7 +3459,10 @@ class StrategyRunner:
             # the strategy concurrently from the broker's order-update callback.
             if (
                 new <= 0
-                and not inst.pending_order_ids
+                and (
+                    not inst.pending_order_ids
+                    or (inst.strategy is not None and inst.strategy.independent_option_legs)
+                )
                 and inst.worker is not None
                 and not inst.worker.done()
             ):
@@ -3434,7 +3508,10 @@ class StrategyRunner:
             and inst.held_symbol == order.symbol
             and not inst.positions.get(order.symbol)
             and not inst.pending_order_ids
-            and not (inst.strategy.fast_reversal_ledger and order.symbol in inst.preselected_option_symbols)
+            and not (
+                (inst.strategy.fast_reversal_ledger or inst.strategy.independent_option_legs)
+                and order.symbol in inst.preselected_option_symbols
+            )
         ):
             self._unsubscribe_option(inst, order.symbol)
 
@@ -3688,6 +3765,20 @@ class StrategyRunner:
 
     # ---------- trade requests ----------
 
+    def _pending_orders_for(self, inst: RunningInstance, symbol: str) -> set[str]:
+        return {
+            order_id for order_id in inst.pending_order_ids
+            if self._order_symbols.get((inst.account_id, order_id)) in (None, symbol)
+        }
+
+    def _unknown_submissions_for(self, inst: RunningInstance, symbol: str) -> set[str]:
+        matches = set()
+        for client_id in inst.unknown_submission_ids:
+            pending = self._pending_submissions.get((inst.account_id, client_id))
+            if pending is None or pending.symbol == symbol:
+                matches.add(client_id)
+        return matches
+
     def _check(
         self,
         inst: RunningInstance,
@@ -3705,12 +3796,15 @@ class StrategyRunner:
             return "Broker account not available"
         if not service.connected:
             return f"Broker not connected: {service.not_connected_reason}"
-        if inst.pending_order_ids:
-            return f"Orders {sorted(inst.pending_order_ids)} are still open"
-        if inst.unknown_submission_ids:
+        independent = inst.strategy is not None and inst.strategy.independent_option_legs
+        pending_orders = self._pending_orders_for(inst, symbol) if independent else inst.pending_order_ids
+        if pending_orders:
+            return f"Orders {sorted(pending_orders)} are still open"
+        unknown = self._unknown_submissions_for(inst, symbol) if independent else inst.unknown_submission_ids
+        if unknown:
             return (
                 "Order submission outcome is still being reconciled for client ids "
-                f"{sorted(inst.unknown_submission_ids)}"
+                f"{sorted(unknown)}"
             )
         claim_key = (
             (inst.account_id, containment_parent_order_id)
