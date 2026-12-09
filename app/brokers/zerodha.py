@@ -139,7 +139,8 @@ class ZerodhaBroker(Broker):
         self._symbol_of: dict[int, str] = {}
         self._subscribed: set[int] = set()
         self._instrument_cache: tuple[date, list[Instrument]] | None = None
-        self._options_cache: tuple[date, list[dict]] | None = None
+        self._options_cache: tuple[date, dict[str, list[OptionContract]]] | None = None
+        self._options_lock = asyncio.Lock()
         self._spec_cache: dict[str, tuple[date, dict[str, tuple[float, int]]]] = {}  # exchange -> symbol -> (tick, lot)
 
     # ---------- lifecycle ----------
@@ -292,21 +293,30 @@ class ZerodhaBroker(Broker):
         future = re.fullmatch(r"(NIFTY|BANKNIFTY|FINNIFTY)\d{2}[A-Z]{3}FUT", tradingsymbol)
         if future:
             name = future.group(1)
+        catalogue = await self.get_option_catalogue()
         today = datetime.now().date()
-        if self._options_cache is None or self._options_cache[0] != today:
-            try:
-                rows = await asyncio.to_thread(self._kite.instruments, "NFO")
-            except KiteException as e:
-                log.warning("option contracts unavailable: %s", e)
-                return []
-            self._options_cache = today, rows
-        return [
-            OptionContract(f"NFO:{r['tradingsymbol']}", r["instrument_type"], float(r["strike"]),
-                           r["expiry"], max(int(r.get("lot_size") or 1), 1))
-            for r in self._options_cache[1]
-            if r.get("name") == name and r.get("instrument_type") in ("CE", "PE") and r.get("expiry")
-            and r["expiry"] >= today
-        ]
+        return [contract for contract in catalogue.get(name, []) if contract.expiry >= today]
+
+    async def get_option_catalogue(self) -> dict[str, list[OptionContract]]:
+        today = datetime.now().date()
+        async with self._options_lock:
+            if self._options_cache is None or self._options_cache[0] != today:
+                try:
+                    rows = await asyncio.to_thread(self._kite.instruments, "NFO")
+                except KiteException as e:
+                    log.warning("option contracts unavailable: %s", e)
+                    return {}
+                options: dict[str, list[OptionContract]] = {}
+                for row in rows:
+                    if not row.get("name") or row.get("instrument_type") not in ("CE", "PE") or not row.get("expiry"):
+                        continue
+                    contract = OptionContract(
+                        f"NFO:{row['tradingsymbol']}", row["instrument_type"], float(row["strike"]),
+                        row["expiry"], max(int(row.get("lot_size") or 1), 1),
+                    )
+                    options.setdefault(row["name"], []).append(contract)
+                self._options_cache = today, options
+            return self._options_cache[1]
 
     # ---------- orders ----------
 

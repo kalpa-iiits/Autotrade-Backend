@@ -1,4 +1,9 @@
-from app.brokers.base import Instrument
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from app.brokers.base import Instrument, OptionContract
 from app.brokers.fyers import parse_nse_instruments, parse_symbol_specs
 from app.strategies.instruments import search_instruments
 from tests.conftest import AUTH
@@ -54,3 +59,39 @@ def test_instrument_search_endpoint_uses_account_broker(client, monkeypatch):
 def test_instrument_search_requires_owned_account(client):
     response = client.get("/api/strategies/instruments/search?account_id=999&q=inf", headers=AUTH)
     assert response.status_code == 404
+
+
+@pytest.mark.parametrize("prefix", ["NSE", "NFO"])
+def test_instrument_search_suggests_listed_options(client, monkeypatch, prefix):
+    broker = client.app.state.accounts.get(1).service.broker
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    expiry = today + timedelta(days=7)
+    call = f"{prefix}:NIFTY26DEC26000CE"
+    put = f"{prefix}:NIFTY26DEC26000PE"
+
+    async def instruments(_exchange):
+        return [Instrument("NSE:NIFTY50-INDEX", "NIFTY", "NIFTY50-INDEX", "index")]
+
+    async def catalogue():
+        return {"NIFTY": [
+            OptionContract(f"{prefix}:NIFTY26NOV26000CE", "CE", 26000, today - timedelta(days=1), 65),
+            OptionContract(put, "PE", 26000, expiry, 65),
+            OptionContract(call, "CE", 26000, expiry, 65),
+        ]}
+
+    monkeypatch.setattr(broker, "get_instruments", instruments)
+    monkeypatch.setattr(broker, "get_option_catalogue", catalogue)
+
+    def search(query, include_options=True):
+        response = client.get("/api/strategies/instruments/search", params={
+            "account_id": 1, "q": query, "include_options": include_options,
+        }, headers=AUTH)
+        assert response.status_code == 200
+        return response.json()
+
+    assert [item["symbol"] for item in search("nifty")] == ["NSE:NIFTY50-INDEX", call, put]
+    assert search("nifty 26000 ce") == [{
+        "symbol": call, "ticker": "NIFTY", "kind": "option", "name": f"NIFTY {expiry:%d %b %Y} 26000 CE",
+    }]
+    assert [item["symbol"] for item in search(put.lower())] == [put]
+    assert [item["kind"] for item in search("nifty", include_options=False)] == ["index"]

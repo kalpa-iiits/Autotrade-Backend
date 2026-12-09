@@ -854,7 +854,6 @@ class FyersBroker(Broker):
         return spec[1] if spec else None
 
     async def get_option_contracts(self, underlying: str) -> list[OptionContract]:
-        global _options
         # The underlying's name in the masters: an instrument's ticker ("NIFTY" for NIFTY50-INDEX).
         name = next((i.ticker for i in await _load_nse_instruments() if i.symbol == underlying), None)
         if name is None:
@@ -862,12 +861,18 @@ class FyersBroker(Broker):
             name = future.group(1) if future else None
         if name is None:
             return []
+        catalogue = await self.get_option_catalogue()
+        today = datetime.now(IST).date()
+        return [contract for contract in catalogue.get(name, []) if contract.expiry >= today]
+
+    async def get_option_catalogue(self) -> dict[str, list[OptionContract]]:
+        global _options
         today = datetime.now(IST).date()
         async with _options_lock:
             if _options is None or _options[0] != today:
                 master = await _download_master(FYERS_NSE_FO_MASTER)
                 _options = today, await asyncio.to_thread(parse_option_contracts, master)
-        return [c for c in _options[1].get(name, []) if c.expiry >= today]
+        return _options[1]
 
     async def get_option_greeks(
         self, underlying: str, expiry: date, strike_count: int = 50,

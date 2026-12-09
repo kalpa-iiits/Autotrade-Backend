@@ -1,8 +1,10 @@
-"""Search broker-native NSE stock and index catalogues."""
+"""Search broker-native cash and option catalogues."""
 
 import re
+from datetime import date
+from heapq import nsmallest
 
-from app.brokers.base import Instrument
+from app.brokers.base import Instrument, OptionContract
 
 
 def _normalise(value: str) -> str:
@@ -17,7 +19,7 @@ def search_instruments(instruments: list[Instrument], query: str, limit: int) ->
 
     def score(item: Instrument) -> tuple[int, int, str]:
         ticker = _normalise(item.ticker)
-        symbol = _normalise(item.symbol.removeprefix("NSE:"))
+        symbol = _normalise(item.symbol.split(":", 1)[-1])
         name = _normalise(item.name)
         if needle == ticker or needle == symbol:
             rank = 0
@@ -35,3 +37,36 @@ def search_instruments(instruments: list[Instrument], query: str, limit: int) ->
         needle in _normalise(value) for value in (item.ticker, item.symbol, item.name)
     )]
     return sorted(matches, key=score)[:limit]
+
+
+def search_option_instruments(
+    catalogue: dict[str, list[OptionContract]], query: str, today: date, limit: int,
+) -> list[Instrument]:
+    """Find listed contracts by exact symbol or terms such as ‘NIFTY 26000 CE’."""
+    needle = _normalise(query)
+    terms = [term for word in query.split() if (term := _normalise(word))]
+    if not terms:
+        return []
+    side = terms[-1] if terms[-1] in ("CE", "PE") else None
+
+    def matches():
+        for ticker, contracts in catalogue.items():
+            root = _normalise(ticker)
+            for contract in contracts:
+                if contract.expiry < today or (side and contract.kind != side):
+                    continue
+                exchange, _, code = contract.symbol.upper().rpartition(":")
+                strike = format(contract.strike, "g")
+                symbol = _normalise(code)
+                name = f"{ticker} {contract.expiry:%d %b %Y} {strike} {contract.kind}"
+                if needle in (symbol, exchange + symbol):
+                    relevance = 0
+                else:
+                    searchable = _normalise(name) + " " + exchange + symbol
+                    if not all(term in searchable for term in terms):
+                        continue
+                    relevance = 1 if terms[0] == root or symbol.startswith(needle) else 2
+                rank = (relevance, contract.expiry, contract.strike, contract.kind, contract.symbol)
+                yield rank, Instrument(contract.symbol, ticker, name, "option")
+
+    return [item for _, item in nsmallest(limit, matches(), key=lambda match: match[0])]

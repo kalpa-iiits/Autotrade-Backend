@@ -7,6 +7,8 @@ accounts, each with its own symbol and timeframe, change those while an instance
 start/stop them, and see their signals. Users only ever see and touch their own instances.
 """
 
+import asyncio
+import logging
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
@@ -25,11 +27,12 @@ from app.core import db
 from app.core.http import broker_errors, broker_or_503
 from app.strategies.backtest import DEFAULT_CAPITAL, DEFAULT_SIZE_PCT, DEPLOYMENT_SIZE, Backtester, BacktestError, Run
 from app.strategies.deployment import Deployment
-from app.strategies.instruments import search_instruments
+from app.strategies.instruments import search_instruments, search_option_instruments
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.strategies.runner import StrategyError, StrategyRunner, signal_dict, sized_quantity
 
 router = APIRouter(prefix="/strategies", tags=["strategies"])
+log = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 HIDDEN = ("archived", "removed")
 DEFAULT_PAGE_SIZE = 5
@@ -373,8 +376,9 @@ async def list_catalog(request: Request, page: int = Query(1, ge=1),
 
 @router.get("/instruments/search")
 async def instrument_search(request: Request, account_id: int, q: str = Query(min_length=1, max_length=64),
-                            limit: int = Query(12, ge=1, le=30), user: User = Depends(require_user)):
-    """NSE stocks and indexes in the selected broker's exact symbol format."""
+                            limit: int = Query(12, ge=1, le=30), include_options: bool = False,
+                            user: User = Depends(require_user)):
+    """Find cash instruments and optionally listed options in the selected broker's symbol format."""
     if not owns(user, await store.get_account(account_id)):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")
     service = _runner(request).service(account_id)
@@ -383,7 +387,22 @@ async def instrument_search(request: Request, account_id: int, q: str = Query(mi
     broker = broker_or_503(service)
     async with broker_errors():
         instruments = await broker.get_instruments("NSE")
-    return [item.__dict__ for item in search_instruments(instruments, q, limit)]
+    cash = search_instruments(instruments, q, limit)
+    options = []
+    if include_options:
+        try:
+            catalogue = await broker.get_option_catalogue()
+        except (OrderError, RuntimeError) as error:
+            log.warning("Option suggestions unavailable for account %s: %s", account_id, error)
+        else:
+            options = await asyncio.to_thread(search_option_instruments, catalogue, q, datetime.now(IST).date(), limit)
+    if options:
+        if options[0].symbol.casefold() == q.strip().casefold():
+            cash = options + cash
+        else:
+            cash_count = min(len(cash), max(limit // 2, limit - len(options)))
+            cash = cash[:cash_count] + options + cash[cash_count:]
+    return [item.__dict__ for item in cash[:limit]]
 
 
 @router.get("/catalog/{key}")

@@ -47,12 +47,12 @@ class Candle:
 
 @dataclass(frozen=True)
 class Instrument:
-    """One broker-native cash-market instrument shown by symbol search."""
+    """One broker-native instrument shown by symbol search."""
 
     symbol: str
     ticker: str
     name: str
-    kind: Literal["stock", "index"]
+    kind: Literal["stock", "index", "option"]
 
 
 @dataclass(frozen=True)
@@ -367,6 +367,10 @@ class Broker(ABC):
         """Every unexpired CE/PE listed on `underlying` (e.g. the NIFTY 50 index); empty if the
         broker lists none or can't say."""
         return []
+
+    async def get_option_catalogue(self) -> dict[str, list[OptionContract]]:
+        """Listed options grouped by the broker's underlying ticker."""
+        return {}
 
     async def get_option_greeks(
         self, underlying: str, expiry: date, strike_count: int = 50,
