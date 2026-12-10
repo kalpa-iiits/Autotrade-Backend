@@ -8,6 +8,7 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
+from app.core.config import settings
 from app.core.database_credentials import database_url_for_maintenance
 
 
@@ -28,7 +29,7 @@ def _postgres_args(url):
 def backup(output_dir: Path) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    url = database_url_for_maintenance()
+    url = database_url_for_maintenance(settings)
     if url.get_backend_name() == "postgresql":
         if shutil.which("pg_dump") is None:
             raise RuntimeError("pg_dump is required for production backups")

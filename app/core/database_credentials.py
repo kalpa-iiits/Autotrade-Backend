@@ -7,7 +7,7 @@ from functools import lru_cache
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from app.core.config import settings
+from app.core.config import Settings, settings
 
 
 @lru_cache
@@ -41,10 +41,10 @@ def _rds_password(url: URL, arn: str) -> str:
     return password
 
 
-def database_url_for_maintenance() -> URL:
-    url = make_url(settings.database_url)
-    if settings.database_secret_arn:
-        return url.set(password=_rds_password(url, settings.database_secret_arn))
+def database_url_for_maintenance(config: Settings = settings) -> URL:
+    url = make_url(config.database_url)
+    if config.database_secret_arn:
+        return url.set(password=_rds_password(url, config.database_secret_arn))
     return url
 
 
