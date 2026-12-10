@@ -14,9 +14,11 @@ from pathlib import Path
 
 from sqlalchemy import BigInteger, DateTime, event, inspect
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.types import TypeDecorator
+
+from app.core.database_credentials import create_database_engine
 
 log = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[2]
@@ -80,7 +82,7 @@ async def init(url: str) -> None:
     """Connect and create any missing tables. Called once at startup."""
     global _engine, _sessionmaker
     await close()
-    _engine = create_async_engine(url)
+    _engine = create_database_engine(url)
     if _engine.dialect.name == "sqlite":
         @event.listens_for(_engine.sync_engine, "connect")
         def _sqlite_pragmas(conn, _record):

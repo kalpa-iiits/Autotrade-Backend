@@ -3,9 +3,9 @@
 import asyncio
 
 from sqlalchemy import or_, select
-from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import production_config_errors, settings
+from app.core.database_credentials import create_database_engine
 from app.orders.models import OrderRecord
 from app.orders.schemas import OrderStatus
 from app.strategies.models import StrategySignal
@@ -26,7 +26,7 @@ async def _opening_close_recovery_blockers() -> list[str]:
             ),
         ).exists(),
     )
-    engine = create_async_engine(settings.database_url, hide_parameters=True)
+    engine = create_database_engine(hide_parameters=True)
     try:
         async with asyncio.timeout(10), engine.connect() as connection:
             flags = (await connection.execute(statement)).one()
@@ -36,12 +36,26 @@ async def _opening_close_recovery_blockers() -> list[str]:
     return [name for name, found in zip(names, flags) if found]
 
 
+async def _check_managed_database() -> None:
+    engine = create_database_engine(hide_parameters=True)
+    try:
+        async with asyncio.timeout(15), engine.connect() as connection:
+            await connection.exec_driver_sql("SELECT 1")
+    finally:
+        await engine.dispose()
+
+
 def validate_production() -> None:
     errors = production_config_errors(settings)
     if settings.environment != "production":
         errors.insert(0, "AUTOTRADE_ENVIRONMENT must be production")
     if errors:
         raise RuntimeError("Unsafe production configuration:\n- " + "\n- ".join(errors))
+    if settings.database_secret_arn:
+        try:
+            asyncio.run(_check_managed_database())
+        except Exception as exc:
+            raise RuntimeError(f"Could not verify managed database access ({type(exc).__name__})") from None
     if settings.opening_close_recoveries:
         try:
             blockers = asyncio.run(_opening_close_recovery_blockers())

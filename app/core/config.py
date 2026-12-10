@@ -29,6 +29,7 @@ class Settings(BaseSettings):
 
     # SQLite for now; any SQLAlchemy async URL works later (e.g. postgresql+asyncpg://...).
     database_url: str = "sqlite+aiosqlite:///./autotrade.db"
+    database_secret_arn: str = ""
 
     # App login (the /login page). Users live in the database:
     #   python -m app.auth.users create <username>

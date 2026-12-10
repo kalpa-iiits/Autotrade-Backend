@@ -72,6 +72,13 @@ AUTOTRADE_FRONTEND_URL=https://app.example.com/accounts
 AUTOTRADE_CORS_ORIGINS=["https://app.example.com"]
 ```
 
+For an RDS-managed password, set `AUTOTRADE_DATABASE_SECRET_ARN` to the Secrets Manager
+secret ARN and use a password-free `AUTOTRADE_DATABASE_URL` with the database username,
+host, database name and `?ssl=require`. Give the EC2 instance role `secretsmanager:GetSecretValue`
+on that secret and KMS decrypt access if its key requires it. Each new application
+connection, migration, backup and restore reads the current credential. Deployment preflight
+checks that the role can read the secret and connect before stopping the running service.
+
 The deployment workflow installs the hash-locked `requirements.lock`, validates those settings,
 creates a `pg_dump` backup outside the application directory, stages a complete new release,
 and swaps it in only after validation. A failed `/health` check restores the database and the

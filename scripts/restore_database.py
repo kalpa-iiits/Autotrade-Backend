@@ -11,6 +11,7 @@ from pathlib import Path
 from sqlalchemy.engine import make_url
 
 from app.core.config import settings
+from app.core.database_credentials import database_url_for_maintenance
 from scripts.backup_database import _postgres_args
 
 
@@ -31,6 +32,7 @@ def restore(source: Path, confirmed_database: str) -> None:
     if url.get_backend_name() == "postgresql":
         if shutil.which("pg_restore") is None:
             raise RuntimeError("pg_restore is required for rollback")
+        url = database_url_for_maintenance()
         env = os.environ.copy()
         if url.password:
             env["PGPASSWORD"] = url.password

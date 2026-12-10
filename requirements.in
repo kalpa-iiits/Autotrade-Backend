@@ -13,3 +13,4 @@ aiosqlite>=0.20
 asyncpg>=0.29
 alembic>=1.13
 cryptography>=42
+boto3>=1.43
