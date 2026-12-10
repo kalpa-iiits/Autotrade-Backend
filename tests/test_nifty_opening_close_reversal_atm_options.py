@@ -26,7 +26,7 @@ REFERENCE_READY = START + timedelta(minutes=2)
 CUTOFF = START.replace(hour=15, minute=24)
 SYMBOL = "NSE:NIFTY50-INDEX"
 REFERENCE = 25_000.0
-MID_BUFFER = REFERENCE + 1.50
+MID_BUFFER = REFERENCE + 0.50
 LOT = 65
 CE = "NSE:NIFTY26D0325000CE"
 PE = "NSE:NIFTY26D0325000PE"
@@ -227,12 +227,12 @@ def test_opening_close_trades_the_selected_instrument_and_waits_until_flat(symbo
             at = REFERENCE_READY
             await send_tick(strategy, ctx, at - timedelta(seconds=40), 99)
             await send_tick(strategy, ctx, at - timedelta(seconds=1), 100)
-            await send_tick(strategy, ctx, at, 101.5)
+            await send_tick(strategy, ctx, at, 100.5)
             assert ctx.orders == []
             await send_tick(strategy, ctx, at + timedelta(seconds=1), 100)
             assert ctx.orders == [("SELL", symbol, quantity)]
             ctx.defer_close = True
-            await send_tick(strategy, ctx, at + timedelta(seconds=2), 103)
+            await send_tick(strategy, ctx, at + timedelta(seconds=2), 101)
             assert ctx.orders == [("SELL", symbol, quantity), ("CLOSE", symbol, -quantity)]
             ctx.complete_close()
             await strategy.on_clock(at + timedelta(seconds=3))
@@ -292,12 +292,12 @@ def test_midday_recovery_seeds_live_side_and_trades_only_a_later_cross(midday_re
         try:
             ctx.history.assert_awaited_once_with("1", days=0)
             await strategy.on_clock(resumed_at)
-            first_price = reference + 1.5 if first_tick_neutral else reference + 3.05
+            first_price = reference + 0.5 if first_tick_neutral else reference + 3.05
             await send_tick(strategy, ctx, resumed_at + timedelta(seconds=1), first_price,
                             received_ns=monotonic_ns())
             await send_tick(strategy, ctx, resumed_at + timedelta(seconds=2), reference + 3.10,
                             received_ns=monotonic_ns())
-            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=3), reference + 1.5,
+            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=3), reference + 0.5,
                             received_ns=monotonic_ns())
             assert ctx.orders == []
 
@@ -420,15 +420,15 @@ def test_live_flips_on_touches_of_both_buffer_edges_and_holds_inside():
             at = REFERENCE_READY
             await send_tick(strategy, ctx, at, MID_BUFFER)
             assert ctx.orders == []
-            await send_tick(strategy, ctx, at + timedelta(seconds=1), REFERENCE + 3)
+            await send_tick(strategy, ctx, at + timedelta(seconds=1), REFERENCE + 1)
             assert ctx.orders == [("BUY", CE, LOT)]
             await send_tick(strategy, ctx, at + timedelta(seconds=2), REFERENCE + 0.01)
             assert ctx.orders == [("BUY", CE, LOT)]
             await send_tick(strategy, ctx, at + timedelta(seconds=3), REFERENCE)
             assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT), ("BUY", PE, LOT)]
-            await send_tick(strategy, ctx, at + timedelta(seconds=4), REFERENCE + 2.99)
+            await send_tick(strategy, ctx, at + timedelta(seconds=4), REFERENCE + 0.99)
             assert ctx.orders[-1] == ("BUY", PE, LOT)
-            await send_tick(strategy, ctx, at + timedelta(seconds=5), REFERENCE + 3)
+            await send_tick(strategy, ctx, at + timedelta(seconds=5), REFERENCE + 1)
             assert ctx.orders[-2:] == [("SELL", PE, LOT), ("BUY", CE, LOT)]
         finally:
             await strategy.on_stop()
@@ -825,7 +825,7 @@ def test_next_session_releases_the_previous_pair_and_pins_a_new_one():
             await asyncio.sleep(0)
             assert ctx.option_subscriptions[-1] == set()
             for second in range(300):
-                price = 25_100.0 if second < 120 else 25_101.0
+                price = 25_100.0 if second < 120 else 25_100.50
                 await send_tick(strategy, ctx, tomorrow + timedelta(seconds=second), price)
             await strategy.on_clock(tomorrow + timedelta(minutes=5))
             await asyncio.sleep(0)

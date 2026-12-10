@@ -265,7 +265,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
     reference_reversal_reason = f"Opposite cross of the {REFERENCE_CANDLE_START:%H:%M} NIFTY spot reference"
     trailing_stop_stages = TRAILING_STOP_STAGES
     description = (
-        f"Flip at the selected instrument’s {REFERENCE_CANDLE_START:%H:%M} IST candle close or three points above it. Trade the selected stock "
+        f"Flip at the selected instrument’s {REFERENCE_CANDLE_START:%H:%M} IST candle close or one point above it. Trade the selected stock "
         f"or option directly, or choose NIFTY 50 spot to trade its ATM call and put. {LIVE_SQUARE_OFF_NOTE}."
     )
     tags = ("Reversal", "Stocks", "Options", "Low latency")
@@ -320,7 +320,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
     @classmethod
     def rules(cls, p: Params) -> list[dict]:
         lower, upper = cls.cross_offsets
-        above = f"at or above the reference plus {upper:g} points"
+        above = f"at or above the reference plus {upper:g} {'point' if upper == 1 else 'points'}"
         below = f"at or below the reference minus {-lower:g} points" if lower else "at or below the reference"
         direct = cls.backtest_symbol is None
         reference_source = "selected instrument's" if direct else "NIFTY spot"

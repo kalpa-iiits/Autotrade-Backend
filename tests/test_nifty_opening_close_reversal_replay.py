@@ -48,7 +48,7 @@ def session(overrides, *, day=DAY, reference=25_000.0, remaining=None, neutral_o
         if minute >= 2 and remaining is not None:
             price = remaining
         elif neutral_open and minute == 2 and price == reference:
-            price = reference + 1
+            price = reference + 0.5
         ohlc = overrides.get(at.time(), (price,) * 4)
         yield Candle(at.astimezone(timezone.utc), *ohlc)
         price = ohlc[-1]
@@ -75,7 +75,7 @@ def test_stop_stages_reversal_and_last_minute_square_off():
     bars = list(buffered_session({
         time(9, 15): (25_000, 25_002, 24_930, 24_950),
         time(9, 16): (24_950, 25_002, 24_930, 25_000),
-        time(9, 17): (25_001, 25_003, 25_001, 25_003),
+        time(9, 17): (25_000.50, 25_001, 25_000.50, 25_001),
         time(9, 21): (25_022, 25_023, 25_004, 25_010),
         time(9, 22): (25_010, 25_083, 25_010, 25_055),
         time(9, 23): (25_055, 25_055, 25_000, 25_003),
@@ -85,28 +85,28 @@ def test_stop_stages_reversal_and_last_minute_square_off():
     asyncio.run(sim.run(bars))
 
     assert [(t.direction, t.entry_price, t.exit_price, t.exit_reason) for t in sim.trades] == [
-        ("LONG", 25_003, 25_053, "TRADE_SL"),
-        ("SHORT", 25_000, 25_003, "REVERSE"),
-        ("LONG", 25_003, 25_005, "EOD"),
+        ("LONG", 25_001, 25_051, "TRADE_SL"),
+        ("SHORT", 25_000, 25_001, "REVERSE"),
+        ("LONG", 25_001, 25_005, "EOD"),
     ]
-    assert sum(t.pnl for t in sim.trades) == pytest.approx(49)
+    assert sum(t.pnl for t in sim.trades) == pytest.approx(53)
     assert sim.trades[0].entry_at == datetime.combine(DAY, time(9, 17), IST)
     assert sim.trades[-1].exit_at == datetime.combine(DAY, SESSION_CLOSE, IST)
     assert sim.position == 0
 
 
 @pytest.mark.parametrize("path, expected", [
-    ("high_first", [("LONG", 25_003, 25_053), ("SHORT", 25_000, 24_950)]),
-    ("low_first", [("SHORT", 25_000, 24_950), ("LONG", 25_003, 25_053)]),
+    ("high_first", [("LONG", 25_001, 25_051), ("SHORT", 25_000, 24_950)]),
+    ("low_first", [("SHORT", 25_000, 24_950), ("LONG", 25_001, 25_051)]),
 ])
 def test_ohlc_path_controls_intraminute_crossing_order(path, expected):
     sim = simulation(path)
-    candles = list(buffered_session({time(9, 20): (25_001, 25_100, 24_900, 25_001)}))
+    candles = list(buffered_session({time(9, 20): (25_000.50, 25_100, 24_900, 25_000.50)}))
     asyncio.run(sim.run(candles))
 
     assert [(t.direction, t.entry_price, t.exit_price) for t in sim.trades] == expected
     assert [t.exit_reason for t in sim.trades] == ["TRADE_SL", "TRADE_SL"]
-    assert sorted(t.run_up for t in sim.trades) == pytest.approx([97, 100])
+    assert sorted(t.run_up for t in sim.trades) == pytest.approx([99, 100])
     assert sim.position == 0
 
 
@@ -132,8 +132,8 @@ def test_cross_and_stop_gaps_fill_at_the_observed_minute_open():
 @pytest.mark.parametrize(("side", "direction"), [(1, "LONG"), (-1, "SHORT")])
 def test_five_second_replay_fills_after_the_first_touch_of_the_edge(side, direction):
     sim = simulation()
-    inside = 25_001
-    edge = 25_003 if side > 0 else 25_000
+    inside = 25_000.50
+    edge = 25_001 if side > 0 else 25_000
     near = edge - side * 0.01
     next_open = edge + side * 0.02
     at = datetime.combine(DAY, time(9, 20), IST)

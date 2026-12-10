@@ -20,7 +20,7 @@ SESSION_CLOSE = time(15, 30)
 TRAILING_STOP_STAGES = ((20, 0), (80, 50))
 ONE_MINUTE = timedelta(minutes=1)
 SPOT_TICK = 0.05
-OPENING_CLOSE_OFFSETS = (0.0, 3.0)
+OPENING_CLOSE_OFFSETS = (0.0, 1.0)
 ReplayPath = Literal["high_first", "low_first"]
 
 
