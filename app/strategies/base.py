@@ -162,6 +162,8 @@ class Strategy(ABC):
     trade_without_periodic_snapshot: ClassVar[bool] = False
     # Keep the worker and exposure intact while a failed broker audit is retried.
     keep_running_on_reconciliation_error: ClassVar[bool] = False
+    # An active worker can size orders from its broker-confirmed fills while audits run.
+    trade_during_reconciliation: ClassVar[bool] = False
     # Most strategies resume repricing an open option entry after a process restart. Strategies
     # with cloud-only risk state can disable that: their on_start() must cancel/contain the entry,
     # and the runner must not race that cancellation by making the entry more executable.

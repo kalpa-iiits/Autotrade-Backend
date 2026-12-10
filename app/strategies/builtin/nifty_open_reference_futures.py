@@ -38,6 +38,7 @@ class NiftyOpenReferenceFutures(Strategy):
     primary_symbol_only = True
     track_primary_entry_fill = True
     keep_running_on_reconciliation_error = True
+    trade_during_reconciliation = True
     low_latency_order_submission = True
     cancel_unfilled_option_entries = True
     broker_dispatch_target_ms = 2.0
@@ -72,7 +73,7 @@ class NiftyOpenReferenceFutures(Strategy):
             {"kind": "exit", "title": "Stops, target and re-entry", "conditions": [
                 "Stop 1.00 point or take profit 632 points from the actual entry fill.",
                 "After a target or a stop on the same side of the reference, wait for a reference touch.",
-                "An eligible reversal first confirms the old position flat. Repeated entries can occur within one candle.",
+                "An eligible stop reversal sends one order for the current position plus the new position size.",
                 "Stop new entries at 09:19 IST. Exit a remaining position from 15:29:55 IST.",
             ]},
         ]
@@ -98,10 +99,16 @@ class NiftyOpenReferenceFutures(Strategy):
         self._exit_reason: str | None = None
         self._exit_retry_at: datetime | None = None
         self._entry_cancel_retry_at: datetime | None = None
+        self._reversal_from = 0
         self._latest_tick: Tick | None = None
         self._last_trade_epoch = 0
         self._dropped_ticks = self.ctx.dropped_ticks
         self._reset_day(now, allow_open=now.time() < MARKET_OPEN)
+        recovery = self.ctx.recoverable_strategy_state
+        if self.ctx.order_pending and recovery and recovery.get("signal_option") == self.ctx.symbol:
+            origin = recovery.get("option_reversal_from")
+            if type(origin) is int and self.ctx.position * origin >= 0:
+                self._reversal_from = origin
         if not self._capture_open:
             self.ctx.log("Started after the open; managing existing exposure and waiting for the next opening session")
 
@@ -117,6 +124,7 @@ class NiftyOpenReferenceFutures(Strategy):
         self._exit_reason = "Close a position carried past the previous session" if self._carried else None
         self._exit_retry_at = None
         self._entry_cancel_retry_at = None
+        self._reversal_from = 0
 
     @property
     def _carried(self) -> bool:
@@ -177,6 +185,8 @@ class NiftyOpenReferenceFutures(Strategy):
             return
         if now >= self._entry_deadline:
             await self._cancel_expired_entry(now)
+        if self._reversal_from and await self._settle_reversal(now):
+            return
         position = self.ctx.position
         if self._exit_reason is not None:
             await self._finish_exit(now, tick)
@@ -190,6 +200,11 @@ class NiftyOpenReferenceFutures(Strategy):
             move = side * (price - round(fill[0] * 100))
             if move <= -STOP:
                 self._wait_side = side if self._reference is not None and side * (price - self._reference) > 0 else 0
+                if self._trigger(price) == -side:
+                    if await self._reverse(now, tick, position):
+                        return
+                    # A failed reversal gate still allows the stop, without pursuing a second order.
+                    self._wait_side = -side
                 self._exit_reason = "1-point stop"
                 await self._finish_exit(now, tick)
             elif move >= TARGET:
@@ -199,25 +214,63 @@ class NiftyOpenReferenceFutures(Strategy):
         elif now < self._entry_deadline:
             await self._enter(now, tick)
 
-    async def _enter(self, now: datetime, tick: Tick, *, after_flat: bool = False) -> None:
+    def _entry_quantity(self, now: datetime, tick: Tick) -> int:
         if (self._reference is None or now >= self._entry_deadline or self.ctx.order_pending
-                or self.ctx.position or self.ctx.reconciliation_error):
-            return
+                or not self.ctx.entry_orders_available):
+            return 0
         if self._require_trade_epoch and tick.traded_epoch is None:
-            return
+            return 0
         if tick.received_ns is not None and monotonic_ns() - tick.received_ns > MAX_ENTRY_TICK_AGE_NS:
+            return 0
+        quantity = self.ctx.quantity
+        return quantity if quantity and quantity % self.ctx.lot_size == 0 else 0
+
+    async def _enter(self, now: datetime, tick: Tick, *, after_flat: bool = False) -> None:
+        if self.ctx.position:
             return
         side = self._trigger(round(tick.price * 100))
-        if not side or side == self._wait_side or not self.ctx.entry_orders_available:
+        if not side or side == self._wait_side:
             return
-        quantity = self.ctx.quantity
-        if not quantity or quantity % self.ctx.lot_size:
+        quantity = self._entry_quantity(now, tick)
+        if not quantity:
             return
+        reason = "09:15 premium breakout" if self._is_option else "09:15 reference breakout"
+        await self._submit_entry(side, quantity, reason, after_flat=after_flat)
+
+    async def _reverse(self, now: datetime, tick: Tick, position: int) -> bool:
+        quantity = self._entry_quantity(now, tick)
+        if not quantity:
+            return False
+        self._reversal_from = position
+        await self._submit_entry(-1 if position > 0 else 1, abs(position) + quantity, "1-point stop; net reversal")
+        await self._settle_reversal(now)
+        return True
+
+    def submission_recovery_state(self) -> dict | None:
+        if self._reversal_from:
+            # The runner uses this origin to separate the closing and opening quantities.
+            return {"signal_option": self.ctx.symbol, "option_reversal_from": self._reversal_from}
+        return None
+
+    async def _settle_reversal(self, now: datetime) -> bool:
+        origin = self._reversal_from
+        if self.ctx.position * origin < 0:
+            self._reversal_from = 0
+            return False
+        if self.ctx.order_pending:
+            return True
+        self._reversal_from = 0
+        self._wait_side = -1 if origin > 0 else 1
+        if self.ctx.position:
+            await self._flatten(now, "1-point stop; reversal did not complete")
+        return True
+
+    async def _submit_entry(self, side: int, quantity: int, reason: str, *, after_flat: bool = False) -> None:
         self.ctx.start_execution_trace("entry", flat_ns=monotonic_ns() if after_flat else None)
         order = self.ctx.buy if side > 0 else self.ctx.sell
         if self._is_option and self.best_option_quote_age_ms is not None:
             await order(
-                quantity, "09:15 premium breakout", product=PRODUCT,
+                quantity, reason, product=PRODUCT,
                 option_entry_limits=OptionEntryLimits(
                     max_quote_age_ms=self.best_option_quote_age_ms,
                     max_spread_pct=None, submit_before=self._entry_deadline, stream_only=True,
@@ -225,14 +278,11 @@ class NiftyOpenReferenceFutures(Strategy):
             )
         else:
             await order(
-                quantity, "09:15 premium breakout" if self._is_option else "09:15 reference breakout",
-                product=PRODUCT, submit_before=self._entry_deadline,
+                quantity, reason, product=PRODUCT, submit_before=self._entry_deadline,
             )
 
     async def _flatten(self, now: datetime, reason: str) -> None:
         self._exit_reason = reason
-        if self.ctx.reconciliation_error:
-            return
         if self._exit_retry_at is not None and now < self._exit_retry_at:
             return
         if self.ctx.order_pending:
@@ -254,7 +304,7 @@ class NiftyOpenReferenceFutures(Strategy):
                 await self._enter(now, tick, after_flat=True)
 
     async def _cancel_expired_entry(self, now: datetime) -> None:
-        if not self.ctx.order_pending or self.ctx.reconciliation_error:
+        if not self.ctx.order_pending:
             return
         if self._entry_cancel_retry_at is None or now >= self._entry_cancel_retry_at:
             self._entry_cancel_retry_at = now + EXIT_RETRY
@@ -269,7 +319,10 @@ class NiftyOpenReferenceFutures(Strategy):
         if now.time() >= SQUARE_OFF or self.ctx.position and self._carried:
             await self._flatten(now, "15:29:55 IST square-off" if not self._carried
                                 else "Close a position carried past the previous session")
-        elif self._exit_reason is not None:
-            await self._finish_exit(now, self._latest_tick)
-        elif now >= self._entry_deadline:
+            return
+        if now >= self._entry_deadline:
             await self._cancel_expired_entry(now)
+        if self._reversal_from and await self._settle_reversal(now):
+            return
+        if self._exit_reason is not None:
+            await self._finish_exit(now, self._latest_tick)

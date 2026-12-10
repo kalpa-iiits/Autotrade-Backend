@@ -495,6 +495,7 @@ def test_opening_close_checks_entry_and_bbo_deadlines_at_broker_dispatch(
 
     monkeypatch.setattr(strategy_runner, "monotonic_ns", clock_ns)
     monkeypatch.setattr(broker_service, "monotonic_ns", clock_ns)
+    monkeypatch.setattr(broker_base, "monotonic_ns", clock_ns)
     monkeypatch.setattr(opening_close, "monotonic_ns", clock_ns)
     monkeypatch.setattr(service._orders_limit, "acquire", acquire)
     monkeypatch.setattr(broker, "get_stream_depth", streamed_book)
@@ -539,6 +540,7 @@ def test_opening_close_measures_two_ms_target_at_broker_handoff(
 
     monkeypatch.setattr(strategy_runner, "monotonic_ns", clock_ns)
     monkeypatch.setattr(broker_service, "monotonic_ns", clock_ns)
+    monkeypatch.setattr(broker_base, "monotonic_ns", clock_ns)
     monkeypatch.setattr(opening_close, "monotonic_ns", clock_ns)
     monkeypatch.setattr(service._orders_limit, "acquire", acquire)
 
@@ -569,7 +571,7 @@ def fixed_dispatch_clock(monkeypatch):
     def clock_ns():
         return 1_000_000_000
 
-    for module in (strategy_runner, broker_service, opening_close):
+    for module in (strategy_runner, broker_service, broker_base, opening_close):
         monkeypatch.setattr(module, "monotonic_ns", clock_ns)
 
 

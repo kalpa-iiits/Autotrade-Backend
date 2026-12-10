@@ -842,6 +842,7 @@ class RunningInstance:
         self.position = 0
         self.positions: dict[str, int] = {}
         self.symbol_entry_fills: dict[str, tuple[float, int]] = {}
+        self.pending_primary_fill_averages: dict[str, float] = {}
         self.execution_revision = 0
         self.reconciliation_error: str | None = None
         self.published_reconciliation_error: str | None = None
@@ -953,6 +954,7 @@ class StrategyRunner:
         self._active_recovery_symbols: set[tuple[int, str]] = set()
         self._active_recovery_locks: list[asyncio.Lock] = []
         self._durable_unknown_symbols: set[tuple[int, str]] = set()
+        self._durable_unknown_client_ids: dict[tuple[int, str], set[str | None]] = {}
         self._manual_reconciliation_symbols: set[tuple[int, str]] = set()
         self._external_nifty_longs: dict[int, dict[str, int]] = {}
         # A recovery pass and a finishing live request may refresh this derived gate at the same
@@ -984,7 +986,7 @@ class StrategyRunner:
             tuple[int, str], asyncio.Future[None]
         ] = {}
         self._unbound_submission_ids: dict[
-            tuple[int, str], OrderedDict[str, None]
+            tuple[int, str], OrderedDict[str, RunningInstance | None]
         ] = {}
         self._durability_proof_by_order: dict[
             tuple[int, str], asyncio.Task
@@ -1574,15 +1576,16 @@ class StrategyRunner:
             for account_id, symbol, timings in rows
             if (timings or {}).get("recovery_manual_required")
         }
-        return {
-            (account_id, symbol)
-            for account_id, symbol, timings in rows
-            if (
-                (timings or {}).get("unknown_client_order_id")
-                or (timings or {}).get("stopped_open_recovery_at")
-                or (timings or {}).get("recovery_manual_required")
-            )
-        }
+        unresolved: dict[tuple[int, str], set[str | None]] = {}
+        for account_id, symbol, timings in rows:
+            details = timings or {}
+            key = (account_id, symbol)
+            if details.get("stopped_open_recovery_at") or details.get("recovery_manual_required"):
+                unresolved.setdefault(key, set()).add(None)
+            elif client_id := details.get("unknown_client_order_id"):
+                unresolved.setdefault(key, set()).add(client_id if isinstance(client_id, str) else None)
+        self._durable_unknown_client_ids = unresolved
+        return set(unresolved)
 
     async def _adjusted_recovery_baseline(
         self,
@@ -2760,17 +2763,8 @@ class StrategyRunner:
          auxiliary_recovery_order_ids) = await self._load_position(
             config, primary_symbol_only=dep.strategy.primary_symbol_only,
         )
-        if dep.strategy.track_primary_entry_fill and inst.entry_order_id:
-            async with db.session() as s:
-                entry_average = await s.scalar(
-                    select(OrderRecord.filled_price).where(
-                        OrderRecord.account_id == config.account_id,
-                        OrderRecord.id == inst.entry_order_id,
-                        OrderRecord.symbol == inst.symbol,
-                    )
-                )
-            if entry_average is not None:
-                inst.symbol_entry_fills[inst.symbol] = (float(entry_average), monotonic_ns())
+        if dep.strategy.track_primary_entry_fill:
+            await self._restore_primary_entry_fill(inst)
         inst.orders_today = await self._orders_today(instance_id)
         if inst.position or inst.pending_order_ids:
             inst.held_symbol = await self._held_symbol(config)
@@ -3141,7 +3135,7 @@ class StrategyRunner:
         deadline = asyncio.get_running_loop().time() + 5
         while True:
             for tasks in task_sets:
-                tasks.difference_update(task for task in tasks if task.done())
+                tasks.difference_update({task for task in tasks if task.done()})
             pending = set().union(*task_sets, set(self._containment_tasks.values()))
             if not pending:
                 break
@@ -3209,7 +3203,11 @@ class StrategyRunner:
             errors: dict[int, str | None] = {}
             live_audit = {
                 inst: inst.execution_revision for inst in instances
-                if inst.strategy.reconcile_external_nifty_longs or inst.strategy.independent_option_legs
+                if (
+                    inst.strategy.trade_during_reconciliation
+                    or inst.strategy.reconcile_external_nifty_longs
+                    or inst.strategy.independent_option_legs
+                )
             }
             try:
                 # A low-latency instance can dispatch during a broker audit. If it does,
@@ -3273,7 +3271,7 @@ class StrategyRunner:
                         if inst.strategy.keep_running_on_reconciliation_error and (
                             error is not None or inst.id in reconciled
                         ):
-                            # Set the order gate before releasing this instance's order lock.
+                            # Apply the audit outcome before releasing any order locks.
                             inst.reconciliation_error = error
                 for lock in reversed(acquired):
                     lock.release()
@@ -3595,6 +3593,34 @@ class StrategyRunner:
             if update is not None:
                 self._apply_order(inst, update)
 
+    @staticmethod
+    def _track_primary_fill(
+        inst: RunningInstance, order: Order, before: int, after: int, previous_filled: int, filled: int,
+    ) -> None:
+        crossed = before * after < 0
+        if not after or crossed:
+            inst.symbol_entry_fills.pop(order.symbol, None)
+        if order.filled_price is None:
+            return
+        average = float(order.filled_price)
+        prior_average = inst.pending_primary_fill_averages.get(order.id)
+        if order.status not in TERMINAL:
+            inst.pending_primary_fill_averages[order.id] = average
+        if not after or (not crossed and abs(after) <= abs(before)):
+            return
+        # Cumulative broker averages include the portion that flattened the old side.
+        # Isolate the newly reported fill block, then attribute its excess to the new side.
+        block = average
+        if previous_filled and prior_average is not None:
+            block = (average * filled - prior_average * previous_filled) / (filled - previous_filled)
+        old_basis = inst.symbol_entry_fills.get(order.symbol)
+        if before and not crossed and old_basis is not None:
+            retained = abs(before)
+            basis = (old_basis[0] * retained + block * (abs(after) - retained)) / abs(after)
+        else:
+            basis = block
+        inst.symbol_entry_fills[order.symbol] = (basis, order.broker_update_ns or monotonic_ns())
+
     def _apply_order(self, inst: RunningInstance, order: Order) -> None:
         inst.execution_revision += 1
         trace = inst.execution_traces_by_order.get(order.id)
@@ -3625,7 +3651,8 @@ class StrategyRunner:
         pending_finished = order.status in TERMINAL and order.id in inst.pending_order_ids
         symbol_position = inst.positions.get(order.symbol, 0)
         filled = order.filled_quantity or (order.quantity if order.status == OrderStatus.FILLED else 0)
-        new = filled - inst.filled.get(order.id, 0)
+        previous_filled = inst.filled.get(order.id, 0)
+        new = filled - previous_filled
         if new > 0:
             if (
                 inst.strategy is not None and inst.strategy.fast_reversal_ledger
@@ -3649,10 +3676,9 @@ class StrategyRunner:
                 inst.positions[order.symbol] = updated
             else:
                 inst.positions.pop(order.symbol, None)
-            if inst.strategy is not None and (
-                inst.strategy.independent_option_legs
-                or (inst.strategy.track_primary_entry_fill and order.symbol == inst.symbol)
-            ):
+            if inst.strategy is not None and inst.strategy.track_primary_entry_fill and order.symbol == inst.symbol:
+                self._track_primary_fill(inst, order, symbol_position, updated, previous_filled, filled)
+            elif inst.strategy is not None and inst.strategy.independent_option_legs:
                 if not updated:
                     inst.symbol_entry_fills.pop(order.symbol, None)
                 elif abs(updated) > abs(symbol_position) and order.filled_price is not None:
@@ -3665,7 +3691,12 @@ class StrategyRunner:
                 if inst.position == 0:
                     inst.entry_fill_at = None
                     inst.entry_order_id = None
-                    inst.recoverable_strategy_state = None
+                    recovery = inst.recoverable_strategy_state
+                    if (
+                        recovery is None or recovery.order_id != order.id
+                        or order.status in TERMINAL
+                    ):
+                        inst.recoverable_strategy_state = None
                 elif previous_primary == 0 or previous_primary * inst.position < 0:
                     inst.entry_fill_at = order.updated_at
                     inst.entry_order_id = order.id
@@ -3696,6 +3727,10 @@ class StrategyRunner:
         ):
             inst.flat_confirmed_ns = monotonic_ns()
         if order.status in TERMINAL:
+            inst.pending_primary_fill_averages.pop(order.id, None)
+            unbound = self._unbound_submission_ids.get((inst.account_id, order.symbol))
+            if unbound is not None and order.client_order_id in unbound:
+                unbound[order.client_order_id] = inst
             if (
                 (self._quiesced or self.running.get(inst.id) is not inst)
                 and self._order_closing.get((inst.account_id, order.id)) is False
@@ -4014,7 +4049,8 @@ class StrategyRunner:
         containment_parent_order_id: str | None = None,
     ) -> str | None:
         """The reason a trade is blocked, or None if it may go ahead."""
-        if inst.reconciliation_error:
+        trade_during_reconciliation = inst.strategy is not None and inst.strategy.trade_during_reconciliation
+        if inst.reconciliation_error and not trade_during_reconciliation:
             return "Broker reconciliation is pending; strategy orders are paused"
         cfg = inst.config
         service = self.service(inst.account_id)
@@ -4085,9 +4121,16 @@ class StrategyRunner:
         if reduces_only:
             return None  # persistence/risk limits must never stop a protective exit
         durability_key = (inst.account_id, symbol)
+        unbound = self._unbound_submission_ids.get(durability_key, {})
+        durable_unknown = durability_key in self._durable_unknown_symbols
+        if durable_unknown and trade_during_reconciliation:
+            # A still-pending DB intent can already have an exact terminal broker update.
+            client_ids = self._durable_unknown_client_ids.get(durability_key)
+            if client_ids and all(unbound.get(client_id) is inst for client_id in client_ids):
+                durable_unknown = False
         if (
-            durability_key in self._durable_unknown_symbols
-            or durability_key in self._unbound_submission_ids
+            durable_unknown
+            or any(not trade_during_reconciliation or owner is not inst for owner in unbound.values())
             or any(
                 account_id == inst.account_id
                 and pending.symbol == symbol
@@ -4098,7 +4141,7 @@ class StrategyRunner:
             return (
                 f"Another {symbol} submission on this account is still being reconciled"
             )
-        if not service.records_reliable():
+        if not trade_during_reconciliation and not service.records_reliable():
             return ENTRY_LEDGER_PAUSED
         if quantity > cfg.max_order_qty:
             return f"Quantity {quantity} is above max_order_qty {cfg.max_order_qty}"
@@ -4197,6 +4240,12 @@ class StrategyRunner:
                         intent_persisted,
                         durability_complete,
                         (inst.account_id, signal.symbol),
+                    )
+                elif inst.strategy is not None and inst.strategy.trade_during_reconciliation:
+                    # A reversal can be rejected before dispatch. Record that decision in the
+                    # background so the strategy can immediately send its protective close.
+                    self._schedule_signal_record(
+                        signal, inst.account_id, None, None, (inst.account_id, signal.symbol),
                     )
                 else:
                     await self._record(signal, inst.account_id)
@@ -4834,6 +4883,14 @@ class StrategyRunner:
             closing = force_closing or self._is_closing_order(
                 inst, signal.symbol, side, quantity,
             )
+        trade_during_reconciliation = inst.strategy is not None and inst.strategy.trade_during_reconciliation
+        reversal_from = 0
+        signed_quantity = quantity if side == Side.BUY else -quantity
+        if (
+            trade_during_reconciliation and signal.symbol == inst.symbol
+            and inst.position * (inst.position + signed_quantity) < 0
+        ):
+            reversal_from = inst.position
         if closing and inst.execution_trace is None:
             # Strategies with an earlier durable decision start this themselves. This fallback
             # covers clock/retry exits and every other strategy without bespoke instrumentation.
@@ -5127,10 +5184,13 @@ class StrategyRunner:
             )
 
         def mark_dispatch(at_ns: int) -> None:
-            if inst.reconciliation_error:
+            if inst.reconciliation_error and not trade_during_reconciliation:
                 raise OrderError("Broker reconciliation is pending; strategy orders are paused")
+            if reversal_from and inst.position != reversal_from:
+                raise OrderError("Position changed before reversal dispatch")
             if reduce_only and not self._is_closing_order(inst, signal.symbol, side, quantity):
                 raise OrderError("Position changed before recovery close dispatch")
+            inst.execution_revision += 1
             trace = inst.execution_trace
             if trace is not None:
                 trace.mark("broker_dispatch", at_ns=at_ns)
@@ -5150,12 +5210,13 @@ class StrategyRunner:
                     action="place_order", symbol=signal.symbol, side=side, quantity=quantity,
                     order_type=order_type, limit_price=limit_price, product=product,
                 ),
-                priority=closing,
+                priority=closing or bool(reversal_from),
                 on_prepared=remember_prepared,
                 submit_before=submit_before,
                 dispatch_before_ns=deadline_ns,
                 on_dispatch=mark_dispatch if (
-                    reduce_only or best_age_ms is not None or dispatch_target_ms is not None
+                    reduce_only or trade_during_reconciliation
+                    or best_age_ms is not None or dispatch_target_ms is not None
                     or (inst.strategy is not None and inst.strategy.keep_running_on_reconciliation_error)
                 ) else None,
                 dispatch_first=dispatch_first,
@@ -5312,6 +5373,7 @@ class StrategyRunner:
         option_entry_max_chase_pct past `first_limit`. While it's open the instance can't place
         another order. Ends when the order is done or the instance stops."""
         cfg = self.settings
+        trade_during_reconciliation = inst.strategy is not None and inst.strategy.trade_during_reconciliation
         tick_kwargs = _option_tick_kwargs(inst, symbol)
         sign = 1 if side == Side.BUY else -1  # "further" = higher to buy, lower to sell
         cap = first_limit * (1 + sign * cfg.option_entry_max_chase_pct / 100)
@@ -5339,7 +5401,10 @@ class StrategyRunner:
                 ):
                     return
                 continue
-            if self.running.get(inst.id) is inst and inst.reconciliation_error:
+            if (
+                self.running.get(inst.id) is inst and inst.reconciliation_error
+                and not trade_during_reconciliation
+            ):
                 continue
             if not closing and inst.strategy and (
                 inst.strategy.best_option_quote_age_ms is not None
@@ -5363,7 +5428,10 @@ class StrategyRunner:
                     use_cache=True, prefer_depth=True, closing=closing,
                     **tick_kwargs,
                 )
-                if self.running.get(inst.id) is inst and inst.reconciliation_error:
+                if (
+                    self.running.get(inst.id) is inst and inst.reconciliation_error
+                    and not trade_during_reconciliation
+                ):
                     continue
                 target = priced.limit_price if priced else None
                 if not closing:
@@ -5416,7 +5484,7 @@ class StrategyRunner:
                     # Reconcile immediately on the first failure, then at most every two seconds
                     # so deterministic rejections cannot double the API hammer.
                     now = monotonic()
-                    if now - last_failure_resync >= 2.0:
+                    if not trade_during_reconciliation and now - last_failure_resync >= 2.0:
                         await service.resync()
                         last_failure_resync = now
                     authoritative = self._recent_orders.get((inst.account_id, order_id))
@@ -5982,18 +6050,21 @@ class StrategyRunner:
         self,
         signal: StrategySignal,
         account_id: int,
-        intent_persisted: asyncio.Future[None],
+        intent_persisted: asyncio.Future[None] | None,
         durability_complete: asyncio.Future[None] | None,
         durability_key: tuple[int, str],
     ) -> None:
-        """Finalize a dispatch-first signal without blocking its strategy worker."""
+        """Record a decision without blocking its strategy worker."""
 
         async def persist() -> None:
-            await intent_persisted
+            if intent_persisted is not None:
+                await intent_persisted
             attempt = 0
             while True:
                 try:
                     await self._record(signal, account_id)
+                    if intent_persisted is None:
+                        return
                     if signal.outcome == "rejected" and signal.order_id is None:
                         # OrderError is a definite broker refusal. In dispatch-first mode its
                         # deferred intent task may already have started, but there is no order or
@@ -6322,6 +6393,53 @@ class StrategyRunner:
                 for order_id in order_ids
             },
         )
+
+    async def _restore_primary_entry_fill(self, inst: RunningInstance) -> None:
+        order_ids = set(inst.pending_order_ids)
+        if inst.entry_order_id is not None:
+            order_ids.add(inst.entry_order_id)
+        if not order_ids:
+            return
+        async with db.session() as s:
+            orders = list(await s.scalars(select(OrderRecord).where(
+                OrderRecord.account_id == inst.account_id, OrderRecord.symbol == inst.symbol,
+                OrderRecord.id.in_(order_ids),
+            )))
+            entry = next((order for order in orders if order.id == inst.entry_order_id), None)
+            for order in orders:
+                if order.id in inst.pending_order_ids and order.filled_quantity and order.filled_price is not None:
+                    inst.pending_primary_fill_averages[order.id] = float(order.filled_price)
+            if entry is None or entry.filled_price is None:
+                return
+            basis = float(entry.filled_price)
+            timings = await s.scalar(
+                select(StrategySignal.timings).where(
+                    StrategySignal.instance_id == inst.id, StrategySignal.order_id == entry.id,
+                    StrategySignal.outcome == "placed",
+                ).order_by(StrategySignal.id.desc()).limit(1)
+            )
+            snapshot = (timings or {}).get(SUBMISSION_STRATEGY_STATE)
+            if isinstance(snapshot, dict) and snapshot.get("signal_option") == inst.symbol:
+                origin = snapshot.get("option_reversal_from")
+                if type(origin) is int and origin:
+                    fills = list(await s.scalars(select(Fill).where(
+                        Fill.account_id == inst.account_id, Fill.order_id == entry.id,
+                    ).order_by(Fill.filled_at, func.length(Fill.id), Fill.id)))
+                    if sum(fill.quantity for fill in fills) == entry.filled_quantity:
+                        skip = abs(origin)
+                        opened = 0
+                        cost = 0.0
+                        for fill in fills:
+                            closed = min(skip, fill.quantity)
+                            skip -= closed
+                            units = fill.quantity - closed
+                            if units and not opened:
+                                inst.entry_fill_at = fill.filled_at
+                            opened += units
+                            cost += units * float(fill.price)
+                        if opened:
+                            basis = cost / opened
+        inst.symbol_entry_fills[inst.symbol] = (basis, monotonic_ns())
 
     async def _orders_today(self, instance_id: int) -> int:
         async with db.session() as s:
