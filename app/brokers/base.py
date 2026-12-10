@@ -395,3 +395,9 @@ class Broker(ABC):
     ) -> list[Candle]:
         """History for the exact symbol, with no rollover into other expiries."""
         return await self.get_history(symbol, resolution, start, end)
+
+    async def get_backtest_execution_history(
+        self, symbol: str, start: date, end: date,
+    ) -> list[Candle]:
+        """Optional five-second history for the exact contract."""
+        return []

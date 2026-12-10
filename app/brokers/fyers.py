@@ -18,7 +18,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from time import monotonic, monotonic_ns
-from typing import Callable
+from typing import Callable, Literal
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -1363,6 +1363,15 @@ class FyersBroker(Broker):
     ) -> list[Candle]:
         return await self._get_history_range(symbol, resolution, start, end, continuous=False)
 
+    async def get_backtest_execution_history(
+        self, symbol: str, start: date, end: date,
+    ) -> list[Candle]:
+        # Seconds history is limited to recent dates and eligible FYERS plans.
+        start = max(start, datetime.now(IST).date() - timedelta(days=29))
+        if start > end:
+            return []
+        return await self._get_history_chunk(symbol, "5S", start, end, continuous=False)
+
     async def _get_history_range(
         self, symbol: str, resolution: Resolution, start: date, end: date, *, continuous: bool
     ) -> list[Candle]:
@@ -1379,7 +1388,7 @@ class FyersBroker(Broker):
         return chunks
 
     async def _get_history_chunk(
-        self, symbol: str, resolution: Resolution, start: date, end: date, *, continuous: bool
+        self, symbol: str, resolution: Resolution | Literal["5S"], start: date, end: date, *, continuous: bool
     ) -> list[Candle]:
         resp = await asyncio.to_thread(self._model.history, {
             "symbol": symbol, "resolution": resolution, "date_format": "1",

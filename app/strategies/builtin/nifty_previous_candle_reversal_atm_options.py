@@ -53,6 +53,11 @@ def _direction(value: int) -> int:
     return 1 if value > 0 else -1 if value < 0 else 0
 
 
+@dataclass(frozen=True)
+class _BacktestBar(Candle):
+    minutes: tuple[Candle, ...] = ()
+
+
 def pick_atm_contract(
     contracts: Sequence[OptionContract],
     kind: str,
@@ -387,6 +392,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
     low_latency_option_pricing = True
     low_latency_order_submission = True
     clock_interval = 0.25
+    backtest_five_second_execution = True
 
     @classmethod
     def reconciles_all_options(cls, symbol: str) -> bool:
@@ -396,8 +402,11 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         f"Select NIFTY spot, a listed option, or a futures contract in the instrument search. "
         f"The reversal uses the selected instrument's candles and exits at the first 1-minute "
         f"open from {SQUARE_OFF:%H:%M} IST, or the last complete candle close if no cutoff "
-        "price is available. Historical OHLC replay models at most one reversal per candle "
-        "because candle data lacks intrabar tick order."
+        "price is available. Reversal levels use the previous completed candle of the selected "
+        "timeframe. Where five-second data is available, a reversal fills at the next observed "
+        "open. Otherwise the tester models one reversal per minute at the trigger or the "
+        "gapped minute open. The model adds one adverse price tick when the broker supplies "
+        "a tick size."
     )
 
     class Params(BaseModel):
@@ -410,6 +419,15 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         )
         max_close_seconds: float = Field(
             5.0, gt=0, description="Maximum time to close the old leg before recovery mode",
+        )
+
+    @classmethod
+    def backtest_assumptions(cls, params: Params) -> tuple[str, ...]:
+        return (
+            "Reversal boundaries use the previous completed candle of the selected timeframe.",
+            "Five-second crossings fill at the next observed open. Missing five-second data uses the minute trigger or gap open.",
+            "Buys add one broker price tick and sells subtract one tick when the tick size is available.",
+            "Historical candles omit order-book depth, partial fills, broker outages, commission and taxes.",
         )
 
     @classmethod
@@ -500,6 +518,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         self._backtest_day: date | None = None
         self._backtest_previous: Candle | None = None
         self._backtest_direction = 0
+        self._backtest_pending_direction = 0
         self._backtest_disabled = False
 
         if isinstance(self.ctx, ATMOptionLegs):
@@ -1275,7 +1294,7 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             yield from candles
             return
 
-        bar: Candle | None = None
+        minutes: list[Candle] = []
         next_minute: datetime | None = None
         for candle in candles:
             minute = candle.start.astimezone(IST).replace(second=0, microsecond=0)
@@ -1287,28 +1306,43 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
 
             start = self._bar_start(minute)
             if minute == start:
-                bar = Candle(start, candle.open, candle.high, candle.low, candle.close, candle.volume)
-            elif bar is not None and minute == next_minute:
-                bar = Candle(
-                    start, bar.open, max(bar.high, candle.high), min(bar.low, candle.low),
-                    candle.close, bar.volume + candle.volume,
-                )
+                minutes = [candle]
+            elif minutes and minute == next_minute:
+                minutes.append(candle)
             else:
-                bar = None
+                minutes.clear()
                 continue
 
             next_minute = minute + ONE_MINUTE
             if next_minute == start + self._bar_duration:
-                yield bar
-                bar = None
+                yield _BacktestBar(
+                    start, minutes[0].open, max(row.high for row in minutes),
+                    min(row.low for row in minutes), minutes[-1].close,
+                    sum(row.volume for row in minutes), tuple(minutes),
+                )
+                minutes.clear()
 
     async def _backtest_close_without_cutoff(self) -> None:
         previous = self._backtest_previous
         if previous is not None and self.ctx.position:
             await self.ctx.exit_at(
-                float(previous.close), previous.start + self._bar_duration,
+                self._backtest_execution_price(float(previous.close), buying=self.ctx.position < 0),
+                previous.start + self._bar_duration,
                 "End of session at last complete candle close; cutoff quote unavailable",
             )
+
+    def _backtest_execution_price(self, price: float, *, buying: bool) -> float:
+        tick = self.ctx.tick_size or 0.0
+        return max(tick, round(price + tick if buying else price - tick, 8))
+
+    async def _backtest_reverse(self, direction: int, price: float, at: datetime) -> None:
+        fill = self._backtest_execution_price(price, buying=direction > 0)
+        await self.ctx.exit_at(fill, at, "previous-candle reversal")
+        self._backtest_direction = direction
+        if direction > 0:
+            await self.ctx.buy_at(fill, at, "reversal LONG")
+        else:
+            await self.ctx.sell_at(fill, at, "reversal SHORT")
 
     async def on_backtest_candle(self, candle: Candle) -> None:
         """Replay fills from the selected instrument's candles."""
@@ -1318,15 +1352,23 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             self._backtest_day = start.date()
             self._backtest_previous = None
             self._backtest_direction = 0
+            self._backtest_pending_direction = 0
             self._backtest_disabled = False
 
         if start.time() < MARKET_OPEN:
             return
         if start.time() >= SQUARE_OFF:
             if self.ctx.position:
-                self.ctx.mark(float(candle.open), start)
-                await self.ctx.exit_at(float(candle.open), start, SQUARE_OFF_REASON)
+                execution = self.ctx.execution_candles(candle)
+                opening = execution[0] if execution else candle
+                price = float(opening.open)
+                self.ctx.mark(price, opening.start)
+                await self.ctx.exit_at(
+                    self._backtest_execution_price(price, buying=self.ctx.position < 0),
+                    opening.start, SQUARE_OFF_REASON,
+                )
             self._backtest_direction = 0
+            self._backtest_pending_direction = 0
             return
         self.ctx.mark(float(candle.open), start)
 
@@ -1343,11 +1385,13 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         ):
             self._backtest_disabled = True
         if self._backtest_disabled:
+            self._backtest_pending_direction = 0
             self._backtest_previous = candle
             self.ctx.mark(float(candle.close), start)
             return
 
         assert previous is not None
+        minutes = candle.minutes if isinstance(candle, _BacktestBar) else (candle,)
         if not self._backtest_direction:
             if previous.start.astimezone(IST).time() != MARKET_OPEN:
                 self._backtest_disabled = True
@@ -1355,32 +1399,37 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
                 self.ctx.mark(float(candle.close), start)
                 return
             self._backtest_direction = 1
-            await self.ctx.buy_at(float(candle.open), start, f"initial LONG at the {start:%H:%M} open")
-
-        direction = self._backtest_direction
-        trigger = (
-            float(previous.low) - PENETRATION_POINTS
-            if direction > 0
-            else float(previous.high) + PENETRATION_POINTS
-        )
-        hit = (
-            float(candle.low) <= trigger
-            if direction > 0
-            else float(candle.high) >= trigger
-        )
-        if hit:
-            fill = (
-                min(float(candle.open), trigger)
-                if direction > 0
-                else max(float(candle.open), trigger)
+            execution = self.ctx.execution_candles(minutes[0])
+            opening = execution[0] if execution else minutes[0]
+            await self.ctx.buy_at(
+                self._backtest_execution_price(float(opening.open), buying=True), opening.start,
+                f"initial LONG at the {start:%H:%M} open",
             )
-            await self.ctx.exit_at(fill, start, "previous-candle reversal")
-            self._backtest_direction = -direction
-            if self._backtest_direction > 0:
-                await self.ctx.buy_at(fill, start, "reversal LONG")
-            else:
-                await self.ctx.sell_at(fill, start, "reversal SHORT")
 
-        self.ctx.mark(float(candle.close), start)
+        # Keep the selected-timeframe reference fixed throughout this bar while
+        # advancing the simulated direction after every observed minute crossing.
+        down_trigger = float(previous.low) - PENETRATION_POINTS
+        up_trigger = float(previous.high) + PENETRATION_POINTS
+        for minute in minutes:
+            execution = self.ctx.execution_candles(minute)
+            for sample in execution or (minute,):
+                at = sample.start.astimezone(IST)
+                open_price = float(sample.open)
+                self.ctx.mark(open_price, at)
+                if self._backtest_pending_direction:
+                    await self._backtest_reverse(self._backtest_pending_direction, open_price, at)
+                    self._backtest_pending_direction = 0
+                if self._backtest_direction > 0 and float(sample.low) <= down_trigger:
+                    if execution:
+                        self._backtest_pending_direction = -1
+                    else:
+                        await self._backtest_reverse(-1, min(open_price, down_trigger), at)
+                elif self._backtest_direction < 0 and float(sample.high) >= up_trigger:
+                    if execution:
+                        self._backtest_pending_direction = 1
+                    else:
+                        await self._backtest_reverse(1, max(open_price, up_trigger), at)
+                self.ctx.mark(float(sample.close), at)
+
         self._backtest_previous = candle
 

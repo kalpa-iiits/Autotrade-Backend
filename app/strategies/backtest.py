@@ -115,6 +115,9 @@ class BacktestContext:
         """The instrument's minimum price step, or None if the broker doesn't say."""
         return self._sim.tick_size
 
+    def execution_candles(self, minute: Candle) -> tuple[Candle, ...]:
+        return self._sim.execution_by_minute.get(minute.start.replace(second=0, microsecond=0), ())
+
     async def buy(self, quantity: int | None = None, reason: str | None = None) -> None:
         self._sim.request(quantity or self.quantity, reason)
 
@@ -173,6 +176,7 @@ class Simulation:
     _open: SimTrade | None = None
     _orders_day: date | None = None
     _orders_count: int = 0
+    execution_by_minute: dict[datetime, tuple[Candle, ...]] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
         self.max_orders_per_day = self.deployment.settings()["max_orders_per_day"]
@@ -252,7 +256,19 @@ class Simulation:
 
     # ---------- replay ----------
 
-    async def run(self, candles: list[Candle]) -> None:
+    async def run(self, candles: list[Candle], execution_candles: tuple[Candle, ...] = ()) -> None:
+        seconds_by_minute: dict[datetime, list[Candle]] = {}
+        for candle in sorted(execution_candles, key=lambda c: c.start):
+            minute = candle.start.replace(second=0, microsecond=0)
+            seconds_by_minute.setdefault(minute, []).append(candle)
+        for candle in candles:
+            minute = candle.start.replace(second=0, microsecond=0)
+            seconds = seconds_by_minute.get(minute)
+            # Use the minute fallback when seconds data misses an extreme from the minute feed.
+            if (seconds and min(row.low for row in seconds) <= candle.low
+                    and max(row.high for row in seconds) >= candle.high):
+                self.execution_by_minute[minute] = tuple(seconds)
+
         dep = self.deployment
         strategy = dep.strategy(dep.params, BacktestContext(self), TIMEFRAMES[self.timeframe])
         try:
@@ -513,8 +529,17 @@ class Backtester:
         try:
             async with self._lock:
                 history = await self._history(account_id, broker, symbol, today, start)
+                execution_candles = ()
+                if dep.strategy.backtest_five_second_execution:
+                    try:
+                        execution_candles = tuple(await broker.get_backtest_execution_history(
+                            symbol, start, end,
+                        ))
+                    except OrderError:
+                        # Some brokers or FYERS plans only provide minute candles.
+                        pass
                 result = await asyncio.to_thread(_run_sync, dep, symbol, timeframe, history, start, end, capital, size_pct,
-                                                 fixed_quantity)
+                                                 fixed_quantity, execution_candles)
             self._results[key] = result
             while len(self._results) > self.max_results:
                 self._results.popitem(last=False)
@@ -548,16 +573,26 @@ class Backtester:
 
 
 def _run_sync(dep: Deployment, symbol: str, timeframe: str, history: History, start: date, end: date,
-              capital: float, size_pct: float, fixed_quantity: int | None = DEPLOYMENT_SIZE) -> Run:
+              capital: float, size_pct: float, fixed_quantity: int | None = DEPLOYMENT_SIZE,
+              execution_candles: tuple[Candle, ...] = ()) -> Run:
     candles = [c for c in history.minutes if start <= c.start.astimezone(IST).date() <= end]
+    if dep.strategy.backtest_five_second_execution:
+        current_minute = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+        candles = [c for c in candles if c.start < current_minute]
     if not candles:
         raise BacktestError(f"No 1-minute history for {symbol} between {start} and {end}")
     sim = Simulation(dep, symbol, timeframe, history.daily, capital, size_pct, history.tick_size, fixed_quantity)
-    asyncio.run(sim.run(candles))
+    asyncio.run(sim.run(candles, execution_candles))
     closes: dict[date, tuple[datetime, float]] = {}
     for c in candles:
         closes[c.start.astimezone(IST).date()] = (c.start, c.close)
+    assumptions = dep.strategy.backtest_assumptions(dep.params)
+    if dep.strategy.backtest_five_second_execution:
+        assumptions = (
+            *(assumptions or ()),
+            f"Five-second history covers {len(sim.execution_by_minute):,} of {len(candles):,} loaded minutes.",
+        )
     return Run(dep.key, symbol, timeframe, capital, size_pct, start, end, len(candles), candles[0].start,
                candles[-1].start, sim.blocked, sim.trades, list(closes.values()),
                sim.fixed_quantity,
-               dep.strategy.backtest_assumptions(dep.params), dep.strategy.backtest_realized_drawdown)
+               assumptions, dep.strategy.backtest_realized_drawdown)

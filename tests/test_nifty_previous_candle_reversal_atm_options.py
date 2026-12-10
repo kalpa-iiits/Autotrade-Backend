@@ -8,7 +8,7 @@ import pytest
 
 from app.brokers.base import Candle, OptionContract
 from app.orders.schemas import Product
-from app.strategies.backtest import Simulation
+from app.strategies.backtest import Backtester, History, Simulation
 from app.strategies.base import ENTRY_LEDGER_PAUSED, TIMEFRAMES, Tick
 from app.strategies.builtin import nifty_previous_candle_reversal_atm_options as reversal
 from app.strategies.builtin.nifty_previous_candle_reversal_atm_options import (
@@ -1299,12 +1299,15 @@ def test_backtest_aligned_reference_extremes_and_cutoff_fill(timeframe):
 
     simulation = run_backtest(source, timeframe)
 
-    long, short = simulation.trades
+    long, short, final_long = simulation.trades
     assert (long.direction, long.entry_at, long.entry_price) == (
         "LONG", start + timedelta(minutes=width), 25_000,
     )
     assert long.exit_price == short.entry_price == 24_979.75
-    assert (short.direction, short.exit_at, short.exit_price) == ("SHORT", cutoff_quote_at, 25_005)
+    assert (short.direction, short.exit_at, short.exit_price) == (
+        "SHORT", start + timedelta(minutes=width + 2), 25_010.25,
+    )
+    assert (final_long.direction, final_long.exit_at, final_long.exit_price) == ("LONG", cutoff_quote_at, 25_005)
 
 
 def test_backtest_does_not_supply_a_partial_reference_candle():
@@ -1315,6 +1318,82 @@ def test_backtest_does_not_supply_a_partial_reference_candle():
     ], "5m")
 
     assert simulation.trades == []
+
+
+def test_backtest_replays_both_december_10_reversals_inside_one_five_minute_candle():
+    market_open = datetime(2026, 12, 10, 9, 15, tzinfo=IST)
+    reversal_bar = market_open.replace(hour=11, minute=45)
+    count = int((reversal_bar - market_open).total_seconds() // 60)
+    source = [
+        candle(market_open + timedelta(minutes=i), 441, 448.05, 437.55, 441)
+        for i in range(count)
+    ]
+    source.extend(
+        candle(reversal_bar + timedelta(minutes=i), *ohlc)
+        for i, ohlc in enumerate([
+            (438.7, 439.4, 436.55, 439.15),
+            (442, 442.15, 432.1, 434.65),
+            (439.5, 444.35, 439.25, 442),
+            (442, 450, 439.4, 449.75),
+            (448.55, 450.2, 445.4, 445.4),
+        ])
+    )
+
+    long, short, final_long = run_backtest(source, "5m").trades
+    assert (long.direction, long.exit_at, long.exit_price) == ("LONG", reversal_bar, 437.30)
+    assert (short.direction, short.entry_at, short.entry_price) == ("SHORT", reversal_bar, 437.30)
+    assert (short.exit_at, short.exit_price) == (reversal_bar + timedelta(minutes=3), 448.30)
+    assert (final_long.direction, final_long.entry_at, final_long.entry_price) == (
+        "LONG", reversal_bar + timedelta(minutes=3), 448.30,
+    )
+
+
+@pytest.mark.parametrize("complete_seconds", [True, False])
+def test_backtester_uses_next_observed_open_and_discloses_minute_fallback(monkeypatch, complete_seconds):
+    start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+    minute = start + timedelta(minutes=1)
+    cutoff = start.replace(hour=15, minute=15)
+    minutes = [
+        candle(start, 100, 101, 99, 100),
+        candle(minute, 100, 102, 98.5, 101.6),
+        candle(cutoff, 101.5, 102, 101, 102),
+    ]
+    seconds = [
+        candle(minute, 100, 100.2, 98.5, 99),
+        candle(minute + timedelta(seconds=5), 98.6, 99.4, 98.55, 99),
+        candle(minute + timedelta(seconds=10), 99.5, 102, 99.4, 101.8),
+        candle(minute + timedelta(seconds=15), 101.6, 101.8, 101.4, 101.6),
+    ]
+    deployment = Deployment(
+        key="previous-candle-execution-test", strategy=NiftyPreviousCandleReversalATMOptions,
+        symbol=SYM, timeframe="1m", quantity=1, backtest_fixed_quantity=1,
+    )
+    tester = Backtester()
+
+    async def history(*args):
+        return History(minutes, [], start.date(), tick_size=0.05)
+
+    class Broker:
+        async def get_backtest_execution_history(self, symbol, first, last):
+            assert (symbol, first, last) == (SYM, start.date(), start.date())
+            return seconds if complete_seconds else seconds[1:]
+
+    monkeypatch.setattr(tester, "_history", history)
+    run = asyncio.run(tester.run(1, Broker(), deployment, SYM, "1m", start.date(), start.date()))
+
+    if complete_seconds:
+        long, short, closing = run.trades
+        assert (long.entry_price, long.exit_at, long.exit_price) == (100.05, seconds[1].start, 98.55)
+        assert (short.entry_at, short.entry_price, short.exit_at, short.exit_price) == (
+            seconds[1].start, 98.55, seconds[3].start, 101.65,
+        )
+        assert (closing.direction, closing.exit_at, closing.exit_price) == ("LONG", cutoff, 101.45)
+        assert "covers 1 of 3" in run.assumptions[-1]
+    else:
+        long, short = run.trades
+        assert (long.exit_at, long.exit_price) == (minute, 98.70)
+        assert (short.exit_at, short.exit_price) == (cutoff, 101.55)
+        assert "covers 0 of 3" in run.assumptions[-1]
 
 
 def test_backtest_closes_each_day_when_cutoff_quotes_are_missing():

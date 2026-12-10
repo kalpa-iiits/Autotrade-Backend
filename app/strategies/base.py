@@ -128,6 +128,7 @@ class Strategy(ABC):
     backtest_note: ClassVar[str | None] = None
     backtest_unavailable: ClassVar[str | None] = None
     backtest_realized_drawdown: ClassVar[bool] = False
+    backtest_five_second_execution: ClassVar[bool] = False
 
     @classmethod
     def backtest_assumptions(cls, params: BaseModel) -> tuple[str, ...] | None:
