@@ -311,11 +311,8 @@ def test_catalog_and_performance(deploy):
     assert status(f"account_id=999&symbol={SYM}&timeframe=1m") == 404
 
 
-@pytest.mark.parametrize("key", [
-    "nifty-opening-close-reversal-atm-options",
-    "nifty-immediate-100-reversal-atm-options",
-])
-def test_opening_close_tester_uses_spot_even_with_a_stale_option_symbol(deploy, key):
+def test_immediate_100_tester_uses_spot_even_with_a_stale_option_symbol(deploy):
+    key = "nifty-immediate-100-reversal-atm-options"
     client = deploy(next(dep for dep in DEPLOYMENTS if dep.key == key))
     path = f"/api/strategies/catalog/{key}"
     catalog = client.get(path, headers=AUTH).json()
@@ -333,6 +330,32 @@ def test_opening_close_tester_uses_spot_even_with_a_stale_option_symbol(deploy, 
     assert matrix.status_code == 200, matrix.text
     assert matrix.json()["symbol"] == report.json()["symbol"]
     assert matrix.json()["timeframes"]["1m"] == report.json()["summary"]["all"]
+
+
+@pytest.mark.parametrize("symbol", ["NSE:RELIANCE-EQ", "NSE:RELIANCE26DEC1400CE"])
+def test_opening_close_tester_replays_the_selected_chart(deploy, monkeypatch, symbol):
+    key = "nifty-opening-close-reversal-atm-options"
+    client = deploy(next(dep for dep in DEPLOYMENTS if dep.key == key))
+    broker = client.app.state.accounts.get(ACCOUNT).service.broker
+    day = datetime.now(IST).date() - timedelta(days=7)
+
+    async def history(instrument, resolution, start, end):
+        assert instrument == symbol
+        if resolution == "D":
+            return []
+        return [Candle(datetime.combine(day, at, IST), price, price, price, price) for at, price in (
+            (time(9, 16), 100), (time(9, 17), 100.01), (time(9, 22), 99.99), (time(15, 29), 99),
+        )]
+
+    monkeypatch.setattr(broker, "get_history", history)
+    path = f"/api/strategies/catalog/{key}"
+    assert client.get(path, headers=AUTH).json()["backtest_symbol"] is None
+    report = client.get(f"{path}/performance", params={
+        "account_id": ACCOUNT, "symbol": symbol, "timeframe": "1m", "start": day, "end": day,
+    }, headers=AUTH)
+    assert report.status_code == 200, report.text
+    assert report.json()["symbol"] == symbol
+    assert [trade["direction"] for trade in report.json()["trades"]] == ["LONG", "SHORT"]
 
 
 @pytest.mark.parametrize("symbol", [

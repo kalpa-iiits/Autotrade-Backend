@@ -188,6 +188,11 @@ class Strategy(ABC):
         """Whether this deployment can select option contracts beyond its configured symbol."""
         return cls.reconcile_option_positions
 
+    @classmethod
+    def uses_instrument_lot(cls, symbol: str) -> bool:
+        """Whether fixed-size orders use the configured instrument's actual trading lot."""
+        return False
+
     def __init__(self, params: BaseModel, ctx: "StrategyContext", bar_seconds: int = 60) -> None:
         self.params = params
         self.ctx = ctx

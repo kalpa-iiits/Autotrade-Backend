@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from pydantic import ValidationError
 
-from app.brokers.base import Candle, OptionContract
+from app.brokers.base import Candle, OptionContract, OrderError
 from app.core.config import OpeningCloseRecovery, Settings
 from app.orders.schemas import Product
 from app.strategies.base import Tick
@@ -168,7 +168,7 @@ class OptionContext:
 
 async def send_tick(strategy, ctx, at, price, *, received_ns=None):
     ctx.last_price = price
-    await strategy.on_tick(Tick(SYMBOL, price, at, received_ns=received_ns))
+    await strategy.on_tick(Tick(ctx.symbol, price, at, received_ns=received_ns))
 
 
 async def observe_opening_candle(strategy, ctx, *, omit_middle=False, start=START):
@@ -181,6 +181,75 @@ async def observe_opening_candle(strategy, ctx, *, omit_middle=False, start=STAR
         await send_tick(strategy, ctx, start + timedelta(seconds=second), price)
         if second == 0:
             await asyncio.sleep(0)
+    assert ctx.orders == []
+
+
+class DirectContext(OptionContext):
+    def __init__(self, symbol, lot_size, quantity):
+        super().__init__()
+        self.symbol, self.lot_size, self.quantity = symbol, lot_size, quantity
+
+    async def option_contracts(self):
+        pytest.fail("A selected stock or option must use its own chart")
+
+    async def buy(self, quantity, _reason, *, symbol, product, option_entry_limits):
+        self._enter("BUY", quantity, symbol, product, option_entry_limits)
+
+    async def sell(self, quantity, _reason, *, symbol, product, option_entry_limits):
+        self._enter("SELL", quantity, symbol, product, option_entry_limits)
+
+    def _enter(self, side, quantity, symbol, product, limits):
+        assert self.position == 0 and not self.order_pending
+        assert symbol == self.symbol and quantity == self.quantity and product == Product.INTRADAY
+        assert (limits is not None) == symbol.endswith("CE")
+        self.held_symbol = symbol
+        self.position = quantity if side == "BUY" else -quantity
+        self.orders.append((side, symbol, quantity))
+
+    async def close_position(self, symbol, quantity, reason, *, product):
+        assert symbol == self.symbol and quantity == self.position and product == Product.INTRADAY
+        self.orders.append(("CLOSE", symbol, quantity))
+        if self.defer_close:
+            self.order_pending = True
+        else:
+            self.complete_close()
+
+
+@pytest.mark.parametrize(("symbol", "lot", "quantity"), [("NSE:RELIANCE-EQ", 1, 17), ("NSE:RELIANCE26DEC1400CE", 500, 500)])
+def test_opening_close_trades_the_selected_instrument_and_waits_until_flat(symbol, lot, quantity):
+    async def scenario():
+        ctx = DirectContext(symbol, lot, quantity)
+        assert not NiftyOpeningCloseReversalATMOptions.reconciles_all_options(symbol)
+        strategy = NiftyOpeningCloseReversalATMOptions(NiftyOpeningCloseReversalATMOptions.Params(), ctx)
+        await strategy.on_start()
+        try:
+            at = REFERENCE_READY
+            await send_tick(strategy, ctx, at - timedelta(seconds=40), 99)
+            await send_tick(strategy, ctx, at - timedelta(seconds=1), 100)
+            await send_tick(strategy, ctx, at, 100)
+            assert ctx.orders == []
+            await send_tick(strategy, ctx, at + timedelta(seconds=1), 99.99)
+            assert ctx.orders == [("SELL", symbol, quantity)]
+            ctx.defer_close = True
+            await send_tick(strategy, ctx, at + timedelta(seconds=2), 100.01)
+            assert ctx.orders == [("SELL", symbol, quantity), ("CLOSE", symbol, -quantity)]
+            ctx.complete_close()
+            await strategy.on_clock(at + timedelta(seconds=3))
+            assert ctx.orders[-1] == ("BUY", symbol, quantity)
+            await strategy.on_clock(datetime.combine(at.date(), CUTOFF.time(), IST))
+            assert ctx.orders[-1] == ("CLOSE", symbol, quantity)
+            assert ctx.position == 0
+        finally:
+            await strategy.on_stop()
+
+    asyncio.run(scenario())
+
+
+def test_opening_close_rejects_a_fractional_exchange_lot_for_a_selected_option():
+    ctx = DirectContext("NSE:RELIANCE26DEC1400CE", 500, 65)
+    strategy = NiftyOpeningCloseReversalATMOptions(NiftyOpeningCloseReversalATMOptions.Params(), ctx)
+    with pytest.raises(OrderError, match="500-unit exchange lot"):
+        asyncio.run(strategy.on_start())
     assert ctx.orders == []
 
 
@@ -227,11 +296,11 @@ def test_midday_recovery_seeds_live_side_and_trades_only_a_later_cross(midday_re
                             received_ns=monotonic_ns())
             await send_tick(strategy, ctx, resumed_at + timedelta(seconds=2), reference + 0.10,
                             received_ns=monotonic_ns())
-            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=3), reference - 0.03,
+            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=3), reference,
                             received_ns=monotonic_ns())
             assert ctx.orders == []
 
-            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=4), reference - 0.05,
+            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=4), reference - 0.01,
                             received_ns=monotonic_ns())
             assert ctx.orders == [("BUY", PE, LOT)]
         finally:
@@ -283,8 +352,6 @@ def test_trails_each_spot_entry_in_memory_and_waits_for_the_opposite_cross():
             at = REFERENCE_READY
 
             await send_tick(strategy, ctx, at, REFERENCE)
-            await send_tick(strategy, ctx, at + timedelta(milliseconds=250), 25_000.01)
-            await send_tick(strategy, ctx, at + timedelta(milliseconds=500), 24_999.99)
             assert ctx.orders == []
 
             await send_tick(strategy, ctx, at + timedelta(seconds=1), 25_000.05)
@@ -314,7 +381,6 @@ def test_trails_each_spot_entry_in_memory_and_waits_for_the_opposite_cross():
             await send_tick(strategy, ctx, at + timedelta(seconds=11), 25_020.0)
             await send_tick(strategy, ctx, at + timedelta(seconds=12), REFERENCE)
             await send_tick(strategy, ctx, at + timedelta(seconds=13), 25_000.05)
-            await send_tick(strategy, ctx, at + timedelta(seconds=13, milliseconds=500), 24_999.99)
             assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT)]
 
             await send_tick(strategy, ctx, at + timedelta(seconds=14), 24_999.95)
@@ -337,6 +403,32 @@ def test_trails_each_spot_entry_in_memory_and_waits_for_the_opposite_cross():
                 ("BUY", CE, LOT), ("SELL", CE, LOT), ("BUY", PE, LOT), ("SELL", PE, LOT),
                 ("BUY", CE, LOT),
             ]
+        finally:
+            await strategy.on_stop()
+
+    asyncio.run(scenario())
+
+
+def test_live_flips_on_small_crosses_of_one_line_and_ignores_touches():
+    async def scenario():
+        ctx = OptionContext()
+        strategy = NiftyOpeningCloseReversalATMOptions(NiftyOpeningCloseReversalATMOptions.Params(), ctx)
+        await strategy.on_start()
+        try:
+            await observe_opening_candle(strategy, ctx)
+            at = REFERENCE_READY
+            await send_tick(strategy, ctx, at, REFERENCE)
+            assert ctx.orders == []
+            await send_tick(strategy, ctx, at + timedelta(seconds=1), REFERENCE + 0.01)
+            assert ctx.orders == [("BUY", CE, LOT)]
+            await send_tick(strategy, ctx, at + timedelta(seconds=2), REFERENCE)
+            assert ctx.orders == [("BUY", CE, LOT)]
+            await send_tick(strategy, ctx, at + timedelta(seconds=3), REFERENCE - 0.01)
+            assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT), ("BUY", PE, LOT)]
+            await send_tick(strategy, ctx, at + timedelta(seconds=4), REFERENCE)
+            assert ctx.orders[-1] == ("BUY", PE, LOT)
+            await send_tick(strategy, ctx, at + timedelta(seconds=5), REFERENCE + 0.01)
+            assert ctx.orders[-2:] == [("SELL", PE, LOT), ("BUY", CE, LOT)]
         finally:
             await strategy.on_stop()
 

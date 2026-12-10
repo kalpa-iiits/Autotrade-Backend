@@ -141,21 +141,26 @@ class BacktestContext:
 
     # Historical order intents. An observed price has already been selected by the caller.
     async def buy_at(self, price: float, at: datetime, reason: str | None = None,
-                     quantity: int | None = None, *, observed: bool = False, limit: bool = False) -> None:
+                     quantity: int | None = None, *, observed: bool = False, limit: bool = False,
+                     strict: bool = False) -> None:
         self._sim.request_replay(
-            quantity or 1, price, at, reason, observed=observed, limit=limit, size_at_fill=not quantity,
+            quantity or 1, price, at, reason, observed=observed, limit=limit, strict=strict,
+            size_at_fill=not quantity,
         )
 
     async def sell_at(self, price: float, at: datetime, reason: str | None = None,
-                      quantity: int | None = None, *, observed: bool = False, limit: bool = False) -> None:
+                      quantity: int | None = None, *, observed: bool = False, limit: bool = False,
+                      strict: bool = False) -> None:
         self._sim.request_replay(
-            -(quantity or 1), price, at, reason, observed=observed, limit=limit, size_at_fill=not quantity,
+            -(quantity or 1), price, at, reason, observed=observed, limit=limit, strict=strict,
+            size_at_fill=not quantity,
         )
 
     async def exit_at(self, price: float, at: datetime, reason: str | None = None, *,
-                      observed: bool = False, limit: bool = False) -> None:
+                      observed: bool = False, limit: bool = False, strict: bool = False) -> None:
         if self.position:
-            self._sim.request_replay(-self.position, price, at, reason, observed=observed, limit=limit)
+            self._sim.request_replay(-self.position, price, at, reason, observed=observed, limit=limit,
+                                     strict=strict)
 
     def mark(self, price: float, at: datetime) -> None:
         self._sim.mark(price, at)
@@ -193,7 +198,7 @@ class Simulation:
     _orders_count: int = 0
     execution: BacktestExecution = field(default_factory=lambda: BacktestExecution([], ()), init=False)
     _replay_window: tuple[Candle, datetime] | None = None
-    _last_replay_fill: tuple[tuple[datetime, float, bool, bool], datetime, float] | None = None
+    _last_replay_fill: tuple[tuple[datetime, float, bool, bool, bool], datetime, float] | None = None
     _last_execution_at: datetime | None = None
     _pending_market: list[tuple[int, str | None, bool]] = field(default_factory=list)
     _pending_at: datetime | None = None
@@ -273,9 +278,9 @@ class Simulation:
         self._pending_market.append((delta, reason, size_at_fill))
 
     def request_replay(self, delta: int, price: float, at: datetime, reason: str | None, *,
-                       observed: bool, limit: bool, size_at_fill: bool = False) -> None:
+                       observed: bool, limit: bool, strict: bool = False, size_at_fill: bool = False) -> None:
         buying = delta > 0
-        key = (at, price, buying, limit)
+        key = (at, price, buying, limit, strict)
         if self._last_execution_at is not None:
             at = max(at, self._last_execution_at)
         if self._replay_window is not None and not observed:
@@ -286,11 +291,11 @@ class Simulation:
             else:
                 if limit:
                     quote = self.execution.first_touch(price, at, end, rising=not buying)
-                elif at == candle.start and price == candle.open:
+                elif not strict and at == candle.start and price == candle.open:
                     samples = self.execution.by_minute.get(at.replace(second=0, microsecond=0), ())
                     quote = samples[0] if samples else None
                 elif at < end:
-                    touch = self.execution.first_touch(price, at, end, rising=buying)
+                    touch = self.execution.first_touch(price, at, end, rising=buying, strict=strict)
                     quote = self.execution.next_open(touch.start) if touch else None
                 else:
                     quote = self.execution.next_open(at, include_at=True)

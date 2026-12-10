@@ -2,6 +2,7 @@
 
 from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta
+from operator import ge, gt, le, lt
 from zoneinfo import ZoneInfo
 
 from app.brokers.base import Candle
@@ -45,12 +46,14 @@ class BacktestExecution:
             return None
         return row
 
-    def first_touch(self, price: float, at: datetime, end: datetime, *, rising: bool) -> Candle | None:
-        """Locate a level touch without looking beyond the signal candle."""
+    def first_touch(self, price: float, at: datetime, end: datetime, *, rising: bool,
+                    strict: bool = False) -> Candle | None:
+        """Locate a level touch or strict crossing within the signal candle."""
         start_index = bisect_left(self.times, at)
         end_index = bisect_left(self.times, end)
+        crosses = (gt if strict else ge) if rising else (lt if strict else le)
         for index in range(start_index, end_index):
             row = self.rows[index]
-            if (row.high >= price if rising else row.low <= price):
+            if crosses(row.high if rising else row.low, price):
                 return row
         return None

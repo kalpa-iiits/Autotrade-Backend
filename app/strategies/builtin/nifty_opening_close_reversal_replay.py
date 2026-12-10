@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable, Iterator
 from datetime import datetime, time, timedelta
-from itertools import groupby
+from itertools import groupby, pairwise
 from typing import TYPE_CHECKING, Literal
 from zoneinfo import ZoneInfo
 
@@ -23,8 +23,15 @@ SPOT_TICK = 0.05
 ReplayPath = Literal["high_first", "low_first"]
 
 
-def opening_close_cross_prices(reference: float) -> tuple[float, float]:
-    return round(reference - SPOT_TICK, 2), round(reference + SPOT_TICK, 2)
+def opening_close_cross_prices(reference: float, offset: float) -> tuple[float, float]:
+    if not offset:
+        return reference, reference
+    return round(reference - offset, 2), round(reference + offset, 2)
+
+
+def opening_close_side(price: float, cross_prices: tuple[float, float]) -> int:
+    below, above = cross_prices
+    return (price >= above) - (price <= below)
 
 
 def opening_close_trailing_stop(
@@ -42,12 +49,19 @@ def opening_close_trailing_stop(
     return stop
 
 
-def complete_session_candles(candles: Iterable[Candle]) -> Iterator[Candle]:
-    """Replay complete regular sessions so an unobserved minute cannot hide a crossing."""
+def complete_session_candles(candles: Iterable[Candle], *, allow_gaps: bool = False) -> Iterator[Candle]:
+    """Require complete index sessions, or the reference and close on direct charts."""
     for day, candles_for_day in groupby(candles, lambda candle: candle.start.astimezone(IST).date()):
         opened = datetime.combine(day, MARKET_OPEN, IST)
         closed = datetime.combine(day, SESSION_CLOSE, IST)
         session = [candle for candle in candles_for_day if opened <= candle.start < closed]
+        if allow_gaps:
+            reference = datetime.combine(day, REFERENCE_CANDLE_START, IST)
+            if (session and session[-1].start == closed - ONE_MINUTE
+                    and any(candle.start == reference for candle in session)
+                    and all(a.start < b.start for a, b in pairwise(session))):
+                yield from session
+            continue
         if len(session) != (closed - opened) // ONE_MINUTE:
             continue
         if all(candle.start == opened + minute * ONE_MINUTE for minute, candle in enumerate(session)):
@@ -59,6 +73,8 @@ class OpeningCloseReversalReplay:
         self, ctx: "BacktestContext", replay_path: ReplayPath = "high_first",
         *, trailing_stop_stages: tuple[tuple[int, int], ...] = TRAILING_STOP_STAGES,
         reference_ready: time = REFERENCE_READY,
+        cross_offset: float = 0.0,
+        require_opening_sequence: bool = True,
     ) -> None:
         if replay_path not in ("high_first", "low_first"):
             raise ValueError(f"Unknown opening-close replay path: {replay_path}")
@@ -66,6 +82,8 @@ class OpeningCloseReversalReplay:
         self._high_first = replay_path == "high_first"
         self._trailing_stop_stages = trailing_stop_stages
         self._reference_ready = reference_ready
+        self._cross_offset = cross_offset
+        self._require_opening_sequence = require_opening_sequence
         self._next_opening_minute: datetime | None = None
         self._session_close: datetime | None = None
         self._cross_prices: tuple[float, float] | None = None
@@ -86,10 +104,13 @@ class OpeningCloseReversalReplay:
             self._stop = None
 
         if at.time() < self._reference_ready:
-            if at == self._next_opening_minute:
+            if not self._require_opening_sequence:
+                if (at + ONE_MINUTE).time() == self._reference_ready:
+                    self._cross_prices = opening_close_cross_prices(candle.close, self._cross_offset)
+            elif at == self._next_opening_minute:
                 self._next_opening_minute += ONE_MINUTE
                 if self._next_opening_minute.time() == self._reference_ready:
-                    self._cross_prices = opening_close_cross_prices(candle.close)
+                    self._cross_prices = opening_close_cross_prices(candle.close, self._cross_offset)
             return
         if self._cross_prices is None:
             return
@@ -98,25 +119,19 @@ class OpeningCloseReversalReplay:
         self.ctx.mark(candle.open, at)
         if self._triggered_stop(candle.open) is not None:
             await self._exit(candle.open, at, "TRADE_SL")
-        if candle.open >= buy_at:
-            await self._cross(1, candle.open, at)
-        elif candle.open <= sell_at:
-            await self._cross(-1, candle.open, at)
+        if side := opening_close_side(candle.open, self._cross_prices):
+            await self._cross(side, candle.open, at)
         self._advance_stop(candle.open)
 
         extremes = (candle.high, candle.low) if self._high_first else (candle.low, candle.high)
-        previous = candle.open
         for price in (*extremes, candle.close):
             # Along either path, a profit stop is reached before the opposite reference cross.
             if (stop := self._triggered_stop(price)) is not None:
                 await self._exit(stop, at, "TRADE_SL")
-            if previous < buy_at <= price:
-                await self._cross(1, buy_at, at)
-            elif price <= sell_at < previous:
-                await self._cross(-1, sell_at, at)
+            if side := opening_close_side(price, self._cross_prices):
+                await self._cross(side, buy_at if side > 0 else sell_at, at, strict=sell_at == buy_at)
             self._advance_stop(price)
             self.ctx.mark(price, at)
-            previous = price
 
         if at + ONE_MINUTE == self._session_close and self.ctx.position:
             await self._exit(candle.close, self._session_close, "EOD", observed=True)
@@ -133,22 +148,23 @@ class OpeningCloseReversalReplay:
                 self._entry_spot, self._side, price, self._stop, stages=self._trailing_stop_stages,
             )
 
-    async def _cross(self, side: int, price: float, at: datetime) -> None:
+    async def _cross(self, side: int, price: float, at: datetime, *, strict: bool = False) -> None:
         # Preserve the last crossed side after a stop exit so a same-side print cannot reenter.
         if side == self._side:
             return
         if self.ctx.position:
-            await self._exit(price, at, "REVERSE")
+            await self._exit(price, at, "REVERSE", strict=strict)
         self._side = side
         if side > 0:
-            await self.ctx.buy_at(price, at, "Opening-close cross above")
+            await self.ctx.buy_at(price, at, "Opening-close cross above", strict=strict)
         else:
-            await self.ctx.sell_at(price, at, "Opening-close cross below")
+            await self.ctx.sell_at(price, at, "Opening-close cross below", strict=strict)
         if self.ctx.position:
             self._entry_spot = price
 
-    async def _exit(self, price: float, at: datetime, reason: str, *, observed: bool = False) -> None:
+    async def _exit(self, price: float, at: datetime, reason: str, *,
+                    observed: bool = False, strict: bool = False) -> None:
         self.ctx.mark(price, at)
-        await self.ctx.exit_at(price, at, reason, observed=observed)
+        await self.ctx.exit_at(price, at, reason, observed=observed, strict=strict)
         self._entry_spot = None
         self._stop = None

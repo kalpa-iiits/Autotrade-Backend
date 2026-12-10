@@ -26,7 +26,6 @@ through the same queue, so timed rules run even when no ticks arrive.
 
 import asyncio
 import logging
-import re
 from collections import OrderedDict
 from collections.abc import KeysView, Set
 from contextlib import AsyncExitStack
@@ -56,7 +55,7 @@ from app.strategies.backtest import Backtester
 from app.strategies.base import ENTRY_LEDGER_PAUSED, TIMEFRAMES, OptionEntryLimits, Strategy, Tick
 from app.strategies.broker_exit_reconciliation import EXIT_RECONCILIATION_SOURCE, attribute_broker_exits
 from app.strategies.deployment import Deployment
-from app.strategies.instruments import NIFTY_OPTION_SYMBOL
+from app.strategies.instruments import NIFTY_OPTION_SYMBOL, OPTION_SYMBOL
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.trades.models import Fill, Position as TradePosition
 
@@ -66,8 +65,6 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 TERMINAL = {OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED}
-# Option contracts end in strike + CE/PE on every broker: NSE:NIFTY25O2825000CE, NFO:NIFTY25OCT25000CE.
-OPTION_SYMBOL = re.compile(r"\d(CE|PE)$")
 OPTION_TICK = Decimal("0.05")
 # An option-chain response was just observed by CloudTrader and already contains executable
 # bid/ask fields. Reusing that very recent book avoids a redundant depth REST round trip on
@@ -391,6 +388,10 @@ class StrategyContext:
     def quantity(self) -> int:
         """The instance's trade size at the last price (see sized_quantity)."""
         return sized_quantity(self._inst.config, self._inst.last_price, self._inst.lot_size)
+
+    @property
+    def lot_size(self) -> int:
+        return self._inst.lot_size
 
     def option_quantity(self, lot: int) -> int:
         """Use one current exchange lot by default, or the configured whole-lot quantity."""
@@ -2721,6 +2722,10 @@ class StrategyRunner:
             inst.tick_size = await service.broker.get_tick_size(config.symbol)
             if config.size_mode == "capital":
                 inst.lot_size = await service.broker.get_lot_size(config.symbol) or 1
+            elif dep.strategy.uses_instrument_lot(config.symbol):
+                broker_lot = await service.broker.get_lot_size(config.symbol)
+                derivative = OPTION_SYMBOL.search(config.symbol) or config.symbol.endswith("FUT")
+                inst.lot_size = broker_lot or (0 if derivative else 1)
         (inst.position, inst.positions, inst.filled, inst.pending_order_ids,
          inst.last_fill_price, inst.entry_fill_at, inst.entry_order_id,
          auxiliary_recovery_order_ids) = await self._load_position(

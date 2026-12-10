@@ -195,7 +195,8 @@ def _instance_dict(row: StrategyInstance, runner: StrategyRunner) -> dict:
     # Strategies that trade derivative contracts expose their deployment quantity as one lot
     # (for example NIFTY: 65). Cash instruments use the broker's exchange lot, normally 1.
     lot_size = (live.lot_size if live and live.lot_size > 1 else
-                row.quantity if dep and not dep.strategy.capital_sizing else 1)
+                row.quantity if dep and not dep.strategy.capital_sizing
+                and not dep.strategy.uses_instrument_lot(row.symbol) else 1)
     locked = dep.strategy.fixed_quantity_for_timeframe(row.timeframe) if dep else None
     total = locked if locked is not None else sized_quantity(row, live.last_price if live else None, lot_size)
     size_mode = "fixed" if locked is not None else row.size_mode
