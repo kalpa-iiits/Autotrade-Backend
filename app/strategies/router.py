@@ -333,6 +333,7 @@ def _catalog_dict(dep: Deployment) -> dict:
         "default_symbol": dep.symbol, "default_timeframe": dep.timeframe,
         "timeframes": list(strategy.timeframes),
         "backtest_note": strategy.backtest_note, "capital_sizing": strategy.capital_sizing,
+        "backtest_symbol": strategy.backtest_symbol,
         "backtest_initial_capital": dep.backtest_initial_capital,
         "backtest_fixed_quantity": dep.backtest_fixed_quantity,
         "backtest_commission_per_unit": 0.0,
@@ -353,9 +354,14 @@ async def _backtest(request: Request, user: User, key: str, account_id: int, sym
                     size_mode: str | None = None, quantity: int | None = None) -> Run:
     runner = _runner(request)
     dep = _deployment(runner, key)
-    if not owns(user, await store.get_account(account_id)):
+    account = await store.get_account(account_id)
+    if not owns(user, account):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")
     _check_timeframe(runner, key, timeframe)
+    if dep.strategy.backtest_symbol is not None:
+        symbol = dep.strategy.backtest_symbol
+        if symbol == "NSE:NIFTY50-INDEX" and account.broker == "zerodha":
+            symbol = "NSE:NIFTY 50"
     if size_mode == "fixed" and not quantity:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "A fixed order size needs a quantity")
     fixed = quantity if size_mode == "fixed" else None if size_mode == "pct" else DEPLOYMENT_SIZE
@@ -468,6 +474,7 @@ async def performance_matrix(request: Request, key: str, account_id: int, symbol
     for tf in dep.strategy.timeframes:
         run = await _backtest(request, user, key, account_id, symbol, tf, start, end, capital, size_pct,
                               size_mode, quantity)
+        symbol = run.symbol
         out[tf] = run.report()["summary"]["all"]
     return {"symbol": symbol.strip(), "timeframes": out}
 

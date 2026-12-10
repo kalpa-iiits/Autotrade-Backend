@@ -311,6 +311,30 @@ def test_catalog_and_performance(deploy):
     assert status(f"account_id=999&symbol={SYM}&timeframe=1m") == 404
 
 
+@pytest.mark.parametrize("key", [
+    "nifty-opening-close-reversal-atm-options",
+    "nifty-immediate-100-reversal-atm-options",
+])
+def test_opening_close_tester_uses_spot_even_with_a_stale_option_symbol(deploy, key):
+    client = deploy(next(dep for dep in DEPLOYMENTS if dep.key == key))
+    path = f"/api/strategies/catalog/{key}"
+    catalog = client.get(path, headers=AUTH).json()
+    assert catalog["backtest_symbol"] == "NSE:NIFTY50-INDEX"
+
+    today = datetime.now(IST).date()
+    params = {
+        "account_id": ACCOUNT, "symbol": "NSE:NIFTY26D1525500CE", "timeframe": "1m",
+        "start": today - timedelta(days=7), "end": today,
+    }
+    report = client.get(f"{path}/performance", params=params, headers=AUTH)
+    assert report.status_code == 200, report.text
+    assert report.json()["symbol"] == "NSE:NIFTY50-INDEX"
+    matrix = client.get(f"{path}/performance/matrix", params=params, headers=AUTH)
+    assert matrix.status_code == 200, matrix.text
+    assert matrix.json()["symbol"] == report.json()["symbol"]
+    assert matrix.json()["timeframes"]["1m"] == report.json()["summary"]["all"]
+
+
 @pytest.mark.parametrize("symbol", [
     "NSE:NIFTY26OCT26000CE", "NFO:NIFTY26OCT26000PE", "NSE:NIFTY26OCTFUT", "NFO:NIFTY26OCTFUT",
 ])

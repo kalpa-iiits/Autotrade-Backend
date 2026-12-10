@@ -223,6 +223,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
     clock_interval = 0.25
     required_execution_broker = "fyers"
     retry_zero_position_after_fill = True
+    backtest_symbol = NIFTY_SPOT
     backtest_note = (
         "Gross P&L from a NIFTY spot replay of complete 1-minute sessions. "
         "The default intraminute path is open–high–low–close. "
