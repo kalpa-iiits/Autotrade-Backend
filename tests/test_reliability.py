@@ -27,7 +27,7 @@ from app.core.db import alembic_config
 from app.core.instance_lock import AlreadyRunning, InstanceLock, lock_path
 from app.core.ratelimit import RateLimiter
 from app.orders.models import OrderRecord
-from app.orders.schemas import Order, OrderStatus, OrderType, Position, Side
+from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Position, Side
 from app.strategies.base import Strategy, Tick
 from app.strategies.runner import StrategyError
 from app.trades.models import Fill
@@ -264,6 +264,75 @@ def test_real_mismatch_is_not_retried(deploy):
     run(c, runner._reconcile_running)
     assert inst["id"] not in runner._retries
     assert not _status(c, inst["id"])["last_error"].endswith("(retrying automatically)")
+
+
+@pytest.mark.parametrize(("entry", "exit_side", "startup"), [
+    ("buy", Side.SELL, True),
+    ("sell", Side.BUY, False),
+])
+def test_broker_confirmed_full_exit_is_attributed_and_strategy_resumes(deploy, entry, exit_side, startup):
+    c = deploy(dep("reconciled-exit", quantity=2))
+    inst = start_strategy(c, "reconciled-exit")
+    SCRIPT.append((entry,))
+    tick(c)
+    runner = c.app.state.strategy_runner
+    service = c.app.state.accounts.get(1).service
+    service.name = "fyers"
+
+    if startup:
+        run(c, runner.stop, inst["id"], "running")  # reconstruct from persisted state
+    else:
+        # A flat position snapshot can precede the broker's order-book update.
+        exposure = service.broker.positions.pop(SYM)
+        run(c, runner._reconcile_running)
+        assert inst["id"] not in runner.running
+        run(c, runner._retry_one, inst["id"])
+        assert _status(c, inst["id"])["last_error"].endswith("(retrying automatically)")
+        assert len(signals(c, inst["id"])) == 1
+        service.broker.positions[SYM] = exposure
+
+    exits = [
+        run(c, service.broker.place_order, PlaceOrder(
+            action="place_order", symbol=SYM, quantity=1, side=exit_side, order_type=OrderType.MARKET,
+        ))
+        for _ in range(2)
+    ]
+    if startup:
+        run(c, runner.resume)
+    else:
+        run(c, runner._retry_one, inst["id"])
+    running = runner.running[inst["id"]]
+    assert running.position == 0 and running.positions == {}
+    assert running.strategy.ctx.broker_exit_reconciled
+    assert _status(c, inst["id"])["last_error"] is None
+    attributed = signals(c, inst["id"])
+    assert {s["order_id"] for s in attributed if s["reason"] == "Reconciled broker exit"} == {
+        order.id for order in exits
+    }
+    assert len(service.broker.orders) == 3
+    assert running.orders_today == 1
+    run(c, runner.stop, inst["id"], "running")
+    run(c, runner.resume)
+    assert len(signals(c, inst["id"])) == 3
+
+
+def test_broker_exit_with_mixed_position_ownership_is_not_attributed(deploy):
+    c = deploy(dep("mixed-exit"))
+    inst = start_strategy(c, "mixed-exit")
+    SCRIPT.append(("buy",))
+    tick(c)
+    runner = c.app.state.strategy_runner
+    service = c.app.state.accounts.get(1).service
+    service.name = "fyers"
+    for side, quantity in [(Side.BUY, 1), (Side.SELL, 2)]:
+        run(c, service.broker.place_order, PlaceOrder(
+            action="place_order", symbol=SYM, side=side, quantity=quantity, order_type=OrderType.MARKET,
+        ))
+    run(c, runner._reconcile_running)
+    run(c, runner._retry_one, inst["id"])
+    assert inst["id"] not in runner.running
+    assert "database 1, broker 0" in _status(c, inst["id"])["last_error"]
+    assert len(signals(c, inst["id"])) == 1
 
 
 def test_stopping_by_hand_ends_the_retries(deploy, monkeypatch):

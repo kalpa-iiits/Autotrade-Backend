@@ -524,11 +524,12 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
             self._last_checkpoint = self._checkpoint() if restored else None
             if (
                 restored and not actual and not self.ctx.positions and not pending
-                and getattr(self.ctx, "manual_start", False)
+                and (getattr(self.ctx, "manual_start", False)
+                     or getattr(self.ctx, "broker_exit_reconciled", False))
                 and self.day == self._started_at.date()
                 and MARKET_OPEN < self._started_at.time() < SQUARE_OFF
             ):
-                # A manual activation while flat starts a new signal sequence from live ticks.
+                # A confirmed flat restart starts a new signal sequence from live ticks.
                 self._reset_day(self._started_at.date())
                 restored = False
             # A restart creates an unknowable live-tick gap. Contain broker exposure instead of

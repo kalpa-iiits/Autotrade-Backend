@@ -28,7 +28,8 @@ import asyncio
 import logging
 import re
 from collections import OrderedDict
-from collections.abc import KeysView
+from collections.abc import KeysView, Set
+from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -53,6 +54,7 @@ from app.orders.models import OrderRecord
 from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Product, Side
 from app.strategies.backtest import Backtester
 from app.strategies.base import ENTRY_LEDGER_PAUSED, TIMEFRAMES, OptionEntryLimits, Strategy, Tick
+from app.strategies.broker_exit_reconciliation import EXIT_RECONCILIATION_SOURCE, attribute_broker_exits
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import NIFTY_OPTION_SYMBOL
 from app.strategies.models import StrategyInstance, StrategySignal
@@ -256,6 +258,14 @@ class PeriodicSnapshotUnavailable(BrokerUnavailable):
     """A periodic broker snapshot failed while the account was connected."""
 
 
+class BrokerExitPending(BrokerUnavailable):
+    """The broker reports flat; wait for evidence that attributes the closing fills."""
+
+    def __init__(self, message: str, quantities: dict[str, int]) -> None:
+        super().__init__(message)
+        self.quantities = quantities
+
+
 # An instance stopped by a temporary broker problem keeps status "error" with this note on its
 # last_error, is retried with backoff (and right after its account reconnects), and is resumed
 # on the next server start too. Stopping it by hand ends the retries.
@@ -310,10 +320,12 @@ class StrategyContext:
 
     def __init__(
         self, runner: "StrategyRunner", inst: "RunningInstance", *, manual_start: bool = False,
+        broker_exit_reconciled: bool = False,
     ) -> None:
         self._runner = runner
         self._inst = inst
         self.manual_start = manual_start
+        self.broker_exit_reconciled = broker_exit_reconciled
 
     @property
     def symbol(self) -> str:
@@ -2691,7 +2703,17 @@ class StrategyRunner:
                 raise BrokerUnavailable(f"Broker order reconciliation failed: {service.last_resync_error}")
             if not service.records_reliable():
                 raise BrokerUnavailable("Trade ledger has unsaved broker updates")
-            external_longs = await self._reconcile_broker_state(config, service)
+            try:
+                external_longs = await self._reconcile_broker_state(config, service)
+            except BrokerExitPending as mismatch:
+                async with AsyncExitStack() as locks:
+                    for symbol in sorted(mismatch.quantities):
+                        await locks.enter_async_context(self._symbol_submission_locks.setdefault(
+                            (config.account_id, symbol), asyncio.Lock(),
+                        ))
+                    external_longs = await self._reconcile_broker_state(
+                        config, service, exit_recovery_symbols=mismatch.quantities.keys(),
+                    )
             self._external_nifty_longs[instance_id] = external_longs
 
         inst = RunningInstance(config, self.settings.strategy_queue_size)
@@ -2725,7 +2747,13 @@ class StrategyRunner:
             auxiliary_recovery_order_ids,
             auxiliary_positions,
         )
-        context = StrategyContext(self, inst, manual_start=manual_start)
+        broker_exit_reconciled = (
+            service.name != "paper" and not inst.positions and not inst.pending_order_ids
+            and await self._latest_fill_was_reconciled_exit(instance_id)
+        )
+        context = StrategyContext(
+            self, inst, manual_start=manual_start, broker_exit_reconciled=broker_exit_reconciled,
+        )
         inst.strategy = dep.strategy(dep.params, context, TIMEFRAMES[config.timeframe])
         try:
             await inst.strategy.on_start()
@@ -2766,6 +2794,14 @@ class StrategyRunner:
                 log.warning("Strategy %s: could not subscribe %s: %s", instance_id, watched, e)
 
     async def stop(self, instance_id: int, status: str = "stopped", error: str | None = None) -> None:
+        if status == "stopped":
+            async with self._start_locks.setdefault(instance_id, asyncio.Lock()):
+                await self._stop(instance_id, status, error)
+                self._retries.pop(instance_id, None)
+        else:
+            await self._stop(instance_id, status, error)
+
+    async def _stop(self, instance_id: int, status: str, error: str | None) -> None:
         inst = self.running.pop(instance_id, None)
         if inst is not None:
             self._stopping[instance_id] = inst
@@ -3061,7 +3097,7 @@ class StrategyRunner:
             snapshot_unavailable = False
             acquired: list[asyncio.Lock] = []
             reconciled: dict[int, dict[str, int]] = {}
-            instance_failures: dict[int, str] = {}
+            instance_failures: dict[int, StrategyError] = {}
             live_audit = {
                 inst: inst.execution_revision for inst in instances
                 if inst.strategy.reconcile_external_nifty_longs or inst.strategy.independent_option_legs
@@ -3095,7 +3131,7 @@ class StrategyRunner:
                         try:
                             reconciled[inst.id] = await self._reconcile_broker_state(inst.config, service, snapshot)
                         except StrategyError as exc:
-                            instance_failures[inst.id] = f"{type(exc).__name__}: {exc}"
+                            instance_failures[inst.id] = exc
             except Exception as exc:
                 failure = f"{type(exc).__name__}: {exc}"
                 retry = _retryable(exc)
@@ -3113,15 +3149,21 @@ class StrategyRunner:
             if failure is None:
                 self._external_nifty_longs.update(reconciled)
             for inst in instances:
-                error = failure or instance_failures.get(inst.id)
+                instance_failure = instance_failures.get(inst.id)
+                error = failure or (f"{type(instance_failure).__name__}: {instance_failure}"
+                                    if instance_failure is not None else None)
                 if error is None or self.running.get(inst.id) is not inst:
                     continue
                 if snapshot_unavailable and inst.strategy.trade_without_periodic_snapshot:
                     log.warning("Strategy %s: periodic audit deferred; trading continues (%s)", inst.id, error)
                     continue
-                await self.stop(inst.id, "error", _with_retry_note(error) if retry else error)
-                if retry:
-                    self._schedule_retry(inst.id)
+                should_retry = retry or isinstance(instance_failure, BrokerExitPending)
+                async with self._start_locks.setdefault(inst.id, asyncio.Lock()):
+                    if self.running.get(inst.id) is not inst:
+                        continue
+                    await self.stop(inst.id, "error", _with_retry_note(error) if should_retry else error)
+                    if should_retry:
+                        self._schedule_retry(inst.id)
 
     # ---------- retrying instances stopped by a temporary broker problem ----------
 
@@ -3181,21 +3223,23 @@ class StrategyRunner:
                 pass
 
     async def _retry_one(self, instance_id: int) -> None:
-        if instance_id in self.running:
-            self._retries.pop(instance_id, None)
-            return
-        async with db.session() as s:
-            row = await s.get(StrategyInstance, instance_id)
-        if row is None or row.status != "error" or not (row.last_error or "").endswith(RETRY_NOTE):
-            self._retries.pop(instance_id, None)  # stopped, started or changed since: leave it
-            return
-        try:
-            await self.start(instance_id)
-        except Exception as e:
-            await self._start_failed(instance_id, e)  # backs off, or stops retrying for good
-        else:
-            log.warning("Strategy %s resumed after a temporary broker problem: %s",
-                        instance_id, row.last_error)
+        async with self._start_locks.setdefault(instance_id, asyncio.Lock()):
+            if instance_id in self.running:
+                self._retries.pop(instance_id, None)
+                return
+            async with db.session() as s:
+                row = await s.get(StrategyInstance, instance_id)
+            if row is None or row.status != "error" or not (row.last_error or "").endswith(RETRY_NOTE):
+                self._retries.pop(instance_id, None)  # stopped, started or changed since: leave it
+                return
+            try:
+                await self._start(instance_id)
+            except Exception as e:
+                await self._start_failed(instance_id, e)  # backs off, or stops retrying for good
+            else:
+                self._retries.pop(instance_id, None)
+                log.warning("Strategy %s resumed after broker reconciliation: %s",
+                            instance_id, row.last_error)
 
     async def _work(self, inst: RunningInstance) -> None:
         """The instance's worker: hands it its ticks one at a time, in order."""
@@ -5504,6 +5548,7 @@ class StrategyRunner:
         self, config: StrategyInstance, service: BrokerService,
         snapshot: tuple[list, list] | list | None = None,
         *, running: RunningInstance | None = None,
+        exit_recovery_symbols: Set[str] = frozenset(),
     ) -> dict[str, int]:
         """Require recorded strategy execution state to match live broker truth.
 
@@ -5640,10 +5685,13 @@ class StrategyRunner:
                     or o.side == Side.SELL and external_sells[o.symbol] <= external_longs.get(o.symbol, 0)
                 )
             }
-        mismatches = [
-            f"{symbol}: database {expected.get(symbol, 0)}, broker {actual.get(symbol, 0)}"
-            for symbol in sorted(instance_symbols)
+        position_mismatches = {
+            symbol: expected.get(symbol, 0) for symbol in sorted(instance_symbols)
             if symbol not in external_longs and expected.get(symbol, 0) != actual.get(symbol, 0)
+        }
+        mismatches = [
+            f"{symbol}: database {quantity}, broker {actual.get(symbol, 0)}"
+            for symbol, quantity in position_mismatches.items()
         ]
         broker_open = {
             order.id for order in orders
@@ -5671,8 +5719,61 @@ class StrategyRunner:
         if unmatched_open:
             mismatches.append(f"unmatched broker open orders: {unmatched_open}")
         if mismatches:
-            raise StrategyError("Broker state mismatch; strategy not resumed (" + "; ".join(mismatches) + ")")
+            message = "Broker state mismatch; strategy not resumed (" + "; ".join(mismatches) + ")"
+            if len(mismatches) == len(position_mismatches):
+                recoverable = self._flat_exit_quantities(
+                    config, position_mismatches, {p.symbol for p in positions if p.quantity},
+                    positions_by_owner, owned_open_symbols, orders,
+                )
+                if recoverable is not None:
+                    if (
+                        recoverable and recoverable.keys() <= exit_recovery_symbols
+                        and service.records_reliable() and service.connected
+                        and await attribute_broker_exits(config, recoverable, orders)
+                    ):
+                        return await self._reconcile_broker_state(config, service, (positions, orders))
+                    raise BrokerExitPending(message, recoverable)
+            raise StrategyError(message)
         return external_longs
+
+    def _flat_exit_quantities(
+        self, config: StrategyInstance, mismatches: dict[str, int], nonflat_symbols: set[str],
+        positions_by_owner: dict[int, dict[str, int]], owned_open_symbols: set[str],
+        orders: list[Order],
+    ) -> dict[str, int] | None:
+        open_symbols = owned_open_symbols | {o.symbol for o in orders if o.status not in TERMINAL}
+        open_symbols.update(
+            pending.symbol for (account_id, _), pending in self._pending_submissions.items()
+            if account_id == config.account_id
+        )
+        reservations = (
+            self._durable_unknown_symbols, self._unbound_submission_ids,
+            self._manual_reconciliation_symbols, self._recovery_submission_symbols,
+        )
+        recoverable = {}
+        for symbol, quantity in mismatches.items():
+            owners = {
+                owner: positions[symbol] for owner, positions in positions_by_owner.items()
+                if positions.get(symbol)
+            }
+            if (
+                symbol in nonflat_symbols or symbol in open_symbols or len(owners) != 1
+                or any((config.account_id, symbol) in reserved for reserved in reservations)
+            ):
+                return None
+            if config.id in owners:
+                recoverable[symbol] = quantity
+        return recoverable
+
+    async def _latest_fill_was_reconciled_exit(self, instance_id: int) -> bool:
+        async with db.session() as s:
+            source = await s.scalar(
+                select(StrategySignal.timings["source"].as_string())
+                .where(StrategySignal.instance_id == instance_id, StrategySignal.outcome == "placed",
+                       StrategySignal.at >= _start_of_today_utc())
+                .order_by(StrategySignal.id.desc()).limit(1)
+            )
+        return source == EXIT_RECONCILIATION_SOURCE
 
     async def save_strategy_state(self, inst: RunningInstance, state: dict) -> None:
         """Atomically replace an instance's durable checkpoint and its in-memory copy."""
@@ -6031,5 +6132,8 @@ class StrategyRunner:
                     StrategySignal.instance_id == instance_id,
                     StrategySignal.outcome == "placed",
                     StrategySignal.at >= _start_of_today_utc(),
+                    StrategySignal.timings["source"].as_string().is_distinct_from(
+                        EXIT_RECONCILIATION_SOURCE,
+                    ),
                 )
             )
