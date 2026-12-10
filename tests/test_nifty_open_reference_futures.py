@@ -7,13 +7,13 @@ import pytest
 
 from app.brokers import base as broker_base
 from app.core import broker_service
-from app.orders.schemas import Order, OrderStatus, OrderType, Product, Side
+from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Product, Side
 from app.strategies import runner as runner_module
 from app.strategies.base import Tick
 from app.strategies.builtin import nifty_open_reference_futures as opening
 from app.strategies.deployment import Deployment
 from tests.conftest import run, runtime
-from tests.test_strategies import deploy, start_strategy
+from tests.test_strategies import AUTH, by_key, deploy, start_strategy
 
 
 DAY = datetime(2026, 12, 10, tzinfo=opening.IST)
@@ -247,6 +247,67 @@ def test_stop_submits_while_reconciliation_error_remains(monkeypatch):
     asyncio.run(run())
 
 
+def test_reconciliation_leaves_manual_hedge_on_previous_contract_alone(deploy, monkeypatch):
+    symbol = Context.symbol
+    hedge = "NSE:NIFTY26DEC26000PE"
+    deployment = Deployment(
+        key="reference-hedge-test", strategy=opening.NiftyOpenReferenceFutures,
+        symbol=symbol, quantity=65, max_order_qty=130, max_position=65, max_orders_per_day=100,
+    )
+    client = deploy(deployment)
+    instance_id = by_key(client, deployment.key)["id"]
+    runner = client.app.state.strategy_runner
+    service = runtime(client).service
+    broker = service.broker
+    broker.prices.update({symbol: 25_000, hedge: 100})
+    monkeypatch.setattr(broker, "get_lot_size", AsyncMock(return_value=65))
+    monkeypatch.setattr(opening, "utcnow", lambda: DAY.replace(hour=9, minute=14))
+
+    async def order(contract, side, order_type=OrderType.MARKET, limit=None, owned=False):
+        result = await service.place_order(PlaceOrder(
+            action="place_order", symbol=contract, side=side, quantity=65, order_type=order_type,
+            limit_price=limit, product=Product.DELIVERY,
+        ))
+        await broker._drain_order_updates()
+        if owned:
+            await runner._record(runner_module.StrategySignal(
+                instance_id=instance_id, symbol=contract, side=side.value, quantity=65,
+                order_id=result.id, outcome="placed",
+            ), service.account_id)
+        return result
+
+    async def prepare_hedge():
+        await order(hedge, Side.BUY, owned=True)
+        await order(hedge, Side.SELL, owned=True)
+        return await order(hedge, Side.BUY), await order(hedge, Side.BUY, OrderType.LIMIT, 95)
+
+    manual, resting = run(client, prepare_hedge)
+    assert manual.status == OrderStatus.FILLED and resting.status == OrderStatus.OPEN
+    monkeypatch.setattr(service, "name", "fyers")
+    assert start_strategy(client, deployment.key)["status"] == "running"
+    inst = runner.running[instance_id]
+
+    run(client, runner._reconcile_running)
+    assert inst.positions == {} and not inst.pending_order_ids
+    assert inst.reconciliation_error is None
+    assert broker.positions[hedge].quantity == 65
+    assert broker.orders[resting.id].status == OrderStatus.OPEN
+
+    # A manual hedge on the configured contract itself shares the strategy's broker position.
+    run(client, runner.stop, instance_id)
+    broker.cash = 5_000_000
+    trade = run(client, order, symbol, Side.BUY)
+    assert trade.status == OrderStatus.FILLED
+    blocked = client.post(f"/api/strategies/{instance_id}/start", headers=AUTH)
+    assert blocked.status_code == 200
+    assert blocked.json()["status"] == "error"
+    assert instance_id not in runner.running
+    assert broker.positions[symbol].quantity == 65
+    assert broker.positions[hedge].quantity == 65
+    assert broker.orders[resting.id].status == OrderStatus.OPEN
+    assert len(broker.orders) == 5
+
+
 @pytest.mark.parametrize(("symbol", "lot", "reference", "order_type", "stream_book"), [
     ("NSE:NIFTY26DECFUT", 65, 25_000, OrderType.MARKET, False),
     ("NSE:BANKNIFTY26DEC49000PE", 30, 100, OrderType.LIMIT, False),
@@ -264,6 +325,14 @@ def test_stream_dispatch_and_cutoff_through_runner(
     broker = service.broker
     broker.prices[symbol] = reference
     broker.cash = 5_000_000
+    hedge = "NSE:NIFTY26DEC27000CE"
+    broker.prices[hedge] = 100
+    manual = run(client, service.place_order, PlaceOrder(
+        action="place_order", symbol=hedge, side=Side.BUY, quantity=65,
+        order_type=OrderType.MARKET, product=Product.DELIVERY,
+    ))
+    run(client, broker._drain_order_updates)
+    assert manual.status == OrderStatus.FILLED
     monkeypatch.setattr(broker, "get_lot_size", AsyncMock(return_value=lot))
     if stream_book:
         monkeypatch.setattr(service, "name", "fyers")
@@ -394,6 +463,8 @@ def test_stream_dispatch_and_cutoff_through_runner(
 
     run(client, cutoff_stop)
     assert inst.reconciliation_error
+    assert inst.positions == {}
+    assert broker.positions[hedge].quantity == 65
     assert [p[:4] for p in placements] == [
         (Side.BUY, Product.DELIVERY, order_type, lot),
         (Side.SELL, Product.DELIVERY, order_type, 2 * lot),

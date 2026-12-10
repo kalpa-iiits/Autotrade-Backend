@@ -5869,9 +5869,11 @@ class StrategyRunner:
         deployment = self.deployments.get(config.deployment_key)
         strategy = deployment.strategy if deployment else Strategy
         options_strategy = strategy.reconciles_all_options(config.symbol)
-        # An exact-option deployment still owns open orders and unsettled exposure from
-        # an earlier setup. Historical round trips do not claim a contract indefinitely.
-        if options_strategy or not strategy.reconcile_option_positions:
+        # Open orders and unsettled exposure on earlier contracts are already in scope.
+        # Include fully settled contracts only when the deployment tracks historical symbols.
+        if options_strategy or (
+            not strategy.reconcile_option_positions and strategy.reconcile_closed_contract_history
+        ):
             instance_symbols.update(instance_history_symbols)
         if options_strategy:
             instance_symbols.update(symbol for symbol in expected if OPTION_SYMBOL.search(symbol))

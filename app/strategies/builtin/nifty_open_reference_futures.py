@@ -37,6 +37,7 @@ class NiftyOpenReferenceFutures(Strategy):
     default_instrument_lot = True
     primary_symbol_only = True
     track_primary_entry_fill = True
+    reconcile_closed_contract_history = False
     keep_running_on_reconciliation_error = True
     trade_during_reconciliation = True
     low_latency_order_submission = True
