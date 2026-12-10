@@ -119,7 +119,7 @@ class OpeningCloseReversalReplay:
             previous = price
 
         if at + ONE_MINUTE == self._session_close and self.ctx.position:
-            await self._exit(candle.close, self._session_close, "EOD")
+            await self._exit(candle.close, self._session_close, "EOD", observed=True)
 
     def _triggered_stop(self, price: float) -> float | None:
         stop = self._stop
@@ -147,8 +147,8 @@ class OpeningCloseReversalReplay:
         if self.ctx.position:
             self._entry_spot = price
 
-    async def _exit(self, price: float, at: datetime, reason: str) -> None:
+    async def _exit(self, price: float, at: datetime, reason: str, *, observed: bool = False) -> None:
         self.ctx.mark(price, at)
-        await self.ctx.exit_at(price, at, reason)
+        await self.ctx.exit_at(price, at, reason, observed=observed)
         self._entry_spot = None
         self._stop = None

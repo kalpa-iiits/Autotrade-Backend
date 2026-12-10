@@ -118,9 +118,16 @@ def _signal_latency(timings: dict, stage: str) -> float | None:
     return value if value >= 0 else None
 
 
-def _sizing(body: Sizing, current: StrategyInstance | None, limits: dict, dep: Deployment | None) -> dict:
+def _sizing(body: Sizing, current: StrategyInstance | None, limits: dict, dep: Deployment | None,
+            *, timeframe: str) -> dict:
     """The sizing columns after applying `body` to `current` (None: a new instance), checked
     against the strategy's limits."""
+    locked = dep.strategy.fixed_quantity_for_timeframe(timeframe) if dep else None
+    if locked is not None:
+        if body.size_mode not in (None, "fixed") or body.fixed_quantity not in (None, locked):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                f"This {timeframe} strategy uses a fixed quantity of {locked} units")
+        return {"size_mode": "fixed", "fixed_quantity": locked, "capital_per_trade": None}
     mode = body.size_mode or (current.size_mode if current else "fixed")
     if mode == "capital" and dep is not None and not dep.strategy.capital_sizing:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -189,7 +196,9 @@ def _instance_dict(row: StrategyInstance, runner: StrategyRunner) -> dict:
     # (for example NIFTY: 65). Cash instruments use the broker's exchange lot, normally 1.
     lot_size = (live.lot_size if live and live.lot_size > 1 else
                 row.quantity if dep and not dep.strategy.capital_sizing else 1)
-    total = sized_quantity(row, live.last_price if live else None, lot_size)
+    locked = dep.strategy.fixed_quantity_for_timeframe(row.timeframe) if dep else None
+    total = locked if locked is not None else sized_quantity(row, live.last_price if live else None, lot_size)
+    size_mode = "fixed" if locked is not None else row.size_mode
     return {
         "id": row.id, "account_id": row.account_id, "deployment_key": row.deployment_key,
         "strategy": row.strategy, "description": dep.strategy.description if dep else None,
@@ -198,14 +207,16 @@ def _instance_dict(row: StrategyInstance, runner: StrategyRunner) -> dict:
         "capital_sizing": dep.strategy.capital_sizing if dep else True,
         "params": row.params, "status": row.status,
         "quantity": row.quantity, "max_order_qty": row.max_order_qty,
-        "size_mode": row.size_mode, "fixed_quantity": row.fixed_quantity,
-        "capital_per_trade": float(row.capital_per_trade) if row.capital_per_trade is not None else None,
+        "size_mode": size_mode, "fixed_quantity": locked if locked is not None else row.fixed_quantity,
+        "capital_per_trade": (
+            float(row.capital_per_trade) if locked is None and row.capital_per_trade is not None else None
+        ),
         "lot_size": lot_size,
         "lots": total // lot_size if total and total % lot_size == 0 else None,
         "total_quantity": total,
         # Units the next entry would trade at the last price (None while it has no price).
         "sized_quantity": (total
-                           if row.size_mode != "capital" or (live and live.last_price) else None),
+                           if size_mode != "capital" or (live and live.last_price) else None),
         "max_position": row.max_position, "max_orders_per_day": row.max_orders_per_day,
         "last_error": row.last_error,
         "position": live.position if live else None,
@@ -477,7 +488,7 @@ async def add_instance(request: Request, body: InstanceCreate, user: User = Depe
         raise HTTPException(status.HTTP_409_CONFLICT,
                             f"{body.deployment_key} already runs on {symbol} {body.timeframe} (#{existing.id})")
     dep = runner.deployments[body.deployment_key]
-    sizing = _sizing(body, None, dep.settings(), dep)
+    sizing = _sizing(body, None, dep.settings(), dep, timeframe=body.timeframe)
     async with db.session() as s, s.begin():
         if existing is not None:  # bring the archived one back, with its history
             row = await s.get(StrategyInstance, existing.id)
@@ -590,9 +601,9 @@ async def update_instance(request: Request, instance_id: int, body: InstanceUpda
     if other is not None:
         raise HTTPException(status.HTTP_409_CONFLICT,
                             f"Instance #{other.id} ({other.status}) already uses {symbol} {timeframe}")
-    sizing = _sizing(body, row, {"max_order_qty": row.max_order_qty, "max_position": row.max_position},
-                     runner.deployments.get(row.deployment_key))
     dep = runner.deployments.get(row.deployment_key)
+    sizing = _sizing(body, row, {"max_order_qty": row.max_order_qty, "max_position": row.max_position},
+                     dep, timeframe=timeframe)
     lot_size = (live.lot_size if live and live.lot_size > 1 else
                 row.quantity if dep and not dep.strategy.capital_sizing else 1)
     if sizing["size_mode"] == "fixed":

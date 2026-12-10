@@ -325,7 +325,7 @@ class IntradayBreakout(Strategy):
         if self.ctx.position != 0:
             long = self.ctx.position > 0
             if square_off:
-                await self.ctx.exit_at(candle.close, points[-1][0], f"square-off at {p.square_off:%H:%M}")
+                await self.ctx.exit_at(candle.close, end, f"square-off at {p.square_off:%H:%M}", observed=True)
                 self._clear_trade()
                 self.levels = None
                 return

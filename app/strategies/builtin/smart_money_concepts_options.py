@@ -270,9 +270,9 @@ class InternalChoch3ROptions(Strategy):
             quantity = self.ctx.quantity
             fill = price if gap else order.entry
             if self.direction == 1:
-                await self.ctx.buy_at(fill, at, reason, quantity=quantity)
+                await self.ctx.buy_at(fill, at, reason, quantity=quantity, limit=True)
             else:
-                await self.ctx.sell_at(fill, at, reason, quantity=quantity)
+                await self.ctx.sell_at(fill, at, reason, quantity=quantity, limit=True)
             submitted = True
         else:
             if self.direction == 1:
@@ -313,7 +313,7 @@ class InternalChoch3ROptions(Strategy):
         if self._option:
             await self._option.exit(reason)
         elif exact:
-            await self.ctx.exit_at(price if gap else level, at, reason)
+            await self.ctx.exit_at(price if gap else level, at, reason, limit=kind == "target")
         else:
             await self.ctx.exit(reason)
         self._exit_pending = True

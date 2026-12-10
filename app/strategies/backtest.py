@@ -2,12 +2,9 @@
 the way the runner runs it in signal mode, and report how it would have done. Strategy ports may
 provide a candle replay hook when their source platform has materially different bar semantics.
 
-The broker only gives daily and 1-minute candles, so every timeframe is replayed from
-1-minute candles: each one becomes four ticks (open, then low and high in the order the candle
-most likely took, then close), which the strategy's own BarBuilder groups into its bars, as it
-does with live ticks. Candle replay strategies can define their own minute-to-bar grouping.
-Generic fills are at the price of the tick that asked for them. P&L is reported before
-commission, taxes, and slippage.
+Signals replay historical bars or synthetic ticks. All strategies share market execution from
+the next usable five-second open, with a minute-price fallback. Candle-based ports can keep
+their own bar grouping and explicitly specify prices observed at an open or resting limits.
 
 A test covers a date range (up to MAX_RANGE_DAYS) and starting capital. Trades are sized from
 the capital like TradingView's "% of equity" order size unless the deployment specifies a fixed
@@ -18,10 +15,12 @@ import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
+from itertools import chain, pairwise
 from zoneinfo import ZoneInfo
 
 from app.brokers import Broker, OrderError
 from app.brokers.base import Candle
+from app.strategies.backtest_execution import BacktestExecution, adverse_price
 from app.strategies.base import TIMEFRAMES, Tick
 from app.strategies.deployment import Deployment
 
@@ -33,10 +32,14 @@ DEFAULT_SIZE_PCT = 100.0
 DEPLOYMENT_SIZE = -1  # fixed_quantity default: the deployment's backtest_fixed_quantity (None = % sizing)
 CHUNK_DAYS = 55  # 1-minute history per broker request (Kite allows 60, Fyers 100)
 ASSUMPTIONS = [
-    "Replayed from 1-minute candles: each candle is four ticks (open, low/high, close)",
-    "Market fills at the triggering price. Gross P&L is before commission, taxes and slippage",
+    "Signals replay the strategy's rules from historical candles at its selected timeframe",
     "Entries use the chosen fixed quantity, or the order size % of equity",
-    "A position still open at the end is closed at the last price",
+    "A position still open at the end is closed on the last available observation",
+]
+EXECUTION_ASSUMPTIONS = [
+    "Market fills use the next usable five-second open or the minute reference price where detail is unavailable.",
+    "Market fills include one adverse tick when the broker supplies a tick size. Resting limits retain their modeled limit price.",
+    "Historical data omits order-book depth, partial fills, commission and taxes.",
 ]
 
 
@@ -92,6 +95,14 @@ class BacktestContext:
 
     @property
     def position(self) -> int:
+        if self._sim._pending_at is not None and self._sim._pending_signal_at == self._sim.now:
+            # Orders returned during one strategy callback have historically been
+            # synchronous, so a cover and a new entry can share the execution quote.
+            pending = sum(
+                (self.quantity if delta > 0 else -self.quantity) if size_at_fill else delta
+                for delta, _, size_at_fill in self._sim._pending_market
+            )
+            return self._sim.position + pending
         return self._sim.position
 
     @property
@@ -116,31 +127,35 @@ class BacktestContext:
         return self._sim.tick_size
 
     def execution_candles(self, minute: Candle) -> tuple[Candle, ...]:
-        return self._sim.execution_by_minute.get(minute.start.replace(second=0, microsecond=0), ())
+        return self._sim.execution.by_minute.get(minute.start.replace(second=0, microsecond=0), ())
 
     async def buy(self, quantity: int | None = None, reason: str | None = None) -> None:
-        self._sim.request(quantity or self.quantity, reason)
+        self._sim.request_market(quantity or 1, reason, size_at_fill=not quantity)
 
     async def sell(self, quantity: int | None = None, reason: str | None = None) -> None:
-        self._sim.request(-(quantity or self.quantity), reason)
+        self._sim.request_market(-(quantity or 1), reason, size_at_fill=not quantity)
 
     async def exit(self, reason: str | None = None) -> None:
         if self.position:
-            self._sim.request(-self.position, reason)
+            self._sim.request_market(-self.position, reason)
 
-    # Exact-price helpers are intentionally backtest-only. A strategy port can use them to
-    # emulate resting stop orders from its source platform without changing live execution.
+    # Historical order intents. An observed price has already been selected by the caller.
     async def buy_at(self, price: float, at: datetime, reason: str | None = None,
-                     quantity: int | None = None) -> None:
-        self._sim.request_at(quantity or self.quantity, price, at, reason)
+                     quantity: int | None = None, *, observed: bool = False, limit: bool = False) -> None:
+        self._sim.request_replay(
+            quantity or 1, price, at, reason, observed=observed, limit=limit, size_at_fill=not quantity,
+        )
 
     async def sell_at(self, price: float, at: datetime, reason: str | None = None,
-                      quantity: int | None = None) -> None:
-        self._sim.request_at(-(quantity or self.quantity), price, at, reason)
+                      quantity: int | None = None, *, observed: bool = False, limit: bool = False) -> None:
+        self._sim.request_replay(
+            -(quantity or 1), price, at, reason, observed=observed, limit=limit, size_at_fill=not quantity,
+        )
 
-    async def exit_at(self, price: float, at: datetime, reason: str | None = None) -> None:
+    async def exit_at(self, price: float, at: datetime, reason: str | None = None, *,
+                      observed: bool = False, limit: bool = False) -> None:
         if self.position:
-            self._sim.request_at(-self.position, price, at, reason)
+            self._sim.request_replay(-self.position, price, at, reason, observed=observed, limit=limit)
 
     def mark(self, price: float, at: datetime) -> None:
         self._sim.mark(price, at)
@@ -176,12 +191,22 @@ class Simulation:
     _open: SimTrade | None = None
     _orders_day: date | None = None
     _orders_count: int = 0
-    execution_by_minute: dict[datetime, tuple[Candle, ...]] = field(default_factory=dict, init=False)
+    execution: BacktestExecution = field(default_factory=lambda: BacktestExecution([], ()), init=False)
+    _replay_window: tuple[Candle, datetime] | None = None
+    _last_replay_fill: tuple[tuple[datetime, float, bool, bool], datetime, float] | None = None
+    _last_execution_at: datetime | None = None
+    _pending_market: list[tuple[int, str | None, bool]] = field(default_factory=list)
+    _pending_at: datetime | None = None
+    _pending_price: float = 0.0
+    _pending_signal_at: datetime | None = None
 
     def __post_init__(self) -> None:
         self.max_orders_per_day = self.deployment.settings()["max_orders_per_day"]
         self.realized = 0.0
-        if self.fixed_quantity == DEPLOYMENT_SIZE:
+        locked_quantity = self.deployment.strategy.fixed_quantity_for_timeframe(self.timeframe)
+        if locked_quantity is not None:
+            self.fixed_quantity = locked_quantity
+        elif self.fixed_quantity == DEPLOYMENT_SIZE:
             self.fixed_quantity = self.deployment.backtest_fixed_quantity
 
     @property
@@ -216,14 +241,76 @@ class Simulation:
         self._orders_count += 1
         self._fill(delta, self.last_price, reason)
 
-    def request_at(self, delta: int, price: float, at: datetime, reason: str | None) -> None:
-        """The same risk-checked request, filled at an emulated resting-order price/time."""
+    def request_at(self, delta: int, price: float, at: datetime, reason: str | None, *,
+                   size_at_fill: bool = False) -> None:
+        """Apply a risk-checked order at an already resolved execution price and time."""
         old_now, old_price = self.now, self.last_price
         self.now, self.last_price = at, price
         try:
+            if size_at_fill:
+                delta = self.quantity if delta > 0 else -self.quantity
             self.request(delta, reason)
         finally:
             self.now, self.last_price = old_now, old_price
+
+    def request_market(self, delta: int, reason: str | None, *, size_at_fill: bool = False) -> None:
+        if self.last_price is None:
+            return
+        if self._pending_at is not None:
+            # A strategy can submit both legs of a reversal on one tick. Later ticks
+            # must not repeatedly submit the same transition while it is in flight.
+            if self.now == self._pending_signal_at:
+                self._pending_market.append((delta, reason, size_at_fill))
+            return
+        minute = self.now.replace(second=0, microsecond=0)
+        quote = self.execution.next_open(self.now) if minute in self.execution.by_minute else None
+        if quote is None:
+            self.request_at(delta, adverse_price(self.last_price, delta > 0, self.tick_size),
+                            self.now, reason, size_at_fill=size_at_fill)
+            return
+        self._pending_at, self._pending_price = quote.start, quote.open
+        self._pending_signal_at = self.now
+        self._pending_market.append((delta, reason, size_at_fill))
+
+    def request_replay(self, delta: int, price: float, at: datetime, reason: str | None, *,
+                       observed: bool, limit: bool, size_at_fill: bool = False) -> None:
+        buying = delta > 0
+        key = (at, price, buying, limit)
+        if self._last_execution_at is not None:
+            at = max(at, self._last_execution_at)
+        if self._replay_window is not None and not observed:
+            candle, end = self._replay_window
+            last = self._last_replay_fill
+            if last is not None and last[0] == key:
+                _, at, price = last
+            else:
+                if limit:
+                    quote = self.execution.first_touch(price, at, end, rising=not buying)
+                elif at == candle.start and price == candle.open:
+                    samples = self.execution.by_minute.get(at.replace(second=0, microsecond=0), ())
+                    quote = samples[0] if samples else None
+                elif at < end:
+                    touch = self.execution.first_touch(price, at, end, rising=buying)
+                    quote = self.execution.next_open(touch.start) if touch else None
+                else:
+                    quote = self.execution.next_open(at, include_at=True)
+                if quote is not None:
+                    at = quote.start
+                    if not limit:
+                        price = quote.open
+                self._last_replay_fill = (key, at, price)
+        fill = price if limit else adverse_price(price, buying, self.tick_size)
+        self.request_at(delta, fill, at, reason, size_at_fill=size_at_fill)
+
+    def _apply_pending_market(self, at: datetime) -> None:
+        if self._pending_at is None or self._pending_at > at:
+            return
+        fill_at, price = self._pending_at, self._pending_price
+        pending, self._pending_market = self._pending_market, []
+        self._pending_at = None
+        for delta, reason, size_at_fill in pending:
+            self.request_at(delta, adverse_price(price, delta > 0, self.tick_size),
+                            fill_at, reason, size_at_fill=size_at_fill)
 
     def mark(self, price: float, at: datetime) -> None:
         self.now, self.last_price = at, price
@@ -232,6 +319,7 @@ class Simulation:
             self._open.low = min(self._open.low, price)
 
     def _fill(self, delta: int, price: float, reason: str | None) -> None:
+        self._last_execution_at = self.now
         pos = self.position
         if pos and (pos > 0) != (delta > 0):  # closes some or all of the open trade
             closing = min(abs(delta), abs(pos))
@@ -257,18 +345,7 @@ class Simulation:
     # ---------- replay ----------
 
     async def run(self, candles: list[Candle], execution_candles: tuple[Candle, ...] = ()) -> None:
-        seconds_by_minute: dict[datetime, list[Candle]] = {}
-        for candle in sorted(execution_candles, key=lambda c: c.start):
-            minute = candle.start.replace(second=0, microsecond=0)
-            seconds_by_minute.setdefault(minute, []).append(candle)
-        for candle in candles:
-            minute = candle.start.replace(second=0, microsecond=0)
-            seconds = seconds_by_minute.get(minute)
-            # Use the minute fallback when seconds data misses an extreme from the minute feed.
-            if (seconds and min(row.low for row in seconds) <= candle.low
-                    and max(row.high for row in seconds) >= candle.high):
-                self.execution_by_minute[minute] = tuple(seconds)
-
+        self.execution = BacktestExecution(candles, execution_candles)
         dep = self.deployment
         strategy = dep.strategy(dep.params, BacktestContext(self), TIMEFRAMES[self.timeframe])
         try:
@@ -278,19 +355,32 @@ class Simulation:
                 prepare_candles = getattr(strategy, "backtest_candles", None)
                 bars = (prepare_candles(candles) if prepare_candles is not None
                         else _aggregate(candles, TIMEFRAMES[self.timeframe]))
-                for c in bars:
+                for c, next_candle in pairwise(chain(bars, (None,))):
+                    end = c.start + timedelta(seconds=TIMEFRAMES[self.timeframe])
+                    if next_candle is not None:
+                        end = min(end, next_candle.start)
+                    self._replay_window = c, end
+                    self._last_replay_fill = None
                     self.now, self.last_price = c.start, c.open
                     await candle_replay(c)
+                self._replay_window = None
             else:
                 for c in candles:
                     for at, price in _ticks(c):
+                        self._apply_pending_market(at)
                         self.mark(price, at)
                         await strategy.on_tick(Tick(self.symbol, price, at))
             await strategy.on_stop()
         except Exception as e:
             raise BacktestError(f"{dep.strategy.name} raised {type(e).__name__}: {e}") from e
         if self.position:
-            self._fill(-self.position, self.last_price, "end of backtest")
+            last_candle = candles[-1]
+            close_at = last_candle.start + timedelta(seconds=59)
+            if self.now < close_at:
+                self.mark(last_candle.close, close_at)
+            at = max(self.now, self._last_execution_at or self.now)
+            price = adverse_price(self.last_price, self.position < 0, self.tick_size)
+            self.request_at(-self.position, price, at, "end of backtest")
 
 
 def _ticks(c: Candle) -> list[tuple[datetime, float]]:
@@ -437,7 +527,7 @@ class Run:
             "start": self.start.isoformat(), "end": self.end.isoformat(),
             "data_from": self.data_from.isoformat(), "data_to": self.data_to.isoformat(),
             "candles": self.candles, "blocked_signals": self.blocked,
-            "assumptions": list(self.assumptions) if self.assumptions is not None else ASSUMPTIONS,
+            "assumptions": list(self.assumptions) if self.assumptions is not None else ASSUMPTIONS + EXECUTION_ASSUMPTIONS,
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "summary": {
                 name: summarize(trades, capital, realized_drawdown=self.realized_drawdown)
@@ -475,6 +565,14 @@ async def fetch_minutes(broker: Broker, symbol: str, first: date, last: date) ->
     return [c for chunk in reversed(chunks) for c in sorted(chunk, key=lambda c: c.start)], exhausted
 
 
+async def fetch_execution_candles(broker: Broker, symbol: str, start: date, end: date) -> tuple[Candle, ...]:
+    try:
+        return tuple(await broker.get_backtest_execution_history(symbol, start, end))
+    except OrderError:
+        # The broker or account may only have minute history.
+        return ()
+
+
 @dataclass
 class History:
     """The 1-minute and daily candles fetched for a symbol today; grows backwards on demand."""
@@ -492,6 +590,7 @@ class Backtester:
     def __init__(self, max_results: int = 64, max_histories: int = 3) -> None:
         self._results: OrderedDict[tuple, Run] = OrderedDict()
         self._histories: OrderedDict[tuple, History] = OrderedDict()
+        self._execution_histories: OrderedDict[tuple, tuple[Candle, ...]] = OrderedDict()
         self._inflight: dict[tuple, asyncio.Future] = {}
         self._lock = asyncio.Lock()
         self.max_results, self.max_histories = max_results, max_histories
@@ -515,7 +614,10 @@ class Backtester:
         if dep.strategy.backtest_unavailable:
             raise BacktestError(dep.strategy.backtest_unavailable)
         today = datetime.now(IST).date()
-        if fixed_quantity == DEPLOYMENT_SIZE:
+        locked_quantity = dep.strategy.fixed_quantity_for_timeframe(timeframe)
+        if locked_quantity is not None:
+            fixed_quantity = locked_quantity
+        elif fixed_quantity == DEPLOYMENT_SIZE:
             fixed_quantity = dep.backtest_fixed_quantity
         key = (account_id, dep.key, repr(dep.settings()),
                symbol, timeframe, start, end, capital, size_pct, fixed_quantity, today)
@@ -529,15 +631,17 @@ class Backtester:
         try:
             async with self._lock:
                 history = await self._history(account_id, broker, symbol, today, start)
-                execution_candles = ()
-                if dep.strategy.backtest_five_second_execution:
-                    try:
-                        execution_candles = tuple(await broker.get_backtest_execution_history(
-                            symbol, start, end,
-                        ))
-                    except OrderError:
-                        # Some brokers or FYERS plans only provide minute candles.
-                        pass
+                execution_key = (account_id, symbol, start, end, today)
+                if execution_key in self._execution_histories:
+                    execution_candles = self._execution_histories[execution_key]
+                    self._execution_histories.move_to_end(execution_key)
+                else:
+                    execution_candles = await fetch_execution_candles(
+                        broker, symbol, start, end,
+                    )
+                    self._execution_histories[execution_key] = execution_candles
+                    while len(self._execution_histories) > self.max_histories:
+                        self._execution_histories.popitem(last=False)
                 result = await asyncio.to_thread(_run_sync, dep, symbol, timeframe, history, start, end, capital, size_pct,
                                                  fixed_quantity, execution_candles)
             self._results[key] = result
@@ -576,9 +680,9 @@ def _run_sync(dep: Deployment, symbol: str, timeframe: str, history: History, st
               capital: float, size_pct: float, fixed_quantity: int | None = DEPLOYMENT_SIZE,
               execution_candles: tuple[Candle, ...] = ()) -> Run:
     candles = [c for c in history.minutes if start <= c.start.astimezone(IST).date() <= end]
-    if dep.strategy.backtest_five_second_execution:
-        current_minute = datetime.now(timezone.utc).replace(second=0, microsecond=0)
-        candles = [c for c in candles if c.start < current_minute]
+    current_minute = datetime.now(IST).replace(second=0, microsecond=0)
+    candles = [c for c in candles if c.start.astimezone(IST).date() != current_minute.date()
+               or c.start < current_minute]
     if not candles:
         raise BacktestError(f"No 1-minute history for {symbol} between {start} and {end}")
     sim = Simulation(dep, symbol, timeframe, history.daily, capital, size_pct, history.tick_size, fixed_quantity)
@@ -586,12 +690,11 @@ def _run_sync(dep: Deployment, symbol: str, timeframe: str, history: History, st
     closes: dict[date, tuple[datetime, float]] = {}
     for c in candles:
         closes[c.start.astimezone(IST).date()] = (c.start, c.close)
-    assumptions = dep.strategy.backtest_assumptions(dep.params)
-    if dep.strategy.backtest_five_second_execution:
-        assumptions = (
-            *(assumptions or ()),
-            f"Five-second history covers {len(sim.execution_by_minute):,} of {len(candles):,} loaded minutes.",
-        )
+    assumptions = (
+        *(dep.strategy.backtest_assumptions(dep.params) or ASSUMPTIONS),
+        *EXECUTION_ASSUMPTIONS,
+        f"Five-second history covers {len(sim.execution.by_minute):,} of {len(candles):,} loaded minutes.",
+    )
     return Run(dep.key, symbol, timeframe, capital, size_pct, start, end, len(candles), candles[0].start,
                candles[-1].start, sim.blocked, sim.trades, list(closes.values()),
                sim.fixed_quantity,

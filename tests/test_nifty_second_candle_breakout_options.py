@@ -909,7 +909,7 @@ class ReplayCtx:
         self.entries.append(event)
         self.events.append(event)
 
-    async def exit_at(self, price, at, reason=None):
+    async def exit_at(self, price, at, reason=None, **kwargs):
         self.exits.append((price, at, reason))
         self.events.append(("EXIT", price, at, reason))
         self.position = 0

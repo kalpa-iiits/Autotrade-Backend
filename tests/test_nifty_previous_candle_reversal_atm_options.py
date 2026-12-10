@@ -55,7 +55,10 @@ def candle(at: datetime, open_: float, high: float, low: float, close: float) ->
     return Candle(at, open_, high, low, close)
 
 
-def run_backtest(candles: list[Candle], timeframe: str = "1m") -> Simulation:
+def run_backtest(
+    candles: list[Candle], timeframe: str = "1m", *,
+    execution: tuple[Candle, ...] = (), tick_size: float | None = None,
+) -> Simulation:
     deployment = Deployment(
         key="previous-candle-reversal-atm-test",
         strategy=NiftyPreviousCandleReversalATMOptions,
@@ -63,13 +66,13 @@ def run_backtest(candles: list[Candle], timeframe: str = "1m") -> Simulation:
         timeframe=timeframe,
         params=params(),
         quantity=1,
-        max_order_qty=10,
-        max_position=1,
+        max_order_qty=130,
+        max_position=65,
         max_orders_per_day=1_000,
         backtest_fixed_quantity=1,
     )
-    simulation = Simulation(deployment, SYM, timeframe, daily=[], fixed_quantity=1)
-    asyncio.run(simulation.run(candles))
+    simulation = Simulation(deployment, SYM, timeframe, daily=[], fixed_quantity=1, tick_size=tick_size)
+    asyncio.run(simulation.run(candles, execution))
     return simulation
 
 
@@ -1098,6 +1101,7 @@ def test_live_entry_waits_for_complete_session_anchored_reference(timeframe, ent
 def test_live_five_minute_reversals_use_the_full_prior_bar():
     async def scenario():
         ctx = LiveOptionContext()
+        ctx.quantity = 130
         strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, TIMEFRAMES["5m"])
         start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
         await strategy.on_start()
@@ -1120,21 +1124,54 @@ def test_live_five_minute_reversals_use_the_full_prior_bar():
             minute_start = entry_at + timedelta(minutes=minute)
             await send_tick(strategy, ctx, 25_030, minute_start)
             await send_tick(strategy, ctx, 25_030, minute_start + timedelta(seconds=59))
-        assert ctx.held_symbol.endswith("CE")  # crossing the reference high in a later 1m slice
+        # The opposite crossing is still in the same 5m candle.
+        assert ctx.held_symbol.endswith("PE")
+        assert len(ctx.orders) == 3
 
         third_bar = entry_at + timedelta(minutes=5)
         await send_tick(strategy, ctx, 25_030, third_bar)
-        await send_tick(strategy, ctx, 24_979.55, third_bar + timedelta(seconds=1))
-        assert ctx.held_symbol.endswith("CE")  # 0.05 above the new low minus 0.25
+        assert ctx.held_symbol.endswith("PE")
+        await send_tick(strategy, ctx, 25_030.25, third_bar + timedelta(seconds=1))
+        assert ctx.held_symbol.endswith("CE")
         await send_tick(strategy, ctx, 24_979.50, third_bar + timedelta(seconds=2))
+        assert ctx.held_symbol.endswith("CE")
         await strategy.on_stop()
         return ctx
 
     ctx = asyncio.run(scenario())
     assert [(o["side"], o["symbol"][-2:]) for o in ctx.orders] == [
         ("BUY", "CE"), ("SELL", "CE"), ("BUY", "PE"), ("SELL", "PE"), ("BUY", "CE"),
-        ("SELL", "CE"), ("BUY", "PE"),
     ]
+    assert {o["quantity"] for o in ctx.orders} == {65}
+
+
+def test_live_five_minute_reversal_filling_after_boundary_uses_the_new_candle_cap():
+    async def scenario():
+        ctx = LiveOptionContext(defer_closes=True)
+        strategy = NiftyPreviousCandleReversalATMOptions(params(), ctx, TIMEFRAMES["5m"])
+        start = datetime(2026, 12, 3, 9, 15, tzinfo=IST)
+        await strategy.on_start()
+        for minute in range(10):
+            await send_tick(strategy, ctx, 25_000, start + timedelta(minutes=minute))
+            await send_tick(strategy, ctx, 25_000, start + timedelta(minutes=minute, seconds=59 if minute < 9 else 50))
+        await send_tick(strategy, ctx, 24_999.75, start + timedelta(minutes=9, seconds=58))
+        assert ctx.order_pending and strategy.logical_direction == -1
+
+        next_bar = start + timedelta(minutes=10)
+        await send_tick(strategy, ctx, 25_001, next_bar)
+        assert strategy.logical_direction == -1
+        ctx.position = 0
+        ctx.held_symbol = None
+        ctx.order_pending = False
+        await strategy.on_clock(next_bar + timedelta(seconds=1))
+        assert ctx.held_symbol.endswith("PE")
+        await send_tick(strategy, ctx, 25_001, next_bar + timedelta(seconds=2))
+        assert [(o["side"], o["symbol"][-2:]) for o in ctx.orders] == [
+            ("BUY", "CE"), ("SELL", "CE"), ("BUY", "PE"),
+        ]
+        await strategy.on_stop()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("missing_minute", [0, 4])
@@ -1299,11 +1336,16 @@ def test_backtest_aligned_reference_extremes_and_cutoff_fill(timeframe):
 
     simulation = run_backtest(source, timeframe)
 
-    long, short, final_long = simulation.trades
+    long, short, *later = simulation.trades
     assert (long.direction, long.entry_at, long.entry_price) == (
         "LONG", start + timedelta(minutes=width), 25_000,
     )
     assert long.exit_price == short.entry_price == 24_979.75
+    if timeframe == "5m":
+        assert not later
+        assert (short.direction, short.exit_at, short.exit_price) == ("SHORT", cutoff_quote_at, 25_005)
+        return
+    final_long, = later
     assert (short.direction, short.exit_at, short.exit_price) == (
         "SHORT", start + timedelta(minutes=width + 2), 25_010.25,
     )
@@ -1320,7 +1362,7 @@ def test_backtest_does_not_supply_a_partial_reference_candle():
     assert simulation.trades == []
 
 
-def test_backtest_replays_both_december_10_reversals_inside_one_five_minute_candle():
+def test_backtest_caps_december_10_reversals_and_keeps_five_second_fills():
     market_open = datetime(2026, 12, 10, 9, 15, tzinfo=IST)
     reversal_bar = market_open.replace(hour=11, minute=45)
     count = int((reversal_bar - market_open).total_seconds() // 60)
@@ -1338,13 +1380,30 @@ def test_backtest_replays_both_december_10_reversals_inside_one_five_minute_cand
             (448.55, 450.2, 445.4, 445.4),
         ])
     )
+    next_bar = reversal_bar + timedelta(minutes=5)
+    source.extend(
+        candle(next_bar + timedelta(minutes=i), 450, 451.25, 449.5, 450)
+        for i in range(5)
+    )
+    execution = (
+        candle(reversal_bar + timedelta(seconds=25), 438.7, 439.4, 436.55, 437.4),
+        candle(reversal_bar + timedelta(seconds=30), 437.4, 439.15, 437.4, 439.15),
+        candle(reversal_bar + timedelta(minutes=3, seconds=40), 442, 450, 439.4, 449.75),
+        candle(reversal_bar + timedelta(minutes=3, seconds=45), 449.75, 449.8, 449.75, 449.75),
+        candle(next_bar + timedelta(seconds=10), 450, 451.25, 449.5, 451),
+        candle(next_bar + timedelta(seconds=15), 451.25, 451.25, 450, 450),
+    )
 
-    long, short, final_long = run_backtest(source, "5m").trades
-    assert (long.direction, long.exit_at, long.exit_price) == ("LONG", reversal_bar, 437.30)
-    assert (short.direction, short.entry_at, short.entry_price) == ("SHORT", reversal_bar, 437.30)
-    assert (short.exit_at, short.exit_price) == (reversal_bar + timedelta(minutes=3), 448.30)
+    run = run_backtest(source, "5m", execution=execution, tick_size=0.05)
+    long, short, final_long = run.trades
+    first_reversal = reversal_bar + timedelta(seconds=30)
+    assert run.fixed_quantity == 65 and {trade.quantity for trade in run.trades} == {65}
+    assert (long.direction, long.exit_at, long.exit_price) == ("LONG", first_reversal, 437.35)
+    assert (short.direction, short.entry_at, short.entry_price) == ("SHORT", first_reversal, 437.35)
+    second_reversal = next_bar + timedelta(seconds=15)
+    assert (short.exit_at, short.exit_price) == (second_reversal, 451.30)
     assert (final_long.direction, final_long.entry_at, final_long.entry_price) == (
-        "LONG", reversal_bar + timedelta(minutes=3), 448.30,
+        "LONG", second_reversal, 451.30,
     )
 
 

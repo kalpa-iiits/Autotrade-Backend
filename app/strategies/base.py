@@ -128,11 +128,15 @@ class Strategy(ABC):
     backtest_note: ClassVar[str | None] = None
     backtest_unavailable: ClassVar[str | None] = None
     backtest_realized_drawdown: ClassVar[bool] = False
-    backtest_five_second_execution: ClassVar[bool] = False
 
     @classmethod
     def backtest_assumptions(cls, params: BaseModel) -> tuple[str, ...] | None:
         """Supply report assumptions for a strategy-specific candle replay."""
+        return None
+
+    @classmethod
+    def fixed_quantity_for_timeframe(cls, timeframe: str) -> int | None:
+        """Return the mandatory position size, when this timeframe has one."""
         return None
 
     # False when it can't be sized from capital per trade (e.g. it trades option lots).

@@ -1,5 +1,6 @@
 import asyncio
 from collections import deque
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
@@ -4950,6 +4951,21 @@ def test_option_strategies_take_fixed_quantity_only(deploy):
     assert c.patch(f"/api/strategies/{inst['id']}", json={"fixed_quantity": 130}, headers=AUTH).status_code == 200
     catalog = {d["key"]: d for d in c.get("/api/strategies/catalog", headers=AUTH).json()["strategies"]}
     assert catalog["opt"]["capital_sizing"] is False and catalog["opt"]["backtest_note"]
+
+
+def test_previous_candle_five_minute_quantity_is_fixed_in_the_api(deploy):
+    production = next(
+        value for value in deployments.DEPLOYMENTS
+        if value.key == "nifty-previous-candle-reversal-atm-options"
+    )
+    c = deploy(replace(production, timeframe="5m"))
+    instance = by_key(c, production.key)
+    assert instance["fixed_quantity"] == instance["total_quantity"] == 65
+    url = f"/api/strategies/{instance['id']}"
+    rejected = c.patch(url, json={"fixed_quantity": 130}, headers=AUTH)
+    assert rejected.status_code == 422 and "65 units" in rejected.json()["detail"]
+    allowed = c.patch(url, json={"fixed_quantity": 65}, headers=AUTH)
+    assert allowed.status_code == 200 and allowed.json()["fixed_quantity"] == 65
 
 
 def test_13l_quantity_can_be_edited_from_frontend_api(deploy):

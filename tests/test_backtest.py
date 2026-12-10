@@ -67,6 +67,105 @@ def test_size_comes_from_equity_and_compounds():
     assert broke.trades == [] and broke.blocked > 0
 
 
+def test_new_tick_strategy_uses_shared_five_second_fills_and_execution_sizing():
+    start = datetime(2026, 10, 20, 4, 0, tzinfo=timezone.utc)
+    minute = candles((100, 100, 110), start)
+    entry = minute[1].start
+    exit = minute[2].start
+    fine = (
+        Candle(entry, 100, 100, 100, 100),
+        Candle(entry + timedelta(seconds=5), 101, 101, 101, 101),
+        Candle(exit, 110, 110, 110, 110),
+        Candle(exit + timedelta(seconds=5), 109, 109, 109, 109),
+    )
+    deployment = Deployment(key="new", strategy=EveryBar, symbol=SYM, quantity=1)
+    sim = Simulation(deployment, SYM, "1m", daily=[], capital=1000, tick_size=0.05)
+    asyncio.run(sim.run(minute, fine))
+
+    trade, = sim.trades
+    assert (trade.entry_at, trade.entry_price, trade.quantity) == (fine[1].start, 101.05, 9)
+    assert (trade.exit_at, trade.exit_price) == (fine[3].start, 108.95)
+
+
+def test_tick_reversal_can_close_and_open_on_the_same_five_second_quote():
+    class Flip(EveryBar):
+        async def on_bar(self, bar):
+            if self.ctx.position > 0:
+                await self.ctx.exit()
+                if self.ctx.position == 0:
+                    await self.ctx.sell()
+            else:
+                await self.ctx.buy()
+
+    start = datetime(2026, 10, 20, 4, 0, tzinfo=timezone.utc)
+    minute = candles((100, 101, 102), start)
+    fine = tuple(
+        Candle(at, row.open, row.open, row.open, row.open)
+        for row in minute
+        for at in (row.start, row.start + timedelta(seconds=5))
+    )
+    dep = Deployment(key="flip", strategy=Flip, symbol=SYM, quantity=1)
+    sim = Simulation(dep, SYM, "1m", daily=[], fixed_quantity=1, tick_size=0.05)
+    asyncio.run(sim.run(minute, fine))
+    long, short = sim.trades
+    assert long.direction == "LONG" and short.direction == "SHORT"
+    assert (long.exit_at, long.exit_price) == (short.entry_at, short.entry_price)
+    assert short.entry_at == minute[2].start + timedelta(seconds=5)
+
+
+def test_candle_strategy_uses_shared_crossing_and_resting_limit_fills():
+    class CandleOrders(EveryBar):
+        async def on_backtest_candle(self, candle):
+            if self.ctx.position:
+                await self.ctx.exit_at(104, candle.start, limit=True)
+            else:
+                await self.ctx.buy_at(101, candle.start)
+
+    start = datetime(2026, 10, 20, 4, 0, tzinfo=timezone.utc)
+    next_minute = start + timedelta(minutes=1)
+    minutes = [Candle(start, 100, 103, 100, 103), Candle(next_minute, 103, 105, 103, 105)]
+    fine = (
+        Candle(start, 100, 100, 100, 100),
+        Candle(start + timedelta(seconds=5), 100, 102, 100, 102),
+        Candle(start + timedelta(seconds=10), 103, 103, 103, 103),
+        Candle(next_minute, 103, 103, 103, 103),
+        Candle(next_minute + timedelta(seconds=5), 103, 105, 103, 105),
+    )
+    deployment = Deployment(key="candle", strategy=CandleOrders, symbol=SYM, quantity=1)
+    sim = Simulation(deployment, SYM, "1m", daily=[], fixed_quantity=1, tick_size=0.05)
+    asyncio.run(sim.run(minutes, fine))
+    trade, = sim.trades
+    assert (trade.entry_at, trade.entry_price) == (fine[2].start, 103.05)
+    assert (trade.exit_at, trade.exit_price) == (fine[4].start, 104)
+
+
+def test_candle_reversal_shares_one_execution_quote_between_both_legs():
+    class Reverse(EveryBar):
+        async def on_backtest_candle(self, candle):
+            if self.ctx.position:
+                await self.ctx.exit_at(98, candle.start)
+                await self.ctx.sell_at(98, candle.start)
+            else:
+                await self.ctx.buy_at(candle.open, candle.start, observed=True)
+
+    start = datetime(2026, 10, 20, 4, 0, tzinfo=timezone.utc)
+    at = start + timedelta(minutes=1)
+    minutes = [Candle(start, 100, 100, 100, 100), Candle(at, 100, 100, 96, 96)]
+    fine = (
+        Candle(at, 100, 100, 100, 100),
+        Candle(at + timedelta(seconds=5), 100, 100, 98, 98),
+        Candle(at + timedelta(seconds=10), 97, 97, 97, 97),
+        Candle(at + timedelta(seconds=15), 96, 96, 96, 96),
+    )
+    dep = Deployment(key="reverse", strategy=Reverse, symbol=SYM, quantity=1)
+    sim = Simulation(dep, SYM, "1m", daily=[], fixed_quantity=1, tick_size=0.05)
+    asyncio.run(sim.run(minutes, fine))
+    closing, opening = sim.trades
+    assert (closing.exit_at, closing.exit_price) == (opening.entry_at, opening.entry_price)
+    assert (opening.entry_at, opening.entry_price) == (fine[2].start, 96.95)
+    assert opening.exit_at >= opening.entry_at
+
+
 def test_risk_limits_apply_but_never_block_exits():
     sim = simulate(closes=range(100, 120), max_orders_per_day=3)
     assert len(sim.trades) == 2  # buy, sell, buy (3 orders), then the exit at the end
@@ -156,7 +255,7 @@ def test_intraday_breakout_rounds_stops_to_the_tick_like_pine():
         return sim.trades[0].exit_price
 
     assert exit_price(None) == 976.025  # tick unknown: unrounded
-    assert exit_price(0.05) == 976.0  # long stop rounded down
+    assert exit_price(0.05) == 975.95  # stop rounded to 976.00, then one adverse execution tick
 
 
 def test_tick_stop_rounds_against_the_position():

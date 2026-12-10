@@ -1739,7 +1739,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 for price in path[:traversed]:
                     self.ctx.mark(price, start)
                 self.ctx.mark(outcome.price, start)
-                await self.ctx.exit_at(outcome.price, start, outcome.reason)
+                await self.ctx.exit_at(outcome.price, start, outcome.reason, limit=outcome.reason == "TP")
                 self._last_exit_minute = start
                 self._awaiting_inside = True
                 self._clear_trade()
@@ -1774,6 +1774,6 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self._last_completed_minute = start
 
     async def _exit_backtest_at_cutoff(self, price: float, at: datetime) -> None:
-        await self.ctx.exit_at(price, at, TIME_EXIT_REASON)
+        await self.ctx.exit_at(price, at, TIME_EXIT_REASON, observed=True)
         self._last_exit_minute = at
         self._clear_trade()

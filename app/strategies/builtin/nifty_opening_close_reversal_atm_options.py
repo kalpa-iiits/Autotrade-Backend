@@ -242,9 +242,8 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         path = "open–high–low–close" if params.replay_path == "high_first" else "open–low–high–close"
         return (
             f"Complete NIFTY spot sessions, using the {path} path for each one-minute candle",
-            "Intraminute crosses fill 0.05 points past the reference and armed stops fill at touch. "
-            "Gaps through either fill at the minute open",
-            "The 15:30 exit uses the 15:29 minute close. Gross P&L is before commission, taxes and slippage",
+            "Intraminute signals cross 0.05 points past the reference or touch an armed stop.",
+            "The 15:30 exit is based on the 15:29 minute close.",
             "Drawdown uses realized net P&L after each completed trade, starting at zero each year",
         )
 
