@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from app.accounts.models import BrokerApiUsage
 from app.brokers import Broker, MissingCredentials, OrderError
-from app.brokers.base import OrderListener, TickListener
+from app.brokers.base import OrderListener, StrategyTickListener, TickListener
 from app.core import db
 from app.core.config import Settings
 from app.core.db import utcnow
@@ -78,6 +78,7 @@ class BrokerService:
         self.not_connected_reason = "Broker not started"
         self._order_listeners: list[OrderListener] = []
         self._tick_listeners: list[TickListener] = []
+        self._strategy_tick_listeners: list[StrategyTickListener] = []
         # Each returns symbols someone still needs (ticker clients, running strategies...).
         self._watchers: list[Callable[[], set[str]]] = []
         # client order id -> the placement in progress, so a concurrent retry joins it.
@@ -110,6 +111,9 @@ class BrokerService:
 
     def on_tick(self, listener: TickListener) -> None:
         self._tick_listeners.append(listener)
+
+    def on_strategy_tick(self, listener: StrategyTickListener) -> None:
+        self._strategy_tick_listeners.append(listener)
 
     def add_watcher(self, watcher: Callable[[], set[str]]) -> None:
         self._watchers.append(watcher)
@@ -181,6 +185,13 @@ class BrokerService:
             broker.on_order_update(listener)
         for listener in self._tick_listeners:
             broker.on_tick(listener)
+        for strategy_listener in self._strategy_tick_listeners:
+            if hasattr(broker, "on_strategy_tick"):
+                broker.on_strategy_tick(strategy_listener)
+            else:
+                broker.on_tick(lambda symbol, price, listener=strategy_listener: listener(
+                    symbol, price, utcnow(), monotonic_ns(), None,
+                ))
         if hasattr(broker, "on_reconnect"):
             broker.on_reconnect(self.resync)
         await broker.start()

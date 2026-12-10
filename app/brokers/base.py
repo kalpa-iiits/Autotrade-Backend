@@ -14,6 +14,10 @@ log = logging.getLogger(__name__)
 OrderListener = Callable[[Order], Awaitable[None]]
 # Called on every price tick: (symbol, price).
 TickListener = Callable[[str, float], Awaitable[None]]
+# Strategy listeners can keep the broker's original receipt and trade timestamps.
+StrategyTickListener = Callable[
+    [str, float, datetime, int, int | None], Awaitable[None]
+]
 # Called after a stream reconnected (not on the first connect): updates may have been missed.
 ReconnectListener = Callable[[], Awaitable[None]]
 # Called immediately before one physical broker API request. The callback may durably reserve
@@ -112,6 +116,7 @@ class Broker(ABC):
     def __init__(self) -> None:
         self._order_listeners: list[OrderListener] = []
         self._tick_listeners: list[TickListener] = []
+        self._strategy_tick_listeners: list[StrategyTickListener] = []
         self._reconnect_listeners: list[ReconnectListener] = []
         # Last known state per order id, for brokers that report orders via _record.
         self._orders: dict[str, Order] = {}
@@ -128,6 +133,9 @@ class Broker(ABC):
 
     def on_tick(self, listener: TickListener) -> None:
         self._tick_listeners.append(listener)
+
+    def on_strategy_tick(self, listener: StrategyTickListener) -> None:
+        self._strategy_tick_listeners.append(listener)
 
     def on_reconnect(self, listener: ReconnectListener) -> None:
         self._reconnect_listeners.append(listener)
@@ -271,7 +279,10 @@ class Broker(ABC):
         await self._emit_order(order, wait_for_deferred=wait_for_deferred)
         return order
 
-    async def _emit_tick(self, symbol: str, price: float) -> None:
+    async def _emit_tick(
+        self, symbol: str, price: float, *, received_ns: int | None = None,
+        traded_epoch: int | None = None,
+    ) -> None:
         # A tick without a usable price (Fyers sends "ltp": null, e.g. around reconnects) is
         # dropped here, for every broker: charts and strategies can't do anything with it.
         if isinstance(price, bool) or not isinstance(price, (int, float)) or not price > 0:
@@ -280,6 +291,10 @@ class Broker(ABC):
         # Listeners must be quick (record, enqueue): slow work runs on their own tasks.
         self.ticks_received += 1
         self.last_tick_at = _now()
+        if self._strategy_tick_listeners:
+            observed_ns = monotonic_ns() if received_ns is None else received_ns
+            for strategy_listener in self._strategy_tick_listeners:
+                await strategy_listener(symbol, price, self.last_tick_at, observed_ns, traded_epoch)
         for listener in self._tick_listeners:
             await listener(symbol, price)
 

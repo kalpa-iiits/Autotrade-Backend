@@ -52,7 +52,9 @@ class AccountRuntime:
         s.add_watcher(self.tickers_ws.watched)
         if runner is not None:
             s.add_watcher(lambda: runner.symbols(self.id))
-            s.on_tick(lambda symbol, price: runner.on_tick(self.id, symbol, price))
+            s.on_strategy_tick(lambda symbol, price, at, received_ns, traded_epoch: runner.on_tick(
+                self.id, symbol, price, at=at, received_ns=received_ns, traded_epoch=traded_epoch,
+            ))
 
     def _records_reliable(self) -> bool:
         broker = self.service.broker

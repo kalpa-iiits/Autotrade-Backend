@@ -692,7 +692,11 @@ class FyersBroker(Broker):
         elif "bid_price" in message or "ask_price" in message:
             # An explicitly empty book must not leave an older quote looking current.
             self._live_depth.pop(symbol, None)
-        await self._emit_tick(symbol, message["ltp"])
+        traded_epoch = message.get("last_traded_time")
+        await self._emit_tick(
+            symbol, message["ltp"], received_ns=round(received_at * 1_000_000_000),
+            traded_epoch=traded_epoch if type(traded_epoch) is int and traded_epoch > 0 else None,
+        )
 
     def _on_order_message(self, message) -> None:
         data = message.get("orders") if isinstance(message, dict) else None

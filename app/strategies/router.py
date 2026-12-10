@@ -29,7 +29,7 @@ from app.strategies.backtest import DEFAULT_CAPITAL, DEFAULT_SIZE_PCT, DEPLOYMEN
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import search_future_instruments, search_instruments, search_option_instruments
 from app.strategies.models import StrategyInstance, StrategySignal
-from app.strategies.runner import StrategyError, StrategyRunner, signal_dict, sized_quantity
+from app.strategies.runner import RETRY_NOTE, StrategyError, StrategyRunner, signal_dict, sized_quantity
 
 router = APIRouter(prefix="/strategies", tags=["strategies"])
 log = logging.getLogger(__name__)
@@ -198,12 +198,17 @@ def _instance_dict(row: StrategyInstance, runner: StrategyRunner) -> dict:
                 row.quantity if dep and not dep.strategy.capital_sizing
                 and not dep.strategy.uses_instrument_lot(row.symbol) else 1)
     locked = dep.strategy.fixed_quantity_for_timeframe(row.timeframe) if dep else None
-    total = locked if locked is not None else sized_quantity(row, live.last_price if live else None, lot_size)
+    default_to_lot = bool(dep and dep.strategy.default_instrument_lot)
+    total = locked if locked is not None else sized_quantity(
+        row, live.last_price if live else None, lot_size if live or not default_to_lot else 0,
+        default_to_lot=default_to_lot,
+    )
     size_mode = "fixed" if locked is not None else row.size_mode
     return {
         "id": row.id, "account_id": row.account_id, "deployment_key": row.deployment_key,
         "strategy": row.strategy, "description": dep.strategy.description if dep else None,
         "label": row.label, "symbol": row.symbol, "timeframe": row.timeframe,
+        "active": runner.strategy_active(row),
         "timeframes": list(dep.strategy.timeframes) if dep else [],
         "capital_sizing": dep.strategy.capital_sizing if dep else True,
         "params": row.params, "status": row.status,
@@ -216,8 +221,10 @@ def _instance_dict(row: StrategyInstance, runner: StrategyRunner) -> dict:
         "lots": total // lot_size if total and total % lot_size == 0 else None,
         "total_quantity": total,
         # Units the next entry would trade at the last price (None while it has no price).
-        "sized_quantity": (total
-                           if size_mode != "capital" or (live and live.last_price) else None),
+        "sized_quantity": (
+            None if default_to_lot and not live and row.fixed_quantity is None else
+            total if size_mode != "capital" or (live and live.last_price) else None
+        ),
         "max_position": row.max_position, "max_orders_per_day": row.max_orders_per_day,
         "last_error": row.last_error,
         "position": live.position if live else None,
@@ -247,8 +254,14 @@ def _check_timeframe(runner: StrategyRunner, deployment_key: str, timeframe: str
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e))
 
 
-async def _check_symbol(runner: StrategyRunner, account_id: int, symbol: str) -> str | None:
+async def _check_symbol(
+    runner: StrategyRunner, account_id: int, symbol: str, deployment_key: str,
+) -> str | None:
     """Ask the account's broker whether it knows the symbol. Returns a warning if it can't be checked."""
+    try:
+        runner.deployments[deployment_key].strategy.check_symbol(symbol)
+    except ValueError as e:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
     service = runner.service(account_id)
     if service is None or not service.connected:
         return f"Broker account not connected; could not check {symbol!r}"
@@ -278,6 +291,12 @@ async def list_strategies(request: Request, include_hidden: bool = False, accoun
                           page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
                           strategy_status: Literal["all", "running", "stopped"] = Query("all", alias="status"),
                           user: User = Depends(require_user)):
+    runner = _runner(request)
+    active = (StrategyInstance.status == "running") | (
+        (StrategyInstance.status == "error")
+        & StrategyInstance.deployment_key.in_(runner.reconciliation_active_keys)
+        & func.coalesce(StrategyInstance.last_error, "").endswith(RETRY_NOTE)
+    )
     mine = await store.account_ids(user.id)
     if account_id is not None:
         mine = [account_id] if account_id in mine else []
@@ -286,9 +305,9 @@ async def list_strategies(request: Request, include_hidden: bool = False, accoun
         conditions.append(StrategyInstance.status.not_in(HIDDEN))
     filtered = list(conditions)
     if strategy_status == "running":
-        filtered.append(StrategyInstance.status == "running")
+        filtered.append(active)
     elif strategy_status == "stopped":
-        filtered.append(StrategyInstance.status != "running")
+        filtered.append(~active)
     query = (select(StrategyInstance).where(*filtered)
              .order_by(StrategyInstance.deployment_key, StrategyInstance.id)
              .offset((page - 1) * page_size).limit(page_size))
@@ -296,9 +315,8 @@ async def list_strategies(request: Request, include_hidden: bool = False, accoun
         total = await s.scalar(select(func.count()).select_from(StrategyInstance).where(*filtered)) or 0
         all_count = await s.scalar(select(func.count()).select_from(StrategyInstance).where(*conditions)) or 0
         running_count = await s.scalar(select(func.count()).select_from(StrategyInstance).where(
-            *conditions, StrategyInstance.status == "running")) or 0
+            *conditions, active)) or 0
         rows = list(await s.scalars(query))
-    runner = _runner(request)
     return {
         # What code defines: for the "add an instance" form.
         "deployments": [
@@ -489,7 +507,7 @@ async def add_instance(request: Request, body: InstanceCreate, user: User = Depe
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")
     symbol = body.symbol.strip()
     _check_timeframe(runner, body.deployment_key, body.timeframe)
-    warning = await _check_symbol(runner, body.account_id, symbol)
+    warning = await _check_symbol(runner, body.account_id, symbol, body.deployment_key)
 
     existing = await _conflict(body.account_id, body.deployment_key, symbol, body.timeframe)
     if existing is not None and existing.status != "archived":
@@ -596,7 +614,7 @@ async def update_instance(request: Request, instance_id: int, body: InstanceUpda
     live = runner.running.get(instance_id)
     target_changed = (("symbol" in body.model_fields_set and body.symbol and body.symbol.strip() != row.symbol)
                       or ("timeframe" in body.model_fields_set and body.timeframe != row.timeframe))
-    if live is not None and target_changed:
+    if runner.strategy_active(row) and target_changed:
         raise HTTPException(status.HTTP_409_CONFLICT,
                             "Stop the strategy before changing its symbol or timeframe")
     if row.status in HIDDEN:
@@ -604,18 +622,30 @@ async def update_instance(request: Request, instance_id: int, body: InstanceUpda
     symbol = (body.symbol or row.symbol).strip()
     timeframe = body.timeframe or row.timeframe
     _check_timeframe(runner, row.deployment_key, timeframe)
-    warning = await _check_symbol(runner, row.account_id, symbol) if symbol != row.symbol else None
+    dep = runner.deployments[row.deployment_key]
+    if (
+        dep.strategy.track_primary_entry_fill and symbol != row.symbol
+        and await runner.has_unsettled_execution(row)
+    ):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "Close the current contract's positions and finish its orders before switching contracts",
+        )
+    warning = (
+        await _check_symbol(runner, row.account_id, symbol, row.deployment_key)
+        if symbol != row.symbol else None
+    )
     other = await _conflict(row.account_id, row.deployment_key, symbol, timeframe, exclude_id=instance_id)
     if other is not None:
         raise HTTPException(status.HTTP_409_CONFLICT,
                             f"Instance #{other.id} ({other.status}) already uses {symbol} {timeframe}")
-    dep = runner.deployments.get(row.deployment_key)
     sizing = _sizing(body, row, {"max_order_qty": row.max_order_qty, "max_position": row.max_position},
                      dep, timeframe=timeframe)
+    default_to_lot = bool(dep and dep.strategy.default_instrument_lot)
     lot_size = (live.lot_size if live and live.lot_size > 1 else
-                row.quantity if dep and not dep.strategy.capital_sizing else 1)
+                row.quantity if dep and not dep.strategy.capital_sizing and not default_to_lot else 1)
     if sizing["size_mode"] == "fixed":
-        total = sizing["fixed_quantity"] or row.quantity
+        total = sizing["fixed_quantity"] or (lot_size if default_to_lot else row.quantity)
         if total % lot_size:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 f"Quantity must be a whole number of {lot_size}-unit lots")

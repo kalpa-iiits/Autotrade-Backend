@@ -57,6 +57,7 @@ class Tick:
     at: datetime
     # Local monotonic receipt time for latency measurement. Tests/backtests may omit it.
     received_ns: int | None = None
+    traded_epoch: int | None = None
 
 
 @dataclass(frozen=True)
@@ -142,9 +143,13 @@ class Strategy(ABC):
 
     # False when it can't be sized from capital per trade (e.g. it trades option lots).
     capital_sizing: ClassVar[bool] = True
+    # A blank fixed size can mean one lot of the selected instrument.
+    default_instrument_lot: ClassVar[bool] = False
     # Multi-leg strategies may trade auxiliary symbols without letting those quantities alter
     # the configured instrument's directional position, sizing, or protective stops.
     primary_symbol_only: ClassVar[bool] = False
+    # Retain the entry-order average across reductions and restarts for direct positions.
+    track_primary_entry_fill: ClassVar[bool] = False
     # Independent option legs receive their preselected ticks and may have one order each.
     independent_option_legs: ClassVar[bool] = False
     # Strategies whose execution or hedge legs are options must reconcile every option on the
@@ -155,10 +160,14 @@ class Strategy(ABC):
     # Continue with normal order-level checks when a periodic broker snapshot is unavailable.
     # Startup reconciliation and a periodic audit that finds a mismatch still fail closed.
     trade_without_periodic_snapshot: ClassVar[bool] = False
+    # Keep the worker and exposure intact while a failed broker audit is retried.
+    keep_running_on_reconciliation_error: ClassVar[bool] = False
     # Most strategies resume repricing an open option entry after a process restart. Strategies
     # with cloud-only risk state can disable that: their on_start() must cancel/contain the entry,
     # and the runner must not race that cancellation by making the entry more executable.
     resume_pending_option_entries: ClassVar[bool] = True
+    # A single executable limit attempt avoids chasing a stale option signal.
+    cancel_unfilled_option_entries: ClassVar[bool] = False
     # Opt in only when a strategy deliberately maintains fresh option-chain/stream snapshots.
     # Other option strategies retain the default fresh-depth REST pricing behavior.
     low_latency_option_pricing: ClassVar[bool] = False
@@ -192,6 +201,10 @@ class Strategy(ABC):
     def uses_instrument_lot(cls, symbol: str) -> bool:
         """Whether fixed-size orders use the configured instrument's actual trading lot."""
         return False
+
+    @classmethod
+    def check_symbol(cls, symbol: str) -> None:
+        """Raise ValueError for an instrument the strategy cannot run on."""
 
     def __init__(self, params: BaseModel, ctx: "StrategyContext", bar_seconds: int = 60) -> None:
         self.params = params

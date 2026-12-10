@@ -153,6 +153,95 @@ def test_periodic_reconciliation_stops_strategy_on_broker_mismatch(deploy):
     assert "database 1, broker 2" in got["last_error"]
 
 
+class KeepRunningOnAuditError(Scripted):
+    keep_running_on_reconciliation_error = True
+
+
+@pytest.mark.parametrize("failure", ["flat_snapshot", "unavailable"])
+def test_open_reference_policy_keeps_worker_and_position_in_error(deploy, monkeypatch, failure):
+    c = deploy(dep("keep-active", strategy=KeepRunningOnAuditError))
+    inst = start_strategy(c, "keep-active")
+    SCRIPT.append(("buy",))
+    tick(c)
+    runner = c.app.state.strategy_runner
+    service = c.app.state.accounts.get(1).service
+    service.name = "fyers"
+    running = runner.running[inst["id"]]
+    worker = running.worker
+    orders_before = set(service.broker.orders)
+
+    async def flat_snapshot():
+        return []
+
+    async def unavailable():
+        raise OrderError("Temporary broker snapshot failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service.broker, "get_positions",
+                      flat_snapshot if failure == "flat_snapshot" else unavailable)
+        run(c, runner._reconcile_running)
+        assert runner.running[inst["id"]] is running
+        assert running.worker is worker and not worker.done()
+        assert running.position == service.broker.positions[SYM].quantity == 1
+        state = _status(c, inst["id"])
+        assert state["status"] == "error" and state["active"] is True
+        assert state["last_error"].endswith("(retrying automatically)")
+        active = c.get("/api/strategies?status=running", headers=AUTH).json()["strategies"]
+        assert any(row["id"] == inst["id"] for row in active)
+        SCRIPT.append(("exit", "should remain gated during an audit error"))
+        tick(c)
+        assert running.position == 1 and set(service.broker.orders) == orders_before
+
+    run(c, runner._reconcile_running)
+    assert runner.running[inst["id"]] is running and running.worker is worker
+    assert running.position == 1 and set(service.broker.orders) == orders_before
+    assert _status(c, inst["id"])["status"] == "running"
+    assert _status(c, inst["id"])["last_error"] is None
+
+
+def test_open_reference_policy_retries_startup_mismatch_without_closing(deploy, monkeypatch):
+    c = deploy(dep("keep-active-start", strategy=KeepRunningOnAuditError))
+    inst = start_strategy(c, "keep-active-start")
+    SCRIPT.append(("buy",))
+    tick(c)
+    runner = c.app.state.strategy_runner
+    service = c.app.state.accounts.get(1).service
+    service.name = "fyers"
+    orders_before = set(service.broker.orders)
+    run(c, runner.stop, inst["id"])
+
+    async def flat_snapshot():
+        return []
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service.broker, "get_positions", flat_snapshot)
+        response = c.post(f"/api/strategies/{inst['id']}/start", headers=AUTH)
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "error"
+        assert response.json()["active"] is True
+        assert inst["id"] in runner._retries
+        run(c, runner._recover_stopped_unknown_submissions)
+        assert set(service.broker.orders) == orders_before
+        assert service.broker.positions[SYM].quantity == 1
+
+    run(c, runner._retry_one, inst["id"])
+    assert runner.running[inst["id"]].position == 1
+    assert set(service.broker.orders) == orders_before
+    assert _status(c, inst["id"])["status"] == "running"
+
+
+def test_persisted_legacy_reconciliation_error_is_kept_active(deploy):
+    definition = dep("legacy-keep-active", strategy=KeepRunningOnAuditError)
+    c = deploy(definition)
+    runner = c.app.state.strategy_runner
+    inst = start_strategy(c, definition.key)
+    run(c, runner.stop, inst["id"], "error", "StrategyError: Broker state mismatch; strategy not resumed")
+    run(c, runner.sync, [definition])
+    status = _status(c, inst["id"])
+    assert status["status"] == "error" and status["active"] is True
+    assert status["last_error"].endswith("(retrying automatically)")
+
+
 @pytest.mark.parametrize("endpoint", ["get_orders", "get_positions"])
 def test_missing_periodic_snapshot_allows_trading_until_confirmed_mismatch(deploy, monkeypatch, endpoint):
     class TradeWithoutSnapshot(Scripted):

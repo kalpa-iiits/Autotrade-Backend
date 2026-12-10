@@ -76,24 +76,36 @@ MAX_REPRICE_TELEMETRY = 64
 SUBMISSION_STRATEGY_STATE = "submission_strategy_state"
 
 
-def option_limit_price(price: float, side: Side, buffer_pct: float) -> float:
+def option_limit_price(
+    price: float, side: Side, buffer_pct: float, *, tick: Decimal = OPTION_TICK,
+) -> float:
     """A limit price `buffer_pct` % through `price` (above it to buy, below it to sell), on the
-    0.05 tick, rounded away from the price so it still fills at once."""
+    instrument's tick, rounded away from the price so it remains marketable."""
     step = Decimal(str(buffer_pct)) / 100
     raw = Decimal(str(price)) * (1 + step if side == Side.BUY else 1 - step)
-    ticks = (raw / OPTION_TICK).to_integral_value(ROUND_CEILING if side == Side.BUY else ROUND_FLOOR)
-    return float(max(ticks, 1) * OPTION_TICK)
+    ticks = (raw / tick).to_integral_value(ROUND_CEILING if side == Side.BUY else ROUND_FLOOR)
+    return float(max(ticks, 1) * tick)
 
 
-def option_guard_price(price: float, side: Side) -> float:
+def option_guard_price(price: float, side: Side, *, tick: Decimal = OPTION_TICK) -> float:
     """Round a worst acceptable option-entry price inward to the exchange tick.
 
     A buy ceiling rounds down so it is never exceeded; a sell floor rounds up so the order
     never accepts less than the strategy validated.
     """
-    raw = Decimal(str(price)) / OPTION_TICK
+    raw = Decimal(str(price)) / tick
     rounding = ROUND_FLOOR if side == Side.BUY else ROUND_CEILING
-    return float(max(raw.to_integral_value(rounding), 1) * OPTION_TICK)
+    return float(max(raw.to_integral_value(rounding), 1) * tick)
+
+
+def _option_tick_kwargs(inst: "RunningInstance", symbol: str) -> dict[str, Decimal]:
+    size = inst.tick_size
+    if (
+        symbol == inst.symbol and size is not None and isfinite(size)
+        and size > 0 and size != float(OPTION_TICK)
+    ):
+        return {"tick": Decimal(str(size))}
+    return {}
 
 
 def option_exit_buffer_pct(
@@ -255,6 +267,14 @@ class PeriodicSnapshotUnavailable(BrokerUnavailable):
     """A periodic broker snapshot failed while the account was connected."""
 
 
+class BrokerStateMismatch(StrategyError):
+    """The broker snapshot and the strategy ledger disagree."""
+
+
+class ReconciliationDeferred(BrokerUnavailable):
+    """Keep the deployment armed while startup reconciliation is retried."""
+
+
 class BrokerExitPending(BrokerUnavailable):
     """The broker reports flat; wait for evidence that attributes the closing fills."""
 
@@ -269,6 +289,10 @@ class BrokerExitPending(BrokerUnavailable):
 RETRY_NOTE = " (retrying automatically)"
 RETRY_FIRST_DELAY = 30.0
 RETRY_MAX_DELAY = 300.0
+LEGACY_RECONCILIATION_ERRORS = (
+    "StrategyError: Broker state mismatch",
+    "Could not resume: Broker state mismatch",
+)
 
 
 def _retryable(exc: BaseException) -> bool:
@@ -298,7 +322,9 @@ def signal_dict(s: StrategySignal) -> dict:
     }
 
 
-def sized_quantity(config: StrategyInstance, price: float | None, lot: int = 1) -> int:
+def sized_quantity(
+    config: StrategyInstance, price: float | None, lot: int = 1, *, default_to_lot: bool = False,
+) -> int:
     """Units per trade under the instance's sizing: its fixed quantity (default: the code's),
     or as many whole lots as `capital_per_trade` pays for at `price`. Never above the code's
     max_order_qty / max_position. 0 when capital sizing has no price yet or can't pay for a lot."""
@@ -308,7 +334,7 @@ def sized_quantity(config: StrategyInstance, price: float | None, lot: int = 1) 
         units = int(Decimal(config.capital_per_trade) / Decimal(str(price)))
         units -= units % max(lot, 1)
     else:
-        units = config.fixed_quantity or config.quantity
+        units = config.fixed_quantity or (lot if default_to_lot else config.quantity)
     return max(0, min(units, config.max_order_qty, config.max_position))
 
 
@@ -327,6 +353,15 @@ class StrategyContext:
     @property
     def symbol(self) -> str:
         return self._inst.symbol
+
+    @property
+    def broker_name(self) -> str | None:
+        service = self._runner.service(self._inst.account_id)
+        return service.name if service is not None else None
+
+    @property
+    def reconciliation_error(self) -> str | None:
+        return self._inst.reconciliation_error
 
     @property
     def position(self) -> int:
@@ -387,7 +422,11 @@ class StrategyContext:
     @property
     def quantity(self) -> int:
         """The instance's trade size at the last price (see sized_quantity)."""
-        return sized_quantity(self._inst.config, self._inst.last_price, self._inst.lot_size)
+        inst = self._inst
+        return sized_quantity(
+            inst.config, inst.last_price, inst.lot_size,
+            default_to_lot=bool(inst.strategy and inst.strategy.default_instrument_lot),
+        )
 
     @property
     def lot_size(self) -> int:
@@ -546,21 +585,23 @@ class StrategyContext:
                   symbol: str | None = None,
                   product: Product | None = None,
                   option_price_guard: float | None = None, *,
-                  option_entry_limits: OptionEntryLimits | None = None) -> StrategySignal | None:
+                  option_entry_limits: OptionEntryLimits | None = None,
+                  submit_before: datetime | None = None) -> StrategySignal | None:
         """Buy `symbol` (default: the instance's own symbol, whose ticks it receives)."""
         return await self._runner.request(
             self._inst, Side.BUY, quantity or self._sized(reason), reason, symbol, product,
-            option_price_guard, option_entry_limits=option_entry_limits,
+            option_price_guard, option_entry_limits=option_entry_limits, submit_before=submit_before,
         )
 
     async def sell(self, quantity: int | None = None, reason: str | None = None,
                    symbol: str | None = None,
                    product: Product | None = None,
                    option_price_guard: float | None = None, *,
-                   option_entry_limits: OptionEntryLimits | None = None) -> StrategySignal | None:
+                   option_entry_limits: OptionEntryLimits | None = None,
+                   submit_before: datetime | None = None) -> StrategySignal | None:
         return await self._runner.request(
             self._inst, Side.SELL, quantity or self._sized(reason), reason, symbol, product,
-            option_price_guard, option_entry_limits=option_entry_limits,
+            option_price_guard, option_entry_limits=option_entry_limits, submit_before=submit_before,
         )
 
     async def close_position(
@@ -802,6 +843,8 @@ class RunningInstance:
         self.positions: dict[str, int] = {}
         self.symbol_entry_fills: dict[str, tuple[float, int]] = {}
         self.execution_revision = 0
+        self.reconciliation_error: str | None = None
+        self.published_reconciliation_error: str | None = None
         self.last_price: float | None = None
         self.lot_size = 1  # the instrument's trading lot, for capital sizing
         self.tick_size: float | None = None
@@ -1378,6 +1421,13 @@ class StrategyRunner:
                         # Never resume with different settings (e.g. switched to live) unattended.
                         row.status = "stopped"
                         row.last_error = "Settings changed in code; start it again"
+                    elif (
+                        row.status == "error" and dep.strategy.keep_running_on_reconciliation_error
+                        and (row.last_error or "").startswith(LEGACY_RECONCILIATION_ERRORS)
+                        and not row.last_error.endswith(RETRY_NOTE)
+                    ):
+                        # Older persisted broker mismatches must not enter stopped-order containment.
+                        row.last_error = _with_retry_note(row.last_error)
 
             for row in rows:
                 if row.deployment_key not in self.deployments and row.status not in ("removed", "archived"):
@@ -2593,8 +2643,12 @@ class StrategyRunner:
 
     async def start(self, instance_id: int, *, manual_start: bool = False) -> None:
         async with self._start_locks.setdefault(instance_id, asyncio.Lock()):
-            await self._start(instance_id, manual_start=manual_start)
-        self._retries.pop(instance_id, None)
+            try:
+                await self._start(instance_id, manual_start=manual_start)
+            except ReconciliationDeferred as exc:
+                await self._start_failed(instance_id, exc)
+                return
+            self._retries.pop(instance_id, None)
 
     async def _recover_durable_unknown_submissions(
         self, config: StrategyInstance, service: BrokerService,
@@ -2635,7 +2689,7 @@ class StrategyRunner:
         by_client_id = {order.client_order_id: order for order in orders if order.client_order_id}
         missing = [client_id for _, client_id in unresolved if client_id not in by_client_id]
         if missing:
-            raise StrategyError(
+            raise BrokerStateMismatch(
                 "Previous order submission outcome is still unknown; refusing to resend "
                 f"client ids {sorted(missing)}"
             )
@@ -2663,15 +2717,6 @@ class StrategyRunner:
             return
         if instance_id in self._stopping:
             raise StrategyError("Strategy is still stopping; wait for it to finish")
-        unresolved = [
-            client_id for (_, client_id), pending in self._pending_submissions.items()
-            if pending.instance_id == instance_id
-        ]
-        if unresolved:
-            raise StrategyError(
-                "Cannot restart while a previous order submission is still being reconciled "
-                f"(client ids {sorted(unresolved)})"
-            )
         async with db.session() as s:
             config = await s.get(StrategyInstance, instance_id)
         if config is None:
@@ -2687,35 +2732,19 @@ class StrategyRunner:
             raise StrategyError(str(e))
         service = self.service(config.account_id)
         if service is None:
+            if dep.strategy.keep_running_on_reconciliation_error:
+                raise ReconciliationDeferred("Broker account is unavailable for reconciliation")
             raise StrategyError("Its broker account is not available (deleted?)")
         broker_name = dep.strategy.required_execution_broker
         if broker_name is not None and service.name != broker_name:
             raise StrategyError(f"This strategy requires a live {broker_name.upper()} account")
-        await self._recover_durable_unknown_submissions(config, service)
-
-        # Paper positions intentionally live only in this process. Real accounts must prove
-        # that the database execution state still matches the broker before strategy-local
-        # checkpoints (stop, direction, etc.) are trusted.
-        if service.name != "paper":
-            if not service.connected:
-                raise BrokerUnavailable(f"Broker not connected: {service.not_connected_reason}")
-            await service.resync()
-            if service.last_resync_error:
-                raise BrokerUnavailable(f"Broker order reconciliation failed: {service.last_resync_error}")
-            if not service.records_reliable():
-                raise BrokerUnavailable("Trade ledger has unsaved broker updates")
-            try:
-                external_longs = await self._reconcile_broker_state(config, service)
-            except BrokerExitPending as mismatch:
-                async with AsyncExitStack() as locks:
-                    for symbol in sorted(mismatch.quantities):
-                        await locks.enter_async_context(self._symbol_submission_locks.setdefault(
-                            (config.account_id, symbol), asyncio.Lock(),
-                        ))
-                    external_longs = await self._reconcile_broker_state(
-                        config, service, exit_recovery_symbols=mismatch.quantities.keys(),
-                    )
-            self._external_nifty_longs[instance_id] = external_longs
+        keep_active = dep.strategy.keep_running_on_reconciliation_error
+        try:
+            await self._reconcile_startup(config, service, attribute_exits=not keep_active)
+        except Exception as exc:
+            if keep_active:
+                raise ReconciliationDeferred(str(exc)) from exc
+            raise
 
         inst = RunningInstance(config, self.settings.strategy_queue_size)
         if service.broker is not None:
@@ -2731,6 +2760,17 @@ class StrategyRunner:
          auxiliary_recovery_order_ids) = await self._load_position(
             config, primary_symbol_only=dep.strategy.primary_symbol_only,
         )
+        if dep.strategy.track_primary_entry_fill and inst.entry_order_id:
+            async with db.session() as s:
+                entry_average = await s.scalar(
+                    select(OrderRecord.filled_price).where(
+                        OrderRecord.account_id == config.account_id,
+                        OrderRecord.id == inst.entry_order_id,
+                        OrderRecord.symbol == inst.symbol,
+                    )
+                )
+            if entry_average is not None:
+                inst.symbol_entry_fills[inst.symbol] = (float(entry_average), monotonic_ns())
         inst.orders_today = await self._orders_today(instance_id)
         if inst.position or inst.pending_order_ids:
             inst.held_symbol = await self._held_symbol(config)
@@ -2798,6 +2838,43 @@ class StrategyRunner:
                 # Stays running; the broker re-subscribes watched symbols when it (re)connects.
                 log.warning("Strategy %s: could not subscribe %s: %s", instance_id, watched, e)
 
+    async def _reconcile_startup(
+        self, config: StrategyInstance, service: BrokerService, *, attribute_exits: bool,
+    ) -> None:
+        unresolved = [
+            client_id for (_, client_id), pending in self._pending_submissions.items()
+            if pending.instance_id == config.id
+        ]
+        if unresolved:
+            raise BrokerStateMismatch(
+                "Cannot restart while a previous order submission is still being reconciled "
+                f"(client ids {sorted(unresolved)})"
+            )
+        await self._recover_durable_unknown_submissions(config, service)
+        if service.name == "paper":
+            return
+        if not service.connected:
+            raise BrokerUnavailable(f"Broker not connected: {service.not_connected_reason}")
+        await service.resync()
+        if service.last_resync_error:
+            raise BrokerUnavailable(f"Broker order reconciliation failed: {service.last_resync_error}")
+        if not service.records_reliable():
+            raise BrokerUnavailable("Trade ledger has unsaved broker updates")
+        try:
+            external_longs = await self._reconcile_broker_state(config, service)
+        except BrokerExitPending as mismatch:
+            if not attribute_exits:
+                raise
+            async with AsyncExitStack() as locks:
+                for symbol in sorted(mismatch.quantities):
+                    await locks.enter_async_context(self._symbol_submission_locks.setdefault(
+                        (config.account_id, symbol), asyncio.Lock(),
+                    ))
+                external_longs = await self._reconcile_broker_state(
+                    config, service, exit_recovery_symbols=mismatch.quantities.keys(),
+                )
+        self._external_nifty_longs[config.id] = external_longs
+
     async def stop(self, instance_id: int, status: str = "stopped", error: str | None = None) -> None:
         if status == "stopped":
             async with self._start_locks.setdefault(instance_id, asyncio.Lock()):
@@ -2820,6 +2897,8 @@ class StrategyRunner:
         try:
             if inst is not None:
                 await self._end_worker(inst)
+                if status == "stopped":
+                    inst.reconciliation_error = None
                 if inst.strategy is not None:
                     try:
                         await inst.strategy.on_stop()
@@ -2847,9 +2926,33 @@ class StrategyRunner:
     async def stop_all(self, account_ids: set[int] | None = None) -> list[int]:
         """Kill switch: stop every running instance (of these accounts only, if given)."""
         ids = [i for i, inst in self.running.items() if account_ids is None or inst.account_id in account_ids]
+        if self._retries and self.reconciliation_active_keys:
+            async with db.session() as s:
+                waiting = list(await s.scalars(
+                    select(StrategyInstance.id).where(
+                        StrategyInstance.id.in_(self._retries),
+                        StrategyInstance.deployment_key.in_(self.reconciliation_active_keys),
+                        *([StrategyInstance.account_id.in_(account_ids)] if account_ids is not None else []),
+                    )
+                ))
+            ids.extend(i for i in waiting if i not in ids and (i in self.running or i in self._retries))
         for instance_id in ids:
             await self.stop(instance_id)
         return ids
+
+    @property
+    def reconciliation_active_keys(self) -> set[str]:
+        return {
+            key for key, dep in self.deployments.items()
+            if dep.strategy.keep_running_on_reconciliation_error
+        }
+
+    def strategy_active(self, row: StrategyInstance) -> bool:
+        return row.id in self.running or row.status == "running" or (
+            row.status == "error"
+            and (row.last_error or "").endswith(RETRY_NOTE)
+            and row.deployment_key in self.reconciliation_active_keys
+        )
 
     async def quiesce(self) -> None:
         """Stop strategy producers while retaining attribution for final broker callbacks."""
@@ -3103,6 +3206,7 @@ class StrategyRunner:
             acquired: list[asyncio.Lock] = []
             reconciled: dict[int, dict[str, int]] = {}
             instance_failures: dict[int, StrategyError] = {}
+            errors: dict[int, str | None] = {}
             live_audit = {
                 inst: inst.execution_revision for inst in instances
                 if inst.strategy.reconcile_external_nifty_longs or inst.strategy.independent_option_legs
@@ -3134,7 +3238,14 @@ class StrategyRunner:
                 for inst in instances:
                     if self.running.get(inst.id) is inst:
                         try:
-                            reconciled[inst.id] = await self._reconcile_broker_state(inst.config, service, snapshot)
+                            if inst.strategy.keep_running_on_reconciliation_error:
+                                reconciled[inst.id] = await self._reconcile_broker_state(
+                                    inst.config, service, snapshot, running=inst,
+                                )
+                            else:
+                                reconciled[inst.id] = await self._reconcile_broker_state(
+                                    inst.config, service, snapshot,
+                                )
                         except StrategyError as exc:
                             instance_failures[inst.id] = exc
             except Exception as exc:
@@ -3145,18 +3256,38 @@ class StrategyRunner:
                     and service is not None and service.connected and service.records_reliable()
                 )
             finally:
+                audit_overlapped = any(
+                    inst.lock.locked() or inst.execution_revision != revision
+                    for inst, revision in live_audit.items()
+                )
+                if not audit_overlapped:
+                    for inst in instances:
+                        if self.running.get(inst.id) is not inst:
+                            continue
+                        instance_failure = instance_failures.get(inst.id)
+                        error = failure or (
+                            f"{type(instance_failure).__name__}: {instance_failure}"
+                            if instance_failure is not None else None
+                        )
+                        errors[inst.id] = error
+                        if inst.strategy.keep_running_on_reconciliation_error and (
+                            error is not None or inst.id in reconciled
+                        ):
+                            # Set the order gate before releasing this instance's order lock.
+                            inst.reconciliation_error = error
                 for lock in reversed(acquired):
                     lock.release()
 
-            if any(inst.lock.locked() or inst.execution_revision != revision
-                   for inst, revision in live_audit.items()):
+            if audit_overlapped:
                 continue
             if failure is None:
                 self._external_nifty_longs.update(reconciled)
             for inst in instances:
                 instance_failure = instance_failures.get(inst.id)
-                error = failure or (f"{type(instance_failure).__name__}: {instance_failure}"
-                                    if instance_failure is not None else None)
+                error = errors.get(inst.id)
+                if inst.strategy.keep_running_on_reconciliation_error:
+                    await self._publish_reconciliation_status(inst)
+                    continue
                 if error is None or self.running.get(inst.id) is not inst:
                     continue
                 if snapshot_unavailable and inst.strategy.trade_without_periodic_snapshot:
@@ -3169,6 +3300,18 @@ class StrategyRunner:
                     await self.stop(inst.id, "error", _with_retry_note(error) if should_retry else error)
                     if should_retry:
                         self._schedule_retry(inst.id)
+
+    async def _publish_reconciliation_status(self, inst: RunningInstance) -> None:
+        async with self._start_locks.setdefault(inst.id, asyncio.Lock()):
+            error = inst.reconciliation_error
+            if self.running.get(inst.id) is not inst or error == inst.published_reconciliation_error:
+                return
+            await self._set_status(
+                inst.id, "error" if error else "running", _with_retry_note(error) if error else None,
+            )
+            inst.published_reconciliation_error = error
+            if error is None:
+                inst.enqueue(Clock(utcnow()))
 
     # ---------- retrying instances stopped by a temporary broker problem ----------
 
@@ -3336,8 +3479,12 @@ class StrategyRunner:
 
     # ---------- broker events ----------
 
-    async def on_tick(self, account_id: int, symbol: str, price: float) -> None:
-        received_ns = monotonic_ns()
+    async def on_tick(
+        self, account_id: int, symbol: str, price: float, *, at: datetime | None = None,
+        received_ns: int | None = None, traded_epoch: int | None = None,
+    ) -> None:
+        if received_ns is None:
+            received_ns = monotonic_ns()
         self._stream_prices[(account_id, symbol)] = (received_ns / 1_000_000_000, float(price))
         tick = None
         for inst in list(self.running.values()):
@@ -3348,7 +3495,10 @@ class StrategyRunner:
                 )
             ):
                 continue
-            tick = tick or Tick(symbol=symbol, price=price, at=utcnow(), received_ns=received_ns)
+            tick = tick or Tick(
+                symbol=symbol, price=price, at=at or utcnow(),
+                received_ns=received_ns, traded_epoch=traded_epoch,
+            )
             inst.enqueue(tick)
 
     async def on_order(self, account_id: int, order: Order) -> None:
@@ -3499,7 +3649,10 @@ class StrategyRunner:
                 inst.positions[order.symbol] = updated
             else:
                 inst.positions.pop(order.symbol, None)
-            if inst.strategy is not None and inst.strategy.independent_option_legs:
+            if inst.strategy is not None and (
+                inst.strategy.independent_option_legs
+                or (inst.strategy.track_primary_entry_fill and order.symbol == inst.symbol)
+            ):
                 if not updated:
                     inst.symbol_entry_fills.pop(order.symbol, None)
                 elif abs(updated) > abs(symbol_position) and order.filled_price is not None:
@@ -3861,6 +4014,8 @@ class StrategyRunner:
         containment_parent_order_id: str | None = None,
     ) -> str | None:
         """The reason a trade is blocked, or None if it may go ahead."""
+        if inst.reconciliation_error:
+            return "Broker reconciliation is pending; strategy orders are paused"
         cfg = inst.config
         service = self.service(inst.account_id)
         if service is None:
@@ -3962,6 +4117,7 @@ class StrategyRunner:
                       containment_parent_client_order_id: str | None = None,
                       *, option_entry_limits: OptionEntryLimits | None = None,
                       reduce_only: bool = False,
+                      submit_before: datetime | None = None,
                       ) -> StrategySignal | None:
         """Place an order on `symbol` (default the configured instrument) and record it.
 
@@ -4016,6 +4172,7 @@ class StrategyRunner:
                         inst, side, quantity, signal, product, option_price_guard,
                         force_closing=force_closing, closing=closing,
                         option_entry_limits=option_entry_limits, reduce_only=reduce_only,
+                        submit_before=submit_before,
                     )
                 if symbol != inst.symbol and side == Side.BUY and signal.outcome == "placed":
                     inst.held_symbol = symbol
@@ -4243,6 +4400,7 @@ class StrategyRunner:
 
     def _cached_option_book_price(
         self, account_id: int, symbol: str, side: Side, buffer_pct: float,
+        *, tick: Decimal = OPTION_TICK,
     ) -> OptionPrice | None:
         """Return a very recent broker-observed bid/ask without another REST request."""
         now = monotonic()
@@ -4254,7 +4412,7 @@ class StrategyRunner:
             if 0 <= age <= OPTION_CHAIN_BOOK_MAX_AGE and best > 0:
                 book_name = "ask" if side == Side.BUY else "bid"
                 return OptionPrice(
-                    limit_price=option_limit_price(best, side, buffer_pct),
+                    limit_price=option_limit_price(best, side, buffer_pct, tick=tick),
                     basis=f"option-chain {book_name} {best:g}; {age * 1000:.0f}ms old",
                     source="option_chain", buffer_pct=buffer_pct,
                     bid=bid or None, ask=ask or None, age_ms=age * 1000,
@@ -4262,7 +4420,7 @@ class StrategyRunner:
         return None
 
     def _cached_option_stream_price(
-        self, account_id: int, symbol: str, side: Side,
+        self, account_id: int, symbol: str, side: Side, *, tick: Decimal = OPTION_TICK,
     ) -> OptionPrice | None:
         """Return a very recent streamed LTP only as a missing-book fallback."""
         now = monotonic()
@@ -4273,7 +4431,7 @@ class StrategyRunner:
             if 0 <= age <= OPTION_STREAM_PRICE_MAX_AGE and last > 0:
                 return OptionPrice(
                     limit_price=option_limit_price(
-                        last, side, self.settings.option_ltp_buffer_pct,
+                        last, side, self.settings.option_ltp_buffer_pct, tick=tick,
                     ),
                     basis=f"stream last {last:g}; {age * 1000:.0f}ms old",
                     source="stream_ltp", buffer_pct=self.settings.option_ltp_buffer_pct,
@@ -4387,6 +4545,7 @@ class StrategyRunner:
         *, max_book_age_ms: float | None = None,
         stream_only: bool = False,
         at_best: bool = False,
+        tick: Decimal = OPTION_TICK,
     ) -> OptionPrice | None:
         """Option limit from best ask for a buy or best bid for a sell.
 
@@ -4408,8 +4567,8 @@ class StrategyRunner:
                 return None
             book_name = "ask" if side == Side.BUY else "bid"
             return OptionPrice(
-                limit_price=(option_guard_price(best, side) if at_best else
-                             option_limit_price(best, side, buffer_pct)),
+                limit_price=(option_guard_price(best, side, tick=tick) if at_best else
+                             option_limit_price(best, side, buffer_pct, tick=tick)),
                 basis=f"stream {book_name} {best:g}",
                 source=streamed_depth.source or "stream", buffer_pct=buffer_pct,
                 bid=streamed_depth.bid or None, ask=streamed_depth.ask or None,
@@ -4423,7 +4582,7 @@ class StrategyRunner:
             if best:
                 book_name = "ask" if side == Side.BUY else "bid"
                 return OptionPrice(
-                    limit_price=option_limit_price(best, side, buffer_pct),
+                    limit_price=option_limit_price(best, side, buffer_pct, tick=tick),
                     basis=f"stream {book_name} {best:g}",
                     source=streamed_depth.source or "stream", buffer_pct=buffer_pct,
                     bid=streamed_depth.bid or None, ask=streamed_depth.ask or None,
@@ -4432,7 +4591,7 @@ class StrategyRunner:
                     ask_quantity=streamed_depth.ask_quantity,
                 )
             if cached := self._cached_option_book_price(
-                account_id, symbol, side, buffer_pct,
+                account_id, symbol, side, buffer_pct, tick=tick,
             ):
                 if max_book_age_ms is None or cached.age_ms <= max_book_age_ms:
                     return cached
@@ -4457,20 +4616,20 @@ class StrategyRunner:
                 if closing else buffer_pct
             )
             return OptionPrice(
-                limit_price=option_limit_price(best, side, effective_buffer),
+                limit_price=option_limit_price(best, side, effective_buffer, tick=tick),
                 basis=basis,
                 source=depth.source or "depth", buffer_pct=effective_buffer,
                 bid=depth.bid or None, ask=depth.ask or None, age_ms=depth.age_ms,
                 bid_quantity=depth.bid_quantity, ask_quantity=depth.ask_quantity,
             )
         if use_cache:
-            if streamed := self._cached_option_stream_price(account_id, symbol, side):
+            if streamed := self._cached_option_stream_price(account_id, symbol, side, tick=tick):
                 return streamed
         last = await self._quote(account_id, symbol)
         if last:
             return OptionPrice(
                 limit_price=option_limit_price(
-                    last, side, self.settings.option_ltp_buffer_pct,
+                    last, side, self.settings.option_ltp_buffer_pct, tick=tick,
                 ),
                 basis=f"last {last:g}; no depth",
                 source="rest_ltp", buffer_pct=self.settings.option_ltp_buffer_pct,
@@ -4666,7 +4825,8 @@ class StrategyRunner:
                      force_closing: bool = False,
                      closing: bool | None = None, *,
                      option_entry_limits: OptionEntryLimits | None = None,
-                     reduce_only: bool = False) -> None:
+                     reduce_only: bool = False,
+                     submit_before: datetime | None = None) -> None:
         service = self.service(inst.account_id)
         signal.broker = service.name
         order_type, limit_price = OrderType.MARKET, None
@@ -4681,6 +4841,10 @@ class StrategyRunner:
         option = bool(OPTION_SYMBOL.search(signal.symbol))
         limits = option_entry_limits if option and not closing else None
         deadline_ns = limits.dispatch_before_ns if limits is not None else None
+        if limits is not None:
+            submit_before = limits.submit_before if submit_before is None else min(
+                submit_before, limits.submit_before,
+            )
         if limits is not None and utcnow() >= limits.submit_before:
             signal.outcome, signal.message = "blocked", "Option entry cutoff reached"
             return
@@ -4691,6 +4855,7 @@ class StrategyRunner:
         dispatch_target_ms = inst.strategy.broker_dispatch_target_ms if inst.strategy else None
         quote_observed_ns = None
         if option:
+            tick_kwargs = _option_tick_kwargs(inst, signal.symbol)
             self._mark_execution_stage(inst, "pricing_started")
             priced = None
             if best_age_ms is not None:
@@ -4698,7 +4863,7 @@ class StrategyRunner:
                 quote_read_ns = monotonic_ns()
                 priced = await self._option_price(
                     inst.account_id, signal.symbol, side, 0,
-                    stream_only=True, max_book_age_ms=max_age_ms, at_best=True,
+                    stream_only=True, max_book_age_ms=max_age_ms, at_best=True, **tick_kwargs,
                 )
                 if priced is not None and self._fresh_option_bbo(priced, max_age_ms):
                     quote_observed_ns = quote_read_ns - int(priced.age_ms * 1_000_000)
@@ -4721,6 +4886,7 @@ class StrategyRunner:
                     closing=closing,
                     max_book_age_ms=limits.max_quote_age_ms if limits is not None else None,
                     stream_only=bool(limits is not None and limits.stream_only),
+                    **tick_kwargs,
                 )
             if priced is not None:
                 if limits is not None and not (
@@ -4741,7 +4907,7 @@ class StrategyRunner:
                 order_type = OrderType.LIMIT
                 limit_price, basis = priced.limit_price, priced.basis
                 if option_price_guard is not None and not closing:
-                    guard = option_guard_price(option_price_guard, side)
+                    guard = option_guard_price(option_price_guard, side, **tick_kwargs)
                     limit_price = (min(limit_price, guard) if side == Side.BUY
                                    else max(limit_price, guard))
                     basis += f"; protected at {guard:g}"
@@ -4961,6 +5127,8 @@ class StrategyRunner:
             )
 
         def mark_dispatch(at_ns: int) -> None:
+            if inst.reconciliation_error:
+                raise OrderError("Broker reconciliation is pending; strategy orders are paused")
             if reduce_only and not self._is_closing_order(inst, signal.symbol, side, quantity):
                 raise OrderError("Position changed before recovery close dispatch")
             trace = inst.execution_trace
@@ -4984,10 +5152,11 @@ class StrategyRunner:
                 ),
                 priority=closing,
                 on_prepared=remember_prepared,
-                submit_before=limits.submit_before if limits is not None else None,
+                submit_before=submit_before,
                 dispatch_before_ns=deadline_ns,
                 on_dispatch=mark_dispatch if (
                     reduce_only or best_age_ms is not None or dispatch_target_ms is not None
+                    or (inst.strategy is not None and inst.strategy.keep_running_on_reconciliation_error)
                 ) else None,
                 dispatch_first=dispatch_first,
                 on_cancelled_result=retain_cancelled_result,
@@ -5143,10 +5312,11 @@ class StrategyRunner:
         option_entry_max_chase_pct past `first_limit`. While it's open the instance can't place
         another order. Ends when the order is done or the instance stops."""
         cfg = self.settings
+        tick_kwargs = _option_tick_kwargs(inst, symbol)
         sign = 1 if side == Side.BUY else -1  # "further" = higher to buy, lower to sell
         cap = first_limit * (1 + sign * cfg.option_entry_max_chase_pct / 100)
         if option_price_guard is not None and not closing:
-            guard = option_guard_price(option_price_guard, side)
+            guard = option_guard_price(option_price_guard, side, **tick_kwargs)
             cap = min(cap, guard) if side == Side.BUY else max(cap, guard)
         interval = (
             cfg.option_exit_reprice_interval if closing else cfg.option_reprice_interval
@@ -5169,9 +5339,16 @@ class StrategyRunner:
                 ):
                     return
                 continue
-            if not closing and inst.strategy and inst.strategy.best_option_quote_age_ms is not None:
+            if self.running.get(inst.id) is inst and inst.reconciliation_error:
+                continue
+            if not closing and inst.strategy and (
+                inst.strategy.best_option_quote_age_ms is not None
+                or inst.strategy.cancel_unfilled_option_entries
+            ):
                 # Leave the original price protection intact if the top of book moved.
-                if await self._cancel_unfilled(inst, order_id, "best-BBO entry did not fill"):
+                reason = ("best-BBO entry did not fill" if inst.strategy.best_option_quote_age_ms is not None
+                          else "initial option entry did not fill")
+                if await self._cancel_unfilled(inst, order_id, reason):
                     return
                 continue
             service = self.service(inst.account_id)
@@ -5184,7 +5361,10 @@ class StrategyRunner:
                 priced = await self._option_price(
                     inst.account_id, symbol, side, buffer_pct=buffer_pct,
                     use_cache=True, prefer_depth=True, closing=closing,
+                    **tick_kwargs,
                 )
+                if self.running.get(inst.id) is inst and inst.reconciliation_error:
+                    continue
                 target = priced.limit_price if priced else None
                 if not closing:
                     if target is not None and option_price_guard is not None:
@@ -5324,7 +5504,8 @@ class StrategyRunner:
                     or not OPTION_SYMBOL.search(row.symbol) or row.limit_price is None):
                 continue
             side = Side(row.side)
-            closing = self._is_closing_order(inst, row.symbol, side, row.quantity)
+            remaining = row.quantity - (row.filled_quantity or 0)
+            closing = self._is_closing_order(inst, row.symbol, side, remaining)
             self._order_closing[(inst.account_id, row.id)] = closing
             if not closing and not inst.strategy.resume_pending_option_entries:
                 log.warning(
@@ -5724,7 +5905,7 @@ class StrategyRunner:
         if unmatched_open:
             mismatches.append(f"unmatched broker open orders: {unmatched_open}")
         if mismatches:
-            message = "Broker state mismatch; strategy not resumed (" + "; ".join(mismatches) + ")"
+            message = "Broker state mismatch (" + "; ".join(mismatches) + ")"
             if len(mismatches) == len(position_mismatches):
                 recoverable = self._flat_exit_quantities(
                     config, position_mismatches, {p.symbol for p in positions if p.quantity},
@@ -5738,7 +5919,7 @@ class StrategyRunner:
                     ):
                         return await self._reconcile_broker_state(config, service, (positions, orders))
                     raise BrokerExitPending(message, recoverable)
-            raise StrategyError(message)
+            raise BrokerStateMismatch(message)
         return external_longs
 
     def _flat_exit_quantities(
@@ -5935,8 +6116,9 @@ class StrategyRunner:
                 return
             row.status, row.last_error = status, error
             account_id = row.account_id
+            active = self.strategy_active(row)
         await self.accounts.publish(account_id, {"type": "strategy_status", "instance_id": instance_id,
-                                                 "status": status, "error": error})
+                                                 "status": status, "error": error, "active": active})
 
     async def _held_symbol(self, config: StrategyInstance) -> str | None:
         """After a restart: the other instrument its latest accepted buy was for, if any."""
@@ -6052,8 +6234,18 @@ class StrategyRunner:
                 return recovery
         return None
 
+    async def has_unsettled_execution(self, config: StrategyInstance) -> bool:
+        """A stopped direct-contract strategy still owns its open orders and positions."""
+        if config.id in self._stopping or any(
+            pending.instance_id == config.id for pending in self._pending_submissions.values()
+        ):
+            return True
+        _, positions, _, pending, *_ = await self._load_position(config, register_open_orders=False)
+        return bool(positions or pending)
+
     async def _load_position(
-        self, config: StrategyInstance, primary_symbol_only: bool = False,
+        self, config: StrategyInstance, primary_symbol_only: bool = False, *,
+        register_open_orders: bool = True,
     ) -> tuple[
         int,
         dict[str, int],
@@ -6111,8 +6303,9 @@ class StrategyRunner:
             if qty and fill_price is not None and (not primary_symbol_only or symbol == config.symbol):
                 last_fill = float(fill_price)
             if status not in {s.value for s in TERMINAL}:
-                self._order_owner[(config.account_id, order_id)] = config.id
-                self._order_symbols[(config.account_id, order_id)] = symbol
+                if register_open_orders:
+                    self._order_owner[(config.account_id, order_id)] = config.id
+                    self._order_symbols[(config.account_id, order_id)] = symbol
                 pending.add(order_id)
         positions = {symbol: quantity for symbol, quantity in positions.items() if quantity}
         return (

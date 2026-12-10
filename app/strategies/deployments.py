@@ -22,6 +22,7 @@ from app.strategies.builtin.nifty_adaptive_premium_reset_13l import (
     NiftyAdaptivePremiumReset13LStrategy,
 )
 from app.strategies.builtin.nifty_immediate_100_reversal_atm_options import NiftyImmediate100ReversalATMOptions
+from app.strategies.builtin.nifty_open_reference_futures import NiftyOpenReferenceFutures
 from app.strategies.builtin.nifty_opening_close_reversal_atm_options import (
     NIFTY_SPOT,
     NiftyOpeningCloseReversalATMOptions,
@@ -60,6 +61,15 @@ NIFTY_SECOND_CANDLE_BREAKOUT = Deployment(
 
 
 DEPLOYMENTS: list[Deployment] = [
+    Deployment(
+        key="nifty-open-reference-futures-1pt",
+        label="09:15 Opening Reference · Futures and Options · SL 1 · TP 632",
+        strategy=NiftyOpenReferenceFutures,
+        quantity=65,
+        max_order_qty=1_800,
+        max_position=1_800,
+        max_orders_per_day=100_000,
+    ),
     Deployment(
         key="nifty-1100-ce-pe-breakout",
         label="NIFTY 11:00 CE/PE Breakout",
