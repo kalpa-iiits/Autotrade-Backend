@@ -20,13 +20,14 @@ SESSION_CLOSE = time(15, 30)
 TRAILING_STOP_STAGES = ((20, 0), (80, 50))
 ONE_MINUTE = timedelta(minutes=1)
 SPOT_TICK = 0.05
+OPENING_CLOSE_OFFSETS = (0.0, 3.0)
 ReplayPath = Literal["high_first", "low_first"]
 
 
-def opening_close_cross_prices(reference: float, offset: float) -> tuple[float, float]:
-    if not offset:
-        return reference, reference
-    return round(reference - offset, 2), round(reference + offset, 2)
+def opening_close_cross_prices(reference: float, offsets: tuple[float, float]) -> tuple[float, float]:
+    lower, upper = offsets
+    return (round(reference + lower, 2) if lower else reference,
+            round(reference + upper, 2) if upper else reference)
 
 
 def opening_close_side(price: float, cross_prices: tuple[float, float]) -> int:
@@ -73,7 +74,7 @@ class OpeningCloseReversalReplay:
         self, ctx: "BacktestContext", replay_path: ReplayPath = "high_first",
         *, trailing_stop_stages: tuple[tuple[int, int], ...] = TRAILING_STOP_STAGES,
         reference_ready: time = REFERENCE_READY,
-        cross_offset: float = 0.0,
+        cross_offsets: tuple[float, float] = OPENING_CLOSE_OFFSETS,
         require_opening_sequence: bool = True,
     ) -> None:
         if replay_path not in ("high_first", "low_first"):
@@ -82,7 +83,7 @@ class OpeningCloseReversalReplay:
         self._high_first = replay_path == "high_first"
         self._trailing_stop_stages = trailing_stop_stages
         self._reference_ready = reference_ready
-        self._cross_offset = cross_offset
+        self._cross_offsets = cross_offsets
         self._require_opening_sequence = require_opening_sequence
         self._next_opening_minute: datetime | None = None
         self._session_close: datetime | None = None
@@ -106,11 +107,11 @@ class OpeningCloseReversalReplay:
         if at.time() < self._reference_ready:
             if not self._require_opening_sequence:
                 if (at + ONE_MINUTE).time() == self._reference_ready:
-                    self._cross_prices = opening_close_cross_prices(candle.close, self._cross_offset)
+                    self._cross_prices = opening_close_cross_prices(candle.close, self._cross_offsets)
             elif at == self._next_opening_minute:
                 self._next_opening_minute += ONE_MINUTE
                 if self._next_opening_minute.time() == self._reference_ready:
-                    self._cross_prices = opening_close_cross_prices(candle.close, self._cross_offset)
+                    self._cross_prices = opening_close_cross_prices(candle.close, self._cross_offsets)
             return
         if self._cross_prices is None:
             return

@@ -89,7 +89,7 @@ class _Immediate100Replay(OpeningCloseReversalReplay):
             return
         if (reference := _touched_level(candle.open, levels)) is not None:
             self._activation_prices = None
-            self._cross_prices = opening_close_cross_prices(reference, self._cross_offset)
+            self._cross_prices = opening_close_cross_prices(reference, self._cross_offsets)
             await super().on_backtest_candle(candle)
             return
 
@@ -103,7 +103,7 @@ class _Immediate100Replay(OpeningCloseReversalReplay):
                 if reference is None:
                     continue
                 self._activation_prices = None
-                self._cross_prices = opening_close_cross_prices(reference, self._cross_offset)
+                self._cross_prices = opening_close_cross_prices(reference, self._cross_offsets)
                 previous = reference
             sell_at, buy_at = self._cross_prices
             if (stop := self._triggered_stop(price)) is not None:
@@ -123,7 +123,7 @@ class _Immediate100Replay(OpeningCloseReversalReplay):
 class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
     name = "nifty_immediate_100_reversal_atm_options"
     reference_ready = time(9, 20)
-    cross_offset = SPOT_TICK
+    cross_offsets = (-SPOT_TICK, SPOT_TICK)
     backtest_symbol = NIFTY_SPOT
     backtest_note = (
         "Gross P&L from a NIFTY spot replay of complete 1-minute sessions. "
@@ -143,7 +143,7 @@ class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
         if self.legs is None:
             self._replay = _Immediate100Replay(
                 self.ctx, self.params.replay_path, trailing_stop_stages=self.trailing_stop_stages,
-                reference_ready=self.reference_ready, cross_offset=self.cross_offset,
+                reference_ready=self.reference_ready, cross_offsets=self.cross_offsets,
             )
 
     def _new_session(self) -> None:
@@ -255,7 +255,7 @@ class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
     def _activate_offset(self, reference: float) -> bool:
         self._waiting_for_offset = False
         self._reference = reference
-        self._cross_prices = opening_close_cross_prices(reference, self.cross_offset)
+        self._cross_prices = opening_close_cross_prices(reference, self.cross_offsets)
         return not self._options_ready or self._pin_active_offset()
 
     def _select_entry_options(self) -> bool:

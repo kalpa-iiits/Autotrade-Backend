@@ -26,6 +26,7 @@ REFERENCE_READY = START + timedelta(minutes=2)
 CUTOFF = START.replace(hour=15, minute=24)
 SYMBOL = "NSE:NIFTY50-INDEX"
 REFERENCE = 25_000.0
+MID_BUFFER = REFERENCE + 1.50
 LOT = 65
 CE = "NSE:NIFTY26D0325000CE"
 PE = "NSE:NIFTY26D0325000PE"
@@ -226,12 +227,12 @@ def test_opening_close_trades_the_selected_instrument_and_waits_until_flat(symbo
             at = REFERENCE_READY
             await send_tick(strategy, ctx, at - timedelta(seconds=40), 99)
             await send_tick(strategy, ctx, at - timedelta(seconds=1), 100)
-            await send_tick(strategy, ctx, at, 100)
+            await send_tick(strategy, ctx, at, 101.5)
             assert ctx.orders == []
-            await send_tick(strategy, ctx, at + timedelta(seconds=1), 99.99)
+            await send_tick(strategy, ctx, at + timedelta(seconds=1), 100)
             assert ctx.orders == [("SELL", symbol, quantity)]
             ctx.defer_close = True
-            await send_tick(strategy, ctx, at + timedelta(seconds=2), 100.01)
+            await send_tick(strategy, ctx, at + timedelta(seconds=2), 103)
             assert ctx.orders == [("SELL", symbol, quantity), ("CLOSE", symbol, -quantity)]
             ctx.complete_close()
             await strategy.on_clock(at + timedelta(seconds=3))
@@ -291,16 +292,16 @@ def test_midday_recovery_seeds_live_side_and_trades_only_a_later_cross(midday_re
         try:
             ctx.history.assert_awaited_once_with("1", days=0)
             await strategy.on_clock(resumed_at)
-            first_price = reference if first_tick_neutral else reference + 0.05
+            first_price = reference + 1.5 if first_tick_neutral else reference + 3.05
             await send_tick(strategy, ctx, resumed_at + timedelta(seconds=1), first_price,
                             received_ns=monotonic_ns())
-            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=2), reference + 0.10,
+            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=2), reference + 3.10,
                             received_ns=monotonic_ns())
-            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=3), reference,
+            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=3), reference + 1.5,
                             received_ns=monotonic_ns())
             assert ctx.orders == []
 
-            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=4), reference - 0.01,
+            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=4), reference,
                             received_ns=monotonic_ns())
             assert ctx.orders == [("BUY", PE, LOT)]
         finally:
@@ -329,7 +330,7 @@ def test_midday_recovery_requires_a_complete_ordered_window_for_today(midday_rec
                 ctx.history.assert_not_awaited()
             else:
                 ctx.history.assert_awaited_once_with("1", days=0)
-            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=1), reference + 0.05,
+            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=1), reference + 3.05,
                             received_ns=monotonic_ns())
             await send_tick(strategy, ctx, resumed_at + timedelta(seconds=2), reference - 0.05,
                             received_ns=monotonic_ns())
@@ -351,22 +352,22 @@ def test_trails_each_spot_entry_in_memory_and_waits_for_the_opposite_cross():
             await observe_opening_candle(strategy, ctx)
             at = REFERENCE_READY
 
-            await send_tick(strategy, ctx, at, REFERENCE)
+            await send_tick(strategy, ctx, at, MID_BUFFER)
             assert ctx.orders == []
 
-            await send_tick(strategy, ctx, at + timedelta(seconds=1), 25_000.05)
+            await send_tick(strategy, ctx, at + timedelta(seconds=1), 25_003.05)
             assert ctx.orders == [("BUY", CE, LOT)]
             assert ctx.entry_limits[0].submit_before == CUTOFF
 
             for second, (spot, stop) in enumerate([
-                (25_011.05, None),  # The previous first trigger no longer arms a stop.
-                (25_020.00, None),
-                (25_020.05, 25_000.05),
-                (25_013.05, 25_000.05),
-                (25_080.00, 25_000.05),
-                (25_080.05, 25_050.05),
-                (25_100.05, 25_050.05),
-                (25_050.10, 25_050.05),
+                (25_014.05, None),  # The previous first trigger no longer arms a stop.
+                (25_023.00, None),
+                (25_023.05, 25_003.05),
+                (25_016.05, 25_003.05),
+                (25_083.00, 25_003.05),
+                (25_083.05, 25_053.05),
+                (25_103.05, 25_053.05),
+                (25_053.10, 25_053.05),
             ], start=2):
                 await send_tick(strategy, ctx, at + timedelta(seconds=second), spot)
                 assert strategy._trailing_stop == stop
@@ -374,13 +375,13 @@ def test_trails_each_spot_entry_in_memory_and_waits_for_the_opposite_cross():
             assert all("stop" not in key for key in strategy.submission_recovery_state())
             assert ctx.strategy_state == {}
 
-            await send_tick(strategy, ctx, at + timedelta(seconds=10), 25_050.05)
+            await send_tick(strategy, ctx, at + timedelta(seconds=10), 25_053.05)
             assert ctx.position == 0
             assert strategy._trailing_stop is None
 
             await send_tick(strategy, ctx, at + timedelta(seconds=11), 25_020.0)
-            await send_tick(strategy, ctx, at + timedelta(seconds=12), REFERENCE)
-            await send_tick(strategy, ctx, at + timedelta(seconds=13), 25_000.05)
+            await send_tick(strategy, ctx, at + timedelta(seconds=12), MID_BUFFER)
+            await send_tick(strategy, ctx, at + timedelta(seconds=13), 25_003.05)
             assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT)]
 
             await send_tick(strategy, ctx, at + timedelta(seconds=14), 24_999.95)
@@ -395,9 +396,9 @@ def test_trails_each_spot_entry_in_memory_and_waits_for_the_opposite_cross():
             assert ctx.position == 0
             assert ctx.exit_reasons == ["NIFTY spot trailing stop"] * 2
 
-            await send_tick(strategy, ctx, at + timedelta(seconds=18), 25_000.05)
+            await send_tick(strategy, ctx, at + timedelta(seconds=18), 25_003.05)
             await send_tick(strategy, ctx, at + timedelta(seconds=19), 24_999.95)
-            await send_tick(strategy, ctx, at + timedelta(seconds=20), 25_000.05)
+            await send_tick(strategy, ctx, at + timedelta(seconds=20), 25_003.05)
             assert ctx.orders == [
                 ("BUY", CE, LOT), ("SELL", CE, LOT), ("BUY", PE, LOT), ("SELL", PE, LOT),
                 ("BUY", CE, LOT), ("SELL", CE, LOT), ("BUY", PE, LOT), ("SELL", PE, LOT),
@@ -409,7 +410,7 @@ def test_trails_each_spot_entry_in_memory_and_waits_for_the_opposite_cross():
     asyncio.run(scenario())
 
 
-def test_live_flips_on_small_crosses_of_one_line_and_ignores_touches():
+def test_live_flips_on_touches_of_both_buffer_edges_and_holds_inside():
     async def scenario():
         ctx = OptionContext()
         strategy = NiftyOpeningCloseReversalATMOptions(NiftyOpeningCloseReversalATMOptions.Params(), ctx)
@@ -417,17 +418,17 @@ def test_live_flips_on_small_crosses_of_one_line_and_ignores_touches():
         try:
             await observe_opening_candle(strategy, ctx)
             at = REFERENCE_READY
-            await send_tick(strategy, ctx, at, REFERENCE)
+            await send_tick(strategy, ctx, at, MID_BUFFER)
             assert ctx.orders == []
-            await send_tick(strategy, ctx, at + timedelta(seconds=1), REFERENCE + 0.01)
+            await send_tick(strategy, ctx, at + timedelta(seconds=1), REFERENCE + 3)
             assert ctx.orders == [("BUY", CE, LOT)]
-            await send_tick(strategy, ctx, at + timedelta(seconds=2), REFERENCE)
+            await send_tick(strategy, ctx, at + timedelta(seconds=2), REFERENCE + 0.01)
             assert ctx.orders == [("BUY", CE, LOT)]
-            await send_tick(strategy, ctx, at + timedelta(seconds=3), REFERENCE - 0.01)
+            await send_tick(strategy, ctx, at + timedelta(seconds=3), REFERENCE)
             assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT), ("BUY", PE, LOT)]
-            await send_tick(strategy, ctx, at + timedelta(seconds=4), REFERENCE)
+            await send_tick(strategy, ctx, at + timedelta(seconds=4), REFERENCE + 2.99)
             assert ctx.orders[-1] == ("BUY", PE, LOT)
-            await send_tick(strategy, ctx, at + timedelta(seconds=5), REFERENCE + 0.01)
+            await send_tick(strategy, ctx, at + timedelta(seconds=5), REFERENCE + 3)
             assert ctx.orders[-2:] == [("SELL", PE, LOT), ("BUY", CE, LOT)]
         finally:
             await strategy.on_stop()
@@ -450,13 +451,13 @@ def test_zero_fill_first_entry_waits_for_a_new_cross(first_outcome, terminal_on)
         try:
             await observe_opening_candle(strategy, ctx)
             at = REFERENCE_READY
-            await send_tick(strategy, ctx, at, REFERENCE + 0.05)
+            await send_tick(strategy, ctx, at, REFERENCE + 3.05)
             assert ctx.orders == [("BUY", CE, LOT)]
             assert ctx.position == 0
 
             if ctx.defer_entry:
                 assert ctx.order_pending
-                await send_tick(strategy, ctx, at + timedelta(milliseconds=100), REFERENCE + 1)
+                await send_tick(strategy, ctx, at + timedelta(milliseconds=100), REFERENCE + 4)
                 assert ctx.order_pending
                 assert ctx.orders == [("BUY", CE, LOT)]
             if terminal_on == "clock":
@@ -465,7 +466,7 @@ def test_zero_fill_first_entry_waits_for_a_new_cross(first_outcome, terminal_on)
                 await strategy.on_clock(at + timedelta(milliseconds=200))
 
             ctx.entry_outcome = "placed"
-            await send_tick(strategy, ctx, at + timedelta(seconds=1), REFERENCE + 1)
+            await send_tick(strategy, ctx, at + timedelta(seconds=1), REFERENCE + 4)
             assert ctx.orders == [("BUY", CE, LOT)]
             if terminal_on == "opposite_cross":
                 ctx.complete_pending_entry(0)
@@ -496,7 +497,7 @@ def test_crossing_during_pending_entry_invalidates_the_working_entry(filled_unit
         try:
             await observe_opening_candle(strategy, ctx)
             at = REFERENCE_READY
-            await send_tick(strategy, ctx, at, REFERENCE + 0.05)
+            await send_tick(strategy, ctx, at, REFERENCE + 3.05)
             assert ctx.order_pending
 
             await send_tick(strategy, ctx, at + timedelta(seconds=1), REFERENCE - 0.05)
@@ -508,7 +509,7 @@ def test_crossing_during_pending_entry_invalidates_the_working_entry(filled_unit
             ctx.complete_pending_entry(filled_units)
             ctx.defer_entry = False
             if filled_units:
-                await send_tick(strategy, ctx, at + timedelta(seconds=2), REFERENCE + 0.05)
+                await send_tick(strategy, ctx, at + timedelta(seconds=2), REFERENCE + 3.05)
                 position_quantity.assert_awaited_once_with(CE, Product.INTRADAY)
                 assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT)]
                 assert ctx.position == 0
@@ -520,7 +521,7 @@ def test_crossing_during_pending_entry_invalidates_the_working_entry(filled_unit
                 assert ctx.orders == [("BUY", CE, LOT)]
                 assert ctx.position == 0
 
-                await send_tick(strategy, ctx, at + timedelta(seconds=3), REFERENCE + 0.05)
+                await send_tick(strategy, ctx, at + timedelta(seconds=3), REFERENCE + 3.05)
                 assert ctx.orders == [("BUY", CE, LOT), ("BUY", CE, LOT)]
                 assert ctx.position == LOT
         finally:
@@ -538,7 +539,7 @@ def test_full_fill_during_spot_pause_flattens_before_rearming():
         try:
             await observe_opening_candle(strategy, ctx)
             at = REFERENCE_READY
-            await send_tick(strategy, ctx, at, REFERENCE + 0.05)
+            await send_tick(strategy, ctx, at, REFERENCE + 3.05)
             assert ctx.order_pending
             await send_tick(strategy, ctx, at + timedelta(milliseconds=250), REFERENCE - 0.05,
                             received_ns=monotonic_ns() - 1_000_000_001)
@@ -550,7 +551,7 @@ def test_full_fill_during_spot_pause_flattens_before_rearming():
             assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT)]
             assert ctx.position == 0
 
-            await send_tick(strategy, ctx, at + timedelta(seconds=2), REFERENCE + 0.05)
+            await send_tick(strategy, ctx, at + timedelta(seconds=2), REFERENCE + 3.05)
             assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT)]
             await send_tick(strategy, ctx, at + timedelta(seconds=3), REFERENCE - 0.05)
             assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT), ("BUY", PE, LOT)]
@@ -568,7 +569,7 @@ def test_terminal_partial_entry_flattens_and_blocks_later_crosses():
         try:
             await observe_opening_candle(strategy, ctx)
             at = REFERENCE_READY
-            await send_tick(strategy, ctx, at, REFERENCE + 0.05)
+            await send_tick(strategy, ctx, at, REFERENCE + 3.05)
             assert ctx.order_pending
 
             ctx.complete_pending_entry(25)
@@ -596,9 +597,9 @@ def test_reversal_closes_and_waits_for_terminal_fill_before_new_entry(armed_stop
         try:
             await observe_opening_candle(strategy, ctx)
             at = REFERENCE_READY
-            await send_tick(strategy, ctx, at, 25_000.05)
+            await send_tick(strategy, ctx, at, 25_003.05)
             if armed_stop:
-                await send_tick(strategy, ctx, at + timedelta(milliseconds=500), 25_020.05)
+                await send_tick(strategy, ctx, at + timedelta(milliseconds=500), 25_023.05)
             await send_tick(strategy, ctx, at + timedelta(seconds=1), 24_999.95)
             await send_tick(strategy, ctx, at + timedelta(seconds=2), 24_999.90)
             assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT)]
@@ -637,7 +638,7 @@ def test_late_reversal_close_continues_to_flat_without_opening_another_option():
         try:
             await observe_opening_candle(strategy, ctx)
             at = REFERENCE_READY
-            await send_tick(strategy, ctx, at, 25_000.05)
+            await send_tick(strategy, ctx, at, 25_003.05)
             await send_tick(strategy, ctx, at + timedelta(seconds=1), 24_999.95)
             await send_tick(strategy, ctx, at + timedelta(seconds=2), 24_999.90)
             await strategy.on_clock(at + timedelta(seconds=3, milliseconds=100))
@@ -645,7 +646,7 @@ def test_late_reversal_close_continues_to_flat_without_opening_another_option():
 
             ctx.complete_close()
             await strategy.on_clock(at + timedelta(seconds=4))
-            await send_tick(strategy, ctx, at + timedelta(seconds=5), 25_000.05)
+            await send_tick(strategy, ctx, at + timedelta(seconds=5), 25_003.05)
             assert ctx.orders == [("BUY", CE, LOT), ("SELL", CE, LOT)]
             assert ctx.position == 0
         finally:
@@ -671,7 +672,7 @@ def test_cutoff_clock_flattens_even_without_a_new_tick_and_contains_partial_fill
             cutoff = start.replace(hour=15, minute=cutoff_minute)
             at = datetime.combine(start.date(), strategy.reference_ready, IST)
             while at < cutoff - timedelta(seconds=1):
-                await send_tick(strategy, ctx, at, REFERENCE)
+                await send_tick(strategy, ctx, at, MID_BUFFER)
                 at += timedelta(seconds=4)
             await send_tick(strategy, ctx, cutoff - timedelta(seconds=1), 24_999.95)
             await strategy.on_clock(cutoff - timedelta(milliseconds=100))
@@ -683,7 +684,7 @@ def test_cutoff_clock_flattens_even_without_a_new_tick_and_contains_partial_fill
             assert ctx.orders == [("BUY", PE, LOT), ("SELL", PE, 25 if defer_entry else LOT)]
             assert ctx.position == 0
 
-            await send_tick(strategy, ctx, cutoff + timedelta(seconds=1), 25_000.05)
+            await send_tick(strategy, ctx, cutoff + timedelta(seconds=1), 25_003.05)
             assert len(ctx.orders) == 2
         finally:
             await strategy.on_stop()
@@ -702,7 +703,7 @@ def test_missing_ticks_disable_the_opening_reference_and_new_entries():
         try:
             await observe_opening_candle(strategy, ctx, omit_middle=True)
             await send_tick(strategy, ctx, REFERENCE_READY, 24_999.95)
-            await send_tick(strategy, ctx, REFERENCE_READY + timedelta(seconds=1), 25_000.05)
+            await send_tick(strategy, ctx, REFERENCE_READY + timedelta(seconds=1), 25_003.05)
             assert ctx.orders == []
             assert ctx.logs
             assert strategy._halted and strategy._reference is None
@@ -753,7 +754,7 @@ def test_catalog_refresh_does_not_block_opening_ticks(monkeypatch, ready_before_
                 allow_load.set()
                 await asyncio.wait_for(load_returned.wait(), timeout=1)
             await strategy.on_clock(REFERENCE_READY)
-            await send_tick(strategy, ctx, REFERENCE_READY, REFERENCE + 0.05)
+            await send_tick(strategy, ctx, REFERENCE_READY, REFERENCE + 3.05)
 
             if ready_before_reference:
                 assert ctx.orders == [("BUY", CE, LOT)]
@@ -762,7 +763,7 @@ def test_catalog_refresh_does_not_block_opening_ticks(monkeypatch, ready_before_
                 assert ctx.option_subscriptions == []
                 allow_load.set()
                 await asyncio.wait_for(load_returned.wait(), timeout=1)
-                await send_tick(strategy, ctx, REFERENCE_READY + timedelta(seconds=1), REFERENCE + 1)
+                await send_tick(strategy, ctx, REFERENCE_READY + timedelta(seconds=1), REFERENCE + 4)
                 assert ctx.orders == []
                 await send_tick(strategy, ctx, REFERENCE_READY + timedelta(seconds=2), REFERENCE - 0.05)
                 assert ctx.orders == [("BUY", PE, LOT)]
@@ -789,7 +790,7 @@ def test_nearest_expiry_without_a_complete_pair_blocks_entries():
         await strategy.on_start()
         try:
             await observe_opening_candle(strategy, ctx)
-            await send_tick(strategy, ctx, REFERENCE_READY, 25_000.05)
+            await send_tick(strategy, ctx, REFERENCE_READY, 25_003.05)
             assert ctx.option_subscriptions == []
             assert ctx.orders == []
             assert any("nearest expiry" in message for message in ctx.logs)
@@ -824,7 +825,8 @@ def test_next_session_releases_the_previous_pair_and_pins_a_new_one():
             await asyncio.sleep(0)
             assert ctx.option_subscriptions[-1] == set()
             for second in range(300):
-                await send_tick(strategy, ctx, tomorrow + timedelta(seconds=second), 25_100.0)
+                price = 25_100.0 if second < 120 else 25_101.0
+                await send_tick(strategy, ctx, tomorrow + timedelta(seconds=second), price)
             await strategy.on_clock(tomorrow + timedelta(minutes=5))
             await asyncio.sleep(0)
             assert ctx.option_subscriptions == [{CE, PE}, set(), {new_call, new_put}]
@@ -853,19 +855,19 @@ def test_stale_spot_feed_flattens_then_waits_for_a_fresh_cross(disruption):
 
             if disruption == "aged-tick":
                 interrupted_at = REFERENCE_READY + timedelta(seconds=2)
-                await send_tick(strategy, ctx, interrupted_at, 25_000.05,
+                await send_tick(strategy, ctx, interrupted_at, 25_003.05,
                                 received_ns=monotonic_ns() - 1_000_000_001)
             else:
                 interrupted_at = REFERENCE_READY + timedelta(seconds=6)
                 if disruption == "clock-silence":
                     await strategy.on_clock(interrupted_at)
                 else:
-                    await send_tick(strategy, ctx, interrupted_at, 25_000.05,
+                    await send_tick(strategy, ctx, interrupted_at, 25_003.05,
                                     received_ns=monotonic_ns())
             assert ctx.orders == [("BUY", PE, LOT), ("SELL", PE, LOT)]
             assert ctx.position == LOT and ctx.order_pending
 
-            await send_tick(strategy, ctx, interrupted_at + timedelta(seconds=1), 25_000.05,
+            await send_tick(strategy, ctx, interrupted_at + timedelta(seconds=1), 25_003.05,
                             received_ns=monotonic_ns())
             assert ctx.orders == [("BUY", PE, LOT), ("SELL", PE, LOT)]
 
@@ -878,9 +880,9 @@ def test_stale_spot_feed_flattens_then_waits_for_a_fresh_cross(disruption):
             assert ctx.orders == [("BUY", PE, LOT), ("SELL", PE, LOT)]
 
             ctx.spot_feed_recovery_is_flat.return_value = True
-            await send_tick(strategy, ctx, interrupted_at + timedelta(seconds=3), 25_000.05,
+            await send_tick(strategy, ctx, interrupted_at + timedelta(seconds=3), 25_003.05,
                             received_ns=monotonic_ns())
-            await send_tick(strategy, ctx, interrupted_at + timedelta(seconds=4), 25_000.10,
+            await send_tick(strategy, ctx, interrupted_at + timedelta(seconds=4), 25_003.10,
                             received_ns=monotonic_ns())
             assert ctx.orders == [("BUY", PE, LOT), ("SELL", PE, LOT)]
 
@@ -903,7 +905,7 @@ def test_first_fresh_tick_after_flat_feed_interruption_is_a_baseline_only(aged_t
         await strategy.on_start()
         try:
             await observe_opening_candle(strategy, ctx)
-            await send_tick(strategy, ctx, REFERENCE_READY, REFERENCE, received_ns=monotonic_ns())
+            await send_tick(strategy, ctx, REFERENCE_READY, MID_BUFFER, received_ns=monotonic_ns())
             ctx.spot_feed_recovery_is_flat.assert_not_called()
 
             if aged_tick:
@@ -915,11 +917,11 @@ def test_first_fresh_tick_after_flat_feed_interruption_is_a_baseline_only(aged_t
             else:
                 resumed_at = REFERENCE_READY + timedelta(seconds=6)
 
-            await send_tick(strategy, ctx, resumed_at, REFERENCE + 0.05, received_ns=monotonic_ns())
+            await send_tick(strategy, ctx, resumed_at, REFERENCE + 3.05, received_ns=monotonic_ns())
             assert ctx.spot_feed_recovery_is_flat.called
             assert ctx.orders == []
 
-            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=1), REFERENCE + 0.10,
+            await send_tick(strategy, ctx, resumed_at + timedelta(seconds=1), REFERENCE + 3.10,
                             received_ns=monotonic_ns())
             assert ctx.orders == []
 
@@ -940,7 +942,7 @@ def test_stop_flattens_a_held_option_without_waiting_for_the_next_spot_tick():
         )
         await strategy.on_start()
         await observe_opening_candle(strategy, ctx)
-        await send_tick(strategy, ctx, REFERENCE_READY, 25_000.05)
+        await send_tick(strategy, ctx, REFERENCE_READY, 25_003.05)
         assert ctx.orders == [("BUY", CE, LOT)]
 
         await strategy.on_stop()
@@ -974,7 +976,7 @@ def test_recent_fill_with_zero_fyers_position_can_reverse_after_confirmation(exi
         await strategy.on_start()
         try:
             await observe_opening_candle(strategy, ctx)
-            await send_tick(strategy, ctx, REFERENCE_READY, REFERENCE + 0.05)
+            await send_tick(strategy, ctx, REFERENCE_READY, REFERENCE + 3.05)
             ctx.entry_fill_at = REFERENCE_READY
             ctx.reported_position = 0
             crossing = REFERENCE_READY + timedelta(milliseconds=250)
@@ -1014,7 +1016,7 @@ def test_recent_fill_position_mismatch_halts_when_not_transient(exit_wall_clock,
         await strategy.on_start()
         try:
             await observe_opening_candle(strategy, ctx)
-            await send_tick(strategy, ctx, REFERENCE_READY, REFERENCE + 0.05)
+            await send_tick(strategy, ctx, REFERENCE_READY, REFERENCE + 3.05)
             ctx.entry_fill_at = REFERENCE_READY
             ctx.reported_position = reported_quantity
             exit_wall_clock.now = REFERENCE_READY + timedelta(milliseconds=250)
@@ -1050,7 +1052,7 @@ def test_live_exit_requires_exact_intraday_ownership(reported_quantity):
         await strategy.on_start()
         try:
             await observe_opening_candle(strategy, ctx)
-            await send_tick(strategy, ctx, REFERENCE_READY, 25_000.05)
+            await send_tick(strategy, ctx, REFERENCE_READY, 25_003.05)
             ctx.reported_position = reported_quantity
             await send_tick(strategy, ctx, REFERENCE_READY + timedelta(seconds=1), 24_999.95)
             assert ctx.orders == [("BUY", CE, LOT)]

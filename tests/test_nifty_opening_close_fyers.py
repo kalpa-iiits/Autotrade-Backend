@@ -209,13 +209,15 @@ def opening_close_fyers_session(empty_client, monkeypatch):
             await broker._emit_tick(NIFTY, price)
         await runner.drain()
 
-    async def warm_open(reference, *, early_price=None, opening_minutes=2):
+    async def warm_open(reference, *, early_price=None, opening_minutes=2, later_price=None):
         at = OPENING
         ready = OPENING + timedelta(minutes=opening_minutes)
         while at < ready:
             price = reference
             if early_price is not None and at < ready - timedelta(seconds=4):
                 price = early_price
+            if later_price is not None and at >= OPENING + timedelta(minutes=2):
+                price = later_price
             await market_tick(at, price)
             at += timedelta(seconds=4)
         return at
@@ -236,19 +238,19 @@ def test_opening_close_strategy_routes_and_flattens_fyers_intraday_options(
         at = await warm_open(reference)
         assert await broker.get_orders() == []
 
-        await market_tick(at, reference + 0.05)
+        await market_tick(at, reference + 3.05)
         order, = await broker.get_orders()
         assert order.symbol == CE and order.side == Side.BUY
         assert order.status == OrderStatus.FILLED and order.quantity == 65
         assert order.order_type == OrderType.LIMIT
 
-        await market_tick(at + timedelta(seconds=1), reference + 80.05)
+        await market_tick(at + timedelta(seconds=1), reference + 83.05)
         assert await broker.get_orders() == [order]
-        await market_tick(at + timedelta(seconds=2), reference + 50.05)
+        await market_tick(at + timedelta(seconds=2), reference + 53.05)
         assert await broker.get_positions() == []
         at += timedelta(seconds=3)
         while at < closing - timedelta(seconds=1):
-            await market_tick(at, reference + 0.05)
+            await market_tick(at, reference + 3.05)
             at += timedelta(seconds=4)
         await market_tick(closing - timedelta(seconds=1), reference - 0.05)
         held, = await broker.get_positions()
@@ -256,7 +258,7 @@ def test_opening_close_strategy_routes_and_flattens_fyers_intraday_options(
 
         await market_close()
         assert await broker.get_positions() == []
-        await market_tick(closing + timedelta(seconds=1), reference + 0.05)
+        await market_tick(closing + timedelta(seconds=1), reference + 3.05)
         orders = await broker.get_orders()
         assert [(order.side, order.status) for order in orders] == [
             (Side.BUY, OrderStatus.FILLED), (Side.SELL, OrderStatus.FILLED),
@@ -383,12 +385,12 @@ def test_opening_close_skips_unusable_stream_book_and_trades_the_next_cross(
         nonlocal stream_book
         reference = 25_800.0
         at = await warm_open(reference)
-        await market_tick(at, reference + 0.05)
+        await market_tick(at, reference + 3.05)
         assert await broker.get_orders() == []
         assert await broker.get_positions() == []
 
         stream_book = broker.book
-        await market_tick(at + timedelta(seconds=1), reference + 0.10)
+        await market_tick(at + timedelta(seconds=1), reference + 3.10)
         assert await broker.get_orders() == []
         await market_tick(at + timedelta(seconds=2), reference - 0.05)
         order, = await broker.get_orders()
@@ -431,13 +433,13 @@ def test_opening_close_flattens_when_a_fresh_streamed_bid_is_unavailable(
         nonlocal stream_available
         reference = 25_800.0
         at = await warm_open(reference)
-        await market_tick(at, reference + 0.05)
+        await market_tick(at, reference + 3.05)
         (entry,) = await broker.get_orders()
         assert entry.status == OrderStatus.FILLED
 
         stream_available = False
-        await market_tick(at + timedelta(seconds=1), reference + 20.05)
-        await market_tick(at + timedelta(seconds=2), reference + 0.05)
+        await market_tick(at + timedelta(seconds=1), reference + 23.05)
+        await market_tick(at + timedelta(seconds=2), reference + 3.05)
         _, exit_order = await broker.get_orders()
         assert exit_order.side == Side.SELL and exit_order.symbol == entry.symbol
         assert exit_order.status == OrderStatus.FILLED
@@ -455,13 +457,13 @@ def test_opening_close_never_sells_a_position_converted_out_of_intraday(
     async def session():
         reference = 25_800.0
         at = await warm_open(reference)
-        await market_tick(at, reference + 0.05)
+        await market_tick(at, reference + 3.05)
         (entry,) = await broker.get_orders()
         assert entry.symbol == CE
 
         broker.positions[(CE, Product.DELIVERY)] = broker.positions.pop((CE, Product.INTRADAY))
-        await market_tick(at + timedelta(seconds=1), reference + 20.05)
-        await market_tick(at + timedelta(seconds=2), reference + 0.05)
+        await market_tick(at + timedelta(seconds=1), reference + 23.05)
+        await market_tick(at + timedelta(seconds=2), reference + 3.05)
         assert await broker.get_orders() == [entry]
         assert await broker.get_position_quantity(CE, Product.DELIVERY) == entry.quantity
 
@@ -500,7 +502,7 @@ def test_opening_close_checks_entry_and_bbo_deadlines_at_broker_dispatch(
     async def session():
         reference = 25_800.0
         at = await warm_open(reference)
-        await market_tick(at, reference + 0.05)
+        await market_tick(at, reference + 3.05)
         assert await broker.get_orders() == []
 
     run(empty_client, session)
@@ -545,7 +547,7 @@ def test_opening_close_measures_two_ms_target_at_broker_handoff(
         at = await warm_open(reference)
         await market_tick(at)
         assert {CE, PE} <= broker.subscribed
-        await market_tick(at + timedelta(seconds=1), reference + 0.05)
+        await market_tick(at + timedelta(seconds=1), reference + 3.05)
         order, = await broker.get_orders()
         assert order.symbol == CE and order.status == OrderStatus.FILLED
 
@@ -619,7 +621,7 @@ def test_opening_close_commits_flat_reversal_before_new_leg_handoff(
         reference = 25_800.0
         at = await warm_open(reference)
         await market_tick(at)
-        await market_tick(at + timedelta(seconds=1), reference + 0.05)
+        await market_tick(at + timedelta(seconds=1), reference + 3.05)
         await market_tick(at + timedelta(seconds=2), reference - 0.05)
         assert [(order.side, order.symbol) for order in await broker.get_orders()] == [
             (Side.BUY, CE), (Side.SELL, CE), (Side.BUY, PE),
@@ -656,7 +658,7 @@ def test_opening_close_blocks_new_leg_when_flat_reversal_cannot_commit(
         reference = 25_800.0
         at = await warm_open(reference)
         await market_tick(at)
-        await market_tick(at + timedelta(seconds=1), reference + 0.05)
+        await market_tick(at + timedelta(seconds=1), reference + 3.05)
         await market_tick(at + timedelta(seconds=2), reference - 0.05)
         original_buy, closing_sell = await broker.get_orders()
         assert (original_buy.side, original_buy.symbol) == (Side.BUY, CE)

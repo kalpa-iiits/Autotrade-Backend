@@ -1,5 +1,6 @@
 import asyncio
 from datetime import date, datetime, time, timedelta, timezone
+from functools import partial
 
 import pytest
 
@@ -38,7 +39,7 @@ class ReplayStrategy(Strategy):
         await self.replay.on_backtest_candle(candle)
 
 
-def session(overrides, *, day=DAY, reference=25_000.0, remaining=None):
+def session(overrides, *, day=DAY, reference=25_000.0, remaining=None, neutral_open=False):
     opened = datetime.combine(day, MARKET_OPEN, IST)
     minutes = int((datetime.combine(day, SESSION_CLOSE, IST) - opened) / ONE_MINUTE)
     price = reference
@@ -46,6 +47,8 @@ def session(overrides, *, day=DAY, reference=25_000.0, remaining=None):
         at = opened + minute * ONE_MINUTE
         if minute >= 2 and remaining is not None:
             price = remaining
+        elif neutral_open and minute == 2 and price == reference:
+            price = reference + 1
         ohlc = overrides.get(at.time(), (price,) * 4)
         yield Candle(at.astimezone(timezone.utc), *ohlc)
         price = ohlc[-1]
@@ -64,49 +67,52 @@ def simulation(path="high_first"):
     return Simulation(deployment, SYMBOL, "1m", daily=[])
 
 
+buffered_session = partial(session, neutral_open=True)
+
+
 def test_stop_stages_reversal_and_last_minute_square_off():
     sim = simulation()
-    bars = list(session({
+    bars = list(buffered_session({
         time(9, 15): (25_000, 25_002, 24_930, 24_950),
         time(9, 16): (24_950, 25_002, 24_930, 25_000),
-        time(9, 17): (25_000, 25_000.05, 25_000, 25_000.05),
-        time(9, 21): (25_019, 25_020.05, 25_001, 25_010),
-        time(9, 22): (25_010, 25_080.05, 25_010, 25_055),
-        time(9, 23): (25_055, 25_055, 24_999.95, 25_000.05),
-        time(15, 29): (25_000.05, 25_005, 25_000, 25_005),
+        time(9, 17): (25_001, 25_003, 25_001, 25_003),
+        time(9, 21): (25_022, 25_023, 25_004, 25_010),
+        time(9, 22): (25_010, 25_083, 25_010, 25_055),
+        time(9, 23): (25_055, 25_055, 25_000, 25_003),
+        time(15, 29): (25_003, 25_005, 25_001, 25_005),
     }))
     bars.append(Candle(datetime.combine(DAY, SESSION_CLOSE, IST), *(25_099,) * 4))
     asyncio.run(sim.run(bars))
 
     assert [(t.direction, t.entry_price, t.exit_price, t.exit_reason) for t in sim.trades] == [
-        ("LONG", 25_000, 25_050, "TRADE_SL"),
-        ("SHORT", 25_000, 25_000, "REVERSE"),
-        ("LONG", 25_000, 25_005, "EOD"),
+        ("LONG", 25_003, 25_053, "TRADE_SL"),
+        ("SHORT", 25_000, 25_003, "REVERSE"),
+        ("LONG", 25_003, 25_005, "EOD"),
     ]
-    assert sum(t.pnl for t in sim.trades) == pytest.approx(55)
+    assert sum(t.pnl for t in sim.trades) == pytest.approx(49)
     assert sim.trades[0].entry_at == datetime.combine(DAY, time(9, 17), IST)
     assert sim.trades[-1].exit_at == datetime.combine(DAY, SESSION_CLOSE, IST)
     assert sim.position == 0
 
 
 @pytest.mark.parametrize("path, expected", [
-    ("high_first", [("LONG", 25_000, 25_050), ("SHORT", 25_000, 24_950)]),
-    ("low_first", [("SHORT", 25_000, 24_950), ("LONG", 25_000, 25_050)]),
+    ("high_first", [("LONG", 25_003, 25_053), ("SHORT", 25_000, 24_950)]),
+    ("low_first", [("SHORT", 25_000, 24_950), ("LONG", 25_003, 25_053)]),
 ])
 def test_ohlc_path_controls_intraminute_crossing_order(path, expected):
     sim = simulation(path)
-    candles = list(session({time(9, 20): (25_000, 25_100, 24_900, 25_000)}))
+    candles = list(buffered_session({time(9, 20): (25_001, 25_100, 24_900, 25_001)}))
     asyncio.run(sim.run(candles))
 
     assert [(t.direction, t.entry_price, t.exit_price) for t in sim.trades] == expected
     assert [t.exit_reason for t in sim.trades] == ["TRADE_SL", "TRADE_SL"]
-    assert [t.run_up for t in sim.trades] == pytest.approx([100, 100])
+    assert sorted(t.run_up for t in sim.trades) == pytest.approx([97, 100])
     assert sim.position == 0
 
 
 def test_cross_and_stop_gaps_fill_at_the_observed_minute_open():
     sim = simulation()
-    candles = list(session({
+    candles = list(buffered_session({
         time(9, 20): (24_980, 24_990, 24_980, 24_985),
         time(9, 21): (24_895, 24_950, 24_890, 24_950),
         time(9, 22): (24_950, 25_000, 24_950, 25_000),
@@ -124,18 +130,19 @@ def test_cross_and_stop_gaps_fill_at_the_observed_minute_open():
 
 
 @pytest.mark.parametrize(("side", "direction"), [(1, "LONG"), (-1, "SHORT")])
-def test_five_second_replay_waits_for_a_strict_cross_before_filling(side, direction):
+def test_five_second_replay_fills_after_the_first_touch_of_the_edge(side, direction):
     sim = simulation()
-    line = 25_000
-    crossed = line + side * 0.01
-    next_open = line + side * 0.02
+    inside = 25_001
+    edge = 25_003 if side > 0 else 25_000
+    near = edge - side * 0.01
+    next_open = edge + side * 0.02
     at = datetime.combine(DAY, time(9, 20), IST)
-    candles = list(session({
-        at.time(): (line, max(line, next_open), min(line, next_open), line),
+    candles = list(buffered_session({
+        at.time(): (inside, max(inside, next_open), min(inside, next_open), inside),
     }))
     detail = tuple(
         Candle(at + timedelta(seconds=offset), price, price, price, price)
-        for offset, price in [(0, line), (5, line), (10, crossed), (15, next_open), (20, line)]
+        for offset, price in [(0, inside), (5, near), (10, edge), (15, next_open), (20, inside)]
     )
     asyncio.run(sim.run(candles, detail))
 
@@ -165,10 +172,10 @@ def test_incomplete_sessions_are_skipped_and_each_day_has_a_fresh_reference():
     sim = simulation()
     second_day = DAY + timedelta(days=1)
     third_day = DAY + timedelta(days=2)
-    bars = list(session({time(9, 20): (25_010,) * 4}))
-    incomplete = list(session({time(9, 20): (25_030,) * 4}, day=second_day))
+    bars = list(buffered_session({time(9, 20): (25_010,) * 4}))
+    incomplete = list(buffered_session({time(9, 20): (25_030,) * 4}, day=second_day))
     incomplete.pop(3)
-    third = list(session({time(9, 20): (25_020,) * 4}, day=third_day, reference=25_040))
+    third = list(buffered_session({time(9, 20): (25_020,) * 4}, day=third_day, reference=25_040))
     asyncio.run(sim.run([*bars, *incomplete, *third]))
 
     assert [(t.entry_at.date(), t.direction, t.entry_price) for t in sim.trades] == [
@@ -181,7 +188,7 @@ def test_replay_hook_without_a_complete_opening_candle_never_opens():
     async def play():
         sim = simulation()
         replay = OpeningCloseReversalReplay(BacktestContext(sim))
-        bars = list(session({time(9, 20): (25_100,) * 4}))
+        bars = list(buffered_session({time(9, 20): (25_100,) * 4}))
         bars.pop(1)
         for candle in bars:
             await replay.on_backtest_candle(candle)
@@ -197,8 +204,8 @@ def test_deployment_report_uses_gross_pnl_and_annual_realized_drawdown():
     next_year = date(2027, 1, 4)
     opening_cross = {time(9, 17): (25_050,) * 4}
     bars = [
-        *session(opening_cross, day=DAY, remaining=25_001),
-        *session(opening_cross, day=next_year, remaining=25_001),
+        *buffered_session(opening_cross, day=DAY, remaining=25_001),
+        *buffered_session(opening_cross, day=next_year, remaining=25_001),
     ]
     history = History(bars, daily=[], since=DAY)
     report = _run_sync(deployment, SYMBOL, "1m", history, DAY, next_year, 500_000, 100).report()

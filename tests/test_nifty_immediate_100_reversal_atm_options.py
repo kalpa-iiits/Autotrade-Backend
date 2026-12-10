@@ -268,22 +268,22 @@ def test_immediate_100_and_opening_close_trade_independently_on_the_same_fyers_a
     assert response.status_code == 200, response.text
 
     async def session():
-        at = await warm_open(25_800.0, opening_minutes=5)
-        await market_tick(at, 25_800.05)
+        at = await warm_open(25_800.0, opening_minutes=5, later_price=25_801.0)
+        await market_tick(at, 25_803.05)
         upper_pair = {"NSE:NIFTY26D0825850CE", "NSE:NIFTY26D0825850PE"}
         lower_pair = {"NSE:NIFTY26D0825750CE", "NSE:NIFTY26D0825750PE"}
         second_ce = "NSE:NIFTY26D0825850CE"
         assert upper_pair | lower_pair <= broker.subscribed
-        await market_tick(at + timedelta(seconds=1), 25_900.0)
+        await market_tick(at + timedelta(seconds=1), 25_901.0)
         assert [(order.side, order.symbol) for order in await broker.get_orders()] == [(Side.BUY, CE)]
-        await market_tick(at + timedelta(seconds=2), 25_900.05)
+        await market_tick(at + timedelta(seconds=2), 25_901.05)
         assert broker.option_unsubscriptions == lower_pair
         assert await broker.get_position_quantity(CE, Product.INTRADAY) == 65
         assert await broker.get_position_quantity(second_ce, Product.INTRADAY) == 65
 
-        await market_tick(at + timedelta(seconds=3), 25_918.05)
-        await market_tick(at + timedelta(seconds=4), 25_917.05)
-        await market_tick(at + timedelta(seconds=5), 25_920.0)
+        await market_tick(at + timedelta(seconds=3), 25_919.05)
+        await market_tick(at + timedelta(seconds=4), 25_918.05)
+        await market_tick(at + timedelta(seconds=5), 25_921.0)
         assert [(order.side, order.symbol) for order in await broker.get_orders()] == [
             (Side.BUY, CE), (Side.BUY, second_ce), (Side.SELL, second_ce),
         ]

@@ -344,7 +344,7 @@ def test_opening_close_tester_replays_the_selected_chart(deploy, monkeypatch, sy
         if resolution == "D":
             return []
         return [Candle(datetime.combine(day, at, IST), price, price, price, price) for at, price in (
-            (time(9, 16), 100), (time(9, 17), 100.01), (time(9, 22), 99.99), (time(15, 29), 99),
+            (time(9, 16), 100), (time(9, 17), 103), (time(9, 22), 100), (time(15, 29), 99),
         )]
 
     monkeypatch.setattr(broker, "get_history", history)

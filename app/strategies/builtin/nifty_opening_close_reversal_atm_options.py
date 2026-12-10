@@ -1,4 +1,4 @@
-"""Trade a single opening-close line on the selected instrument or on NIFTY spot."""
+"""Trade the opening-close range on the selected instrument or on NIFTY spot."""
 
 import asyncio
 import logging
@@ -15,6 +15,7 @@ from app.strategies.base import MARKET_OPEN, OptionEntryLimits, Strategy, Tick
 from app.strategies.builtin.nifty_opening_close_reversal_replay import (
     IST,
     ONE_MINUTE,
+    OPENING_CLOSE_OFFSETS,
     REFERENCE_CANDLE_START,
     REFERENCE_READY,
     TRAILING_STOP_STAGES,
@@ -260,11 +261,11 @@ class _OpeningCloseATMOptions(ATMOptionLegs):
 class NiftyOpeningCloseReversalATMOptions(Strategy):
     name = "nifty_opening_close_reversal_atm_options"
     reference_ready = REFERENCE_READY
-    cross_offset = 0.0
+    cross_offsets = OPENING_CLOSE_OFFSETS
     reference_reversal_reason = f"Opposite cross of the {REFERENCE_CANDLE_START:%H:%M} NIFTY spot reference"
     trailing_stop_stages = TRAILING_STOP_STAGES
     description = (
-        f"Flip at the selected instrument’s {REFERENCE_CANDLE_START:%H:%M} IST candle close. Trade the selected stock "
+        f"Flip at the selected instrument’s {REFERENCE_CANDLE_START:%H:%M} IST candle close or three points above it. Trade the selected stock "
         f"or option directly, or choose NIFTY 50 spot to trade its ATM call and put. {LIVE_SQUARE_OFF_NOTE}."
     )
     tags = ("Reversal", "Stocks", "Options", "Low latency")
@@ -307,27 +308,27 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
     @classmethod
     def backtest_assumptions(cls, params: Params) -> tuple[str, ...]:
         path = "open–high–low–close" if params.replay_path == "high_first" else "open–low–high–close"
+        lower, upper = cls.cross_offsets
+        boundaries = f"reference {lower:+g} and reference {upper:+g}" if lower else f"reference and reference +{upper:g}"
         return (
             f"Use the {path} path for observed one-minute candles. Direct charts require the reference and closing candles.",
-            (f"Intraminute signals reach {cls.cross_offset:g} points past the reference or touch an armed stop."
-             if cls.cross_offset else "Intraminute flips cross the exact reference. A touch alone keeps the current side."),
+            f"The reversal levels are {boundaries}. A touch or a gap beyond an edge can flip the position.",
             "The 15:30 exit is based on the 15:29 minute close.",
             "Drawdown uses realized net P&L after each completed trade, starting at zero each year",
         )
 
     @classmethod
     def rules(cls, p: Params) -> list[dict]:
-        above, below = "strictly above the reference", "strictly below the reference"
-        if cls.cross_offset:
-            above = f"{cls.cross_offset:g} points above the reference"
-            below = f"{cls.cross_offset:g} points below the reference"
+        lower, upper = cls.cross_offsets
+        above = f"at or above the reference plus {upper:g} points"
+        below = f"at or below the reference minus {-lower:g} points" if lower else "at or below the reference"
         direct = cls.backtest_symbol is None
         reference_source = "selected instrument's" if direct else "NIFTY spot"
         return [
             {"kind": "filter", "title": "Fixed opening reference", "conditions": [
                 f"Use the {reference_source} {REFERENCE_CANDLE_START:%H:%M} IST one-minute candle close for the entire session",
                 "With NIFTY spot selected, pin the nearest listed call and put pair for the session. Choose the lower strike on a tie",
-                f"Evaluate every print from {cls.reference_ready:%H:%M}. A print exactly on the reference keeps the current side",
+                f"Evaluate every print from {cls.reference_ready:%H:%M}. Prices strictly inside the buffer keep the current side",
             ]},
             {"kind": "entry_long", "title": "Above the reference", "conditions": [
                 (f"Go long when the signal price first trades {above} or returns from below" if direct else
@@ -376,7 +377,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         self._signal_instrument = "NIFTY spot" if self._uses_atm else symbol
         self._replay = OpeningCloseReversalReplay(
             self.ctx, self.params.replay_path, trailing_stop_stages=self.trailing_stop_stages,
-            reference_ready=self.reference_ready, cross_offset=self.cross_offset,
+            reference_ready=self.reference_ready, cross_offsets=self.cross_offsets,
             require_opening_sequence=self._uses_atm,
         )
         self.legs: _OpeningCloseATMOptions | _OpeningCloseInstrument | None = None
@@ -653,7 +654,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         if reference is None:
             return False
         self._reference = reference
-        self._cross_prices = opening_close_cross_prices(reference, self.cross_offset)
+        self._cross_prices = opening_close_cross_prices(reference, self.cross_offsets)
         return True
 
     def _prepare_entry_options(self) -> None:
