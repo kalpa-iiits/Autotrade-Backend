@@ -41,6 +41,7 @@ class StrategyInstance(Base):
     # Either way max_order_qty and max_position (from code) cap it.
     size_mode: Mapped[str] = mapped_column(String(8), default="fixed", server_default="fixed")
     fixed_quantity: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    opening_option_lots: Mapped[int | None] = mapped_column(Integer, nullable=True)
     capital_per_trade: Mapped[Decimal | None] = mapped_column(Money, nullable=True)
     max_order_qty: Mapped[int] = mapped_column(Integer)
     max_position: Mapped[int] = mapped_column(Integer)  # absolute net quantity

@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from collections import defaultdict
+from contextlib import AsyncExitStack
 from datetime import date, datetime, time, timedelta
 from math import isfinite
 from typing import TYPE_CHECKING
@@ -29,6 +30,18 @@ WARM_UP = time(9, 13)
 SELECT_AT = time(9, 14)
 RELEASE_AT = time(15, 30)
 STRIKE_STEP = 100
+
+
+def opening_lot_size(row: StrategyInstance, live_lot: int = 0) -> int:
+    return live_lot or (row.strategy_state or {}).get("lot") or row.quantity
+
+
+def opening_lot_settings(row: StrategyInstance, lots: int, live_lot: int = 0) -> dict:
+    maximum = min(row.max_order_qty, row.max_position) // opening_lot_size(row, live_lot)
+    if not 1 <= lots <= maximum:
+        raise ValueError(f"{SIDES[row.deployment_key]} allows between 1 and {maximum} lots")
+    return {"size_mode": "fixed", "opening_option_lots": lots,
+            "fixed_quantity": None, "capital_per_trade": None}
 
 
 def select_pair(chain: list[OptionContract], spot: float, day: date) -> dict[str, OptionContract]:
@@ -69,8 +82,13 @@ class OpeningOptionPairs:
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
 
-    async def arm_pair(self, account_id: int) -> list[StrategyInstance]:
-        async with self.locks[account_id]:
+    async def arm_pair(self, account_id: int, lots: dict[str, int]) -> list[StrategyInstance]:
+        async with self.locks[account_id], AsyncExitStack() as locks:
+            live = {inst.config.deployment_key: inst for inst in self.runner.running.values()
+                    if inst.account_id == account_id and SIDES.get(inst.config.deployment_key) in lots}
+            for key in sorted(live):
+                await locks.enter_async_context(live[key].lock)
+            sizes = {}
             async with db.session() as session, session.begin():
                 rows = {row.deployment_key: row for row in await session.scalars(
                     select(StrategyInstance).where(StrategyInstance.account_id == account_id,
@@ -87,7 +105,14 @@ class OpeningOptionPairs:
                         session.add(row)
                     elif row.status == "archived":
                         row.status, row.last_error = "stopped", None
+                    if (side := SIDES[key]) in lots:
+                        sizes[key] = opening_lot_settings(row, lots[side], live[key].lot_size if key in live else 0)
+                        for field, value in sizes[key].items():
+                            setattr(row, field, value)
                     row.auto_armed = True
+            for key, inst in live.items():
+                for field, value in sizes[key].items():
+                    setattr(inst.config, field, value)
             self._attempted.discard(account_id)
             return list(rows.values())
 

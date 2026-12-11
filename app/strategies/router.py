@@ -29,7 +29,7 @@ from app.strategies.backtest import DEFAULT_CAPITAL, DEFAULT_SIZE_PCT, DEPLOYMEN
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import search_future_instruments, search_instruments, search_option_instruments
 from app.strategies.models import StrategyInstance, StrategySignal
-from app.strategies.opening_option_pairs import OPEN_REFERENCE_KEY, SIDES
+from app.strategies.opening_option_pairs import OPEN_REFERENCE_KEY, SIDES, opening_lot_settings, opening_lot_size
 from app.strategies.runner import RETRY_NOTE, StrategyError, StrategyRunner, signal_dict, sized_quantity
 
 router = APIRouter(prefix="/strategies", tags=["strategies"])
@@ -68,10 +68,13 @@ class InstanceCreate(Sizing):
 class InstanceUpdate(Sizing):
     symbol: str | None = Field(default=None, min_length=1, max_length=64)
     timeframe: str | None = None
+    opening_lots: int | None = Field(default=None, gt=0, strict=True)
 
 
 class OpeningOptionPairCreate(BaseModel):
     account_id: int
+    ce_lots: int | None = Field(default=None, gt=0, strict=True)
+    pe_lots: int | None = Field(default=None, gt=0, strict=True)
 
 
 class LatencyMetric(BaseModel):
@@ -202,11 +205,14 @@ async def _check_available_capital(row: StrategyInstance, sizing: dict, runner: 
 def _instance_dict(row: StrategyInstance, runner: StrategyRunner) -> dict:
     live = runner.running.get(row.id)
     dep = runner.deployments.get(row.deployment_key)
+    side = SIDES.get(row.deployment_key)
     # Strategies that trade derivative contracts expose their deployment quantity as one lot
     # (for example NIFTY: 65). Cash instruments use the broker's exchange lot, normally 1.
     lot_size = (live.lot_size if live and live.lot_size > 1 else
                 row.quantity if dep and not dep.strategy.capital_sizing
                 and not dep.strategy.uses_instrument_lot(row.symbol) else 1)
+    if side:
+        lot_size = opening_lot_size(row, live.lot_size if live else 0)
     locked = dep.strategy.fixed_quantity_for_timeframe(row.timeframe) if dep else None
     default_to_lot = bool(dep and dep.strategy.default_instrument_lot)
     total = locked if locked is not None else sized_quantity(
@@ -243,10 +249,17 @@ def _instance_dict(row: StrategyInstance, runner: StrategyRunner) -> dict:
         "pending_order_id": live.pending_order_id if live else None,
         "dropped_ticks": live.dropped_ticks if live else None,
     }
-    if side := SIDES.get(row.deployment_key):
+    if side:
         state = row.strategy_state or {}
+        lots = row.opening_option_lots
+        if lots is None:
+            if row.fixed_quantity is None:
+                lots = 1
+            elif row.fixed_quantity % lot_size == 0:
+                lots = row.fixed_quantity // lot_size
         data["opening_option"] = {
             "side": side, "armed": row.auto_armed, "selected_on": state.get("selection_day"),
+            "lots": lots, "max_lots": min(row.max_order_qty, row.max_position) // lot_size,
             "status": (live.strategy.opening_status(db.utcnow()) if live and live.strategy else None),
         }
     return data
@@ -581,7 +594,11 @@ async def arm_opening_option_pair(request: Request, body: OpeningOptionPairCreat
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Auto CE + PE requires a FYERS account")
     runner = _runner(request)
     _deployment(runner, OPEN_REFERENCE_KEY)
-    rows = await runner.opening_options.arm_pair(body.account_id)
+    lots = {side: count for side, count in (("CE", body.ce_lots), ("PE", body.pe_lots)) if count is not None}
+    try:
+        rows = await runner.opening_options.arm_pair(body.account_id, lots)
+    except ValueError as e:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
     return {"strategies": [_instance_dict(row, runner) for row in rows]}
 
 
@@ -674,6 +691,8 @@ async def update_instance(request: Request, instance_id: int, body: InstanceUpda
                                 "The 09:14 selector owns this leg's instrument and timeframe")
         async with runner.opening_options.locks[row.account_id]:
             return await _update_instance(runner, await _get(instance_id, user), body)
+    if body.opening_lots is not None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Opening lots apply to the auto option legs")
     return await _update_instance(runner, row, body)
 
 
@@ -709,6 +728,15 @@ async def _update_instance(runner: StrategyRunner, row: StrategyInstance, body: 
                             f"Instance #{other.id} ({other.status}) already uses {symbol} {timeframe}")
     sizing = _sizing(body, row, {"max_order_qty": row.max_order_qty, "max_position": row.max_position},
                      dep, timeframe=timeframe)
+    if body.opening_lots is not None:
+        if body.fixed_quantity is not None or body.capital_per_trade is not None:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Set either lots or units per trade")
+        try:
+            sizing = opening_lot_settings(row, body.opening_lots, live.lot_size if live else 0)
+        except ValueError as e:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
+    elif row.deployment_key in SIDES and "fixed_quantity" in body.model_fields_set:
+        sizing["opening_option_lots"] = None
     default_to_lot = bool(dep and dep.strategy.default_instrument_lot)
     lot_size = (live.lot_size if live and live.lot_size > 1 else
                 row.quantity if dep and not dep.strategy.capital_sizing and not default_to_lot else 1)
@@ -717,7 +745,8 @@ async def _update_instance(runner: StrategyRunner, row: StrategyInstance, body: 
         if total % lot_size:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 f"Quantity must be a whole number of {lot_size}-unit lots")
-    await _check_available_capital(row, sizing, runner, dep)
+    if body.opening_lots is None:
+        await _check_available_capital(row, sizing, runner, dep)
 
     # Serialize a live edit with order submission. Once the database commit completes, the
     # same values are copied into the runner's execution config before its lock is released.

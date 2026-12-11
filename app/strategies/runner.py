@@ -329,6 +329,9 @@ def sized_quantity(
     """Units per trade under the instance's sizing: its fixed quantity (default: the code's),
     or as many whole lots as `capital_per_trade` pays for at `price`. Never above the code's
     max_order_qty / max_position. 0 when capital sizing has no price yet or can't pay for a lot."""
+    if config.opening_option_lots is not None:
+        units = config.opening_option_lots * lot
+        return units if 0 < units <= min(config.max_order_qty, config.max_position) else 0
     if config.size_mode == "capital":
         if not config.capital_per_trade or not price or price <= 0:
             return 0

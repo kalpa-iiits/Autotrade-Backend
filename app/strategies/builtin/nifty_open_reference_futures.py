@@ -38,6 +38,7 @@ class NiftyOpenReferenceFutures(Strategy):
     default_timeframe = "1m"
     capital_sizing = False
     default_instrument_lot = True
+    allow_recovery_with_invalid_size = False
     primary_symbol_only = True
     track_primary_entry_fill = True
     reconcile_closed_contract_history = False
@@ -87,7 +88,9 @@ class NiftyOpenReferenceFutures(Strategy):
             raise ValueError("Reconcile positions and orders on the previously selected contract before starting")
         quantity = self.ctx.quantity
         if not self.ctx.lot_size or not quantity or quantity % self.ctx.lot_size:
-            raise ValueError("Configure a whole lot using the selected contract's broker lot size")
+            if not self.allow_recovery_with_invalid_size or not (self.ctx.position or self.ctx.order_pending):
+                raise ValueError("Configure a whole-lot quantity within the selected contract's order limits")
+            self.ctx.log("Entry quantity is invalid for the selected contract", level=logging.WARNING)
         self._is_option = OPTION_SYMBOL.search(self.ctx.symbol) is not None
         self._require_trade_epoch = self.ctx.broker_name == "fyers"
         if self._is_option and self._require_trade_epoch:
@@ -213,7 +216,7 @@ class NiftyOpenReferenceFutures(Strategy):
         if tick.received_ns is not None and monotonic_ns() - tick.received_ns > MAX_ENTRY_TICK_AGE_NS:
             return
         quantity = self.ctx.quantity
-        if not quantity or quantity % self.ctx.lot_size:
+        if not self.ctx.lot_size or not quantity or quantity % self.ctx.lot_size:
             return
         reason = "09:15 premium breakout" if self._is_option else "09:15 reference breakout"
         self.ctx.start_execution_trace("entry", flat_ns=monotonic_ns() if after_flat else None)
@@ -291,6 +294,7 @@ class NiftyPreopenOptionReference(NiftyOpenReferenceFutures):
     name = "nifty_preopen_option_reference"
     description = "Trade this option's own 09:15 premium after the 09:14 NIFTY strike selection."
     required_execution_broker = "fyers"
+    allow_recovery_with_invalid_size = True
 
     async def on_start(self) -> None:
         state = self.ctx.strategy_state

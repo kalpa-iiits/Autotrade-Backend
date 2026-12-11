@@ -53,7 +53,8 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch):
     monkeypatch.setattr(broker, "subscribe", subscribe)
     monkeypatch.setattr(broker, "unsubscribe", unsubscribe)
     monkeypatch.setattr(broker, "stream_index_snapshot", snapshot)
-    monkeypatch.setattr(broker, "get_lot_size", AsyncMock(return_value=65))
+    broker_lot = AsyncMock(return_value=65)
+    monkeypatch.setattr(broker, "get_lot_size", broker_lot)
     monkeypatch.setattr(broker, "get_tick_size", AsyncMock(return_value=0.05))
     broker.prices.update({call.symbol: 120, put.symbol: 105})
     quoted = {call.symbol}
@@ -68,11 +69,22 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch):
     rest_depth = AsyncMock(side_effect=AssertionError("Entry consulted REST depth"))
     monkeypatch.setattr(broker, "get_depth", rest_depth)
 
-    response = client.post("/api/strategies/opening-option-pair", headers=AUTH, json={"account_id": ACCOUNT})
+    invalid = client.post("/api/strategies/opening-option-pair", headers=AUTH,
+                          json={"account_id": ACCOUNT, "ce_lots": 2, "pe_lots": 80})
+    assert invalid.status_code == 422 and "PE allows" in invalid.json()["detail"]
+    assert client.get("/api/strategies", headers=AUTH).json()["strategies"] == []
+
+    response = client.post("/api/strategies/opening-option-pair", headers=AUTH,
+                           json={"account_id": ACCOUNT, "ce_lots": 2, "pe_lots": 3})
     assert response.status_code == 201, response.text
     ids = {row["opening_option"]["side"]: row["id"] for row in response.json()["strategies"]}
     assert all(row["opening_option"]["armed"] for row in response.json()["strategies"])
+    assert {row["opening_option"]["side"]: row["opening_option"]["lots"]
+            for row in response.json()["strategies"]} == {"CE": 2, "PE": 3}
     assert not runner.running
+    edited = client.patch(f"/api/strategies/{ids['CE']}", headers=AUTH, json={"opening_lots": 4})
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["opening_option"]["lots"] == 4
 
     run(client, runner.opening_options.prepare, now[0])
     snapshot.assert_not_called()
@@ -99,11 +111,11 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch):
     now[0] += timedelta(seconds=1)
     run(client, tick, call, 120.50)
     run(client, tick, put, 105.50)
-    assert runner.running[ids["CE"]].position == 65
+    assert runner.running[ids["CE"]].position == 260
     assert runner.running[ids["PE"]].position == 0
     quoted.add(put.symbol)
     run(client, tick, put, 105.55)
-    assert runner.running[ids["PE"]].position == 65
+    assert runner.running[ids["PE"]].position == 195
     rest_depth.assert_not_called()
 
     async def checkpoints():
@@ -122,9 +134,16 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch):
     run(client, runner.stop, ids["CE"])
     run(client, runner.start, ids["CE"])
     recovered = runner.running[ids["CE"]]
-    assert recovered.position == 65
+    assert recovered.position == 260
     assert recovered.strategy.opening_status(now[0]) == "Opening reference captured"
     assert snapshot.call_count == 1
+
+    resized = client.post("/api/strategies/opening-option-pair", headers=AUTH,
+                          json={"account_id": ACCOUNT, "pe_lots": 5})
+    assert resized.status_code == 201, resized.text
+    assert runner.running[ids["CE"]].strategy.ctx.quantity == 260
+    assert runner.running[ids["PE"]].strategy.ctx.quantity == 325
+    assert runner.running[ids["PE"]].position == 195
 
     # One settled leg can release its feed while the other still has exposure.
     now[0] += timedelta(seconds=1)
@@ -153,8 +172,11 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch):
     # The same symbols can be selected again, but the prior premiums are discarded.
     now[0] = PREOPEN + timedelta(days=1)
     snapshot.return_value = (24_342, int((now[0] - timedelta(minutes=6)).timestamp()))
+    broker_lot.return_value = 50
     run(client, runner.opening_options.prepare, now[0])
     assert set(runner.running) == set(ids.values())
+    assert runner.running[ids["CE"]].strategy.ctx.quantity == 200
+    assert runner.running[ids["PE"]].strategy.ctx.quantity == 250
     assert all("opening_reference" not in state for state in run(client, checkpoints).values())
     now[0] += timedelta(minutes=1)
     run(client, tick, call, 123)
