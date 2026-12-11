@@ -66,7 +66,7 @@ NIFTY_SECOND_CANDLE_BREAKOUT = Deployment(
 DEPLOYMENTS: list[Deployment] = [
     Deployment(
         key="nifty-open-reference-futures-1pt",
-        label=f"09:15 Opening Reference · Futures and Options · SL 1 · TP {OPEN_REFERENCE_TARGET_POINTS}",
+        label=f"09:15 Opening Reference · Long Only · SL 1 · TP {OPEN_REFERENCE_TARGET_POINTS}",
         strategy=NiftyOpenReferenceFutures,
         quantity=65,
         max_order_qty=1_800,

@@ -33,7 +33,6 @@ class Context:
         self.order_pending = False
         self.fill = None
         self.hold_close = False
-        self.reject_reversal = False
         self.orders = []
         self.pending_order_symbols = set()
         self.recoverable_strategy_state = None
@@ -52,26 +51,11 @@ class Context:
         return self.fill
 
     async def buy(self, quantity, reason, *, product, submit_before):
-        await self._open(quantity, product, submit_before)
-
-    async def sell(self, quantity, reason, *, product, submit_before):
-        await self._open(-quantity, product, submit_before)
-
-    async def _open(self, quantity, product, deadline):
-        assert not self.order_pending
-        assert product == Product.DELIVERY and deadline.time() == time(9, 19)
-        if self.position:
-            assert self.position * quantity < 0 and abs(quantity) > abs(self.position)
-            self.orders.append(("reverse", quantity))
-            if self.reject_reversal:
-                return
-            if self.hold_close:
-                self.order_pending = True
-                return
-        else:
-            self.orders.append(("entry", quantity))
-        self.position += quantity
-        self.fill = (25_001.10 if quantity > 0 else 24_999.00, 0)
+        assert not self.order_pending and not self.position and quantity > 0
+        assert product == Product.DELIVERY and submit_before.time() == time(9, 19)
+        self.orders.append(("entry", quantity))
+        self.position = quantity
+        self.fill = (25_001.10, 0)
 
     async def close_position(self, symbol, quantity, reason, *, product):
         assert symbol == self.symbol and quantity == self.position and product == Product.DELIVERY
@@ -96,7 +80,7 @@ def strategy(monkeypatch, ctx, start=None):
     return opening.NiftyOpenReferenceFutures(opening.NiftyOpenReferenceFutures.Params(), ctx)
 
 
-def test_actual_fill_stop_submits_one_net_reversal(monkeypatch):
+def test_actual_fill_stop_closes_long_with_no_short_entry(monkeypatch):
     ctx = Context()
     rule = strategy(monkeypatch, ctx)
 
@@ -108,16 +92,12 @@ def test_actual_fill_stop_submits_one_net_reversal(monkeypatch):
         await rule.on_tick(tick(25_000.50, second=1))
         await rule.on_tick(tick(25_000.20, second=2))
         assert ctx.position == 65  # The actual long fill was 25001.10.
-        ctx.hold_close = True
         await rule.on_tick(tick(24_999.50, second=3))
-        assert ctx.orders == [("entry", 65), ("reverse", -130)]
-        assert rule.submission_recovery_state()["option_reversal_from"] == 65
-        assert ctx.position == 65
-        ctx.order_pending = False
-        ctx.position = -65
-        ctx.fill = (24_999.50, 0)
-        await rule.on_clock(DAY.replace(hour=9, minute=15, second=3))
-        assert ctx.orders == [("entry", 65), ("reverse", -130)]
+        await rule.on_tick(tick(24_999.00, second=4))
+        assert ctx.orders == [("entry", 65), ("close", "1-point stop")]
+        assert ctx.position == 0
+        await rule.on_tick(tick(25_000.50, second=5))
+        assert ctx.orders[-1] == ("entry", 65)
 
     asyncio.run(run())
 
@@ -146,25 +126,18 @@ def test_target_rearms_only_at_reference_and_cutoff_keeps_position(monkeypatch):
     asyncio.run(run())
 
 
-def test_rejected_reversal_closes_and_waits_for_reference(monkeypatch):
+def test_opening_breakout_buys_only_at_the_upper_trigger(monkeypatch):
     ctx = Context()
-    ctx.reject_reversal = True
     rule = strategy(monkeypatch, ctx)
 
     async def run():
         await rule.on_start()
         await rule.on_tick(tick(25_000))
-        await rule.on_tick(tick(25_000.50, second=1))
-        await rule.on_tick(tick(24_999.50, second=2))
-        await rule.on_tick(tick(24_999.00, second=3))
-        assert ctx.position == 0
-        assert ctx.orders == [
-            ("entry", 65), ("reverse", -130), ("close", "1-point stop; reversal did not complete"),
-        ]
-        await rule.on_tick(tick(25_000, second=4))
-        await rule.on_tick(tick(24_999.50, second=5))
-        assert ctx.position == -65
-        assert ctx.orders[-1] == ("entry", -65)
+        await rule.on_tick(tick(24_999.50, second=1))
+        await rule.on_tick(tick(25_000.49, second=2))
+        assert ctx.position == 0 and ctx.orders == []
+        await rule.on_tick(tick(25_000.50, second=3))
+        assert ctx.position == 65 and ctx.orders == [("entry", 65)]
 
     asyncio.run(run())
 
@@ -190,13 +163,13 @@ def test_same_side_stop_and_delayed_flat_across_entry_cutoff(monkeypatch):
         await rule.on_tick(tick(24_999, minute=19))
         assert ctx.orders == [
             ("entry", 65), ("close", "1-point stop"),
-            ("entry", 65), ("reverse", -130),
+            ("entry", 65), ("close", "1-point stop"),
         ]
 
     asyncio.run(run())
 
 
-def test_restart_protects_remaining_quantity_after_partial_reversal_cancels(monkeypatch):
+def test_restart_cancels_legacy_reversal_and_closes_residual_long(monkeypatch):
     ctx = Context()
     ctx.position = 30
     ctx.order_pending = True
@@ -204,14 +177,17 @@ def test_restart_protects_remaining_quantity_after_partial_reversal_cancels(monk
     now = DAY.replace(hour=9, minute=16)
     rule = strategy(monkeypatch, ctx, now)
 
+    async def cancel(symbol, reason):
+        ctx.orders.append(("cancel", reason))
+        ctx.order_pending = False
+
+    ctx.cancel_symbol_entry = cancel
+
     async def run():
         await rule.on_start()
         await rule.on_clock(now)
-        assert ctx.orders == []
-        ctx.order_pending = False
-        await rule.on_clock(now)
         assert ctx.position == 0
-        assert ctx.orders == [("close", "1-point stop; reversal did not complete")]
+        assert ctx.orders == [("cancel", "Cancel entry remaining from restart"), ("close", "1-point stop")]
 
     asyncio.run(run())
 
@@ -231,6 +207,50 @@ def test_cold_start_protects_reconciled_position(monkeypatch):
         assert ctx.orders == [("close", "1-point stop")]
 
     asyncio.run(run())
+
+
+def test_restart_cancels_owned_legacy_short_entry_before_the_open(deploy, monkeypatch):
+    symbol = Context.symbol
+    deployment = Deployment(
+        key="reference-legacy-short-test", strategy=opening.NiftyOpenReferenceFutures,
+        symbol=symbol, quantity=65, max_order_qty=130, max_position=65, max_orders_per_day=100,
+    )
+    client = deploy(deployment)
+    instance_id = by_key(client, deployment.key)["id"]
+    runner = client.app.state.strategy_runner
+    service = runtime(client).service
+    broker = service.broker
+    broker.prices[symbol] = 25_000
+    monkeypatch.setattr(broker, "get_lot_size", AsyncMock(return_value=65))
+    now = DAY.replace(hour=9, minute=14)
+    monkeypatch.setattr(opening, "utcnow", lambda: now)
+    monkeypatch.setattr(runner_module, "utcnow", lambda: now)
+
+    async def place_legacy_entry():
+        order = await service.place_order(PlaceOrder(
+            action="place_order", symbol=symbol, side=Side.SELL, quantity=65,
+            order_type=OrderType.LIMIT, limit_price=25_001, product=Product.DELIVERY,
+        ))
+        assert order.status == OrderStatus.OPEN
+        await broker._drain_order_updates()
+        await runner._record(runner_module.StrategySignal(
+            instance_id=instance_id, symbol=symbol, side=Side.SELL.value, quantity=65,
+            order_id=order.id, outcome="placed",
+        ), service.account_id)
+        return order.id
+
+    order_id = run(client, place_legacy_entry)
+    start_strategy(client, deployment.key)
+    inst = runner.running[instance_id]
+
+    async def check_clock():
+        inst.enqueue(runner_module.Clock(now))
+        await inst.ticks.join()
+
+    run(client, check_clock)
+    assert broker.orders[order_id].status == OrderStatus.CANCELLED
+    assert inst.position == 0 and not inst.pending_order_ids
+    assert set(broker.orders) == {order_id}
 
 
 def test_stop_submits_while_reconciliation_error_remains(monkeypatch):
@@ -381,7 +401,7 @@ def test_stream_dispatch_and_cutoff_through_runner(
             await asyncio.sleep(0.01)
         pytest.fail("The prior order did not finish recording")
 
-    async def run_first_reversal():
+    async def run_first_stop():
         finalize_entry = asyncio.Event()
         entry_is_recording = asyncio.Event()
         release_audit = asyncio.Event()
@@ -416,61 +436,38 @@ def test_stream_dispatch_and_cutoff_through_runner(
                 assert (inst.account_id, symbol) in runner._durable_unknown_symbols
                 await asyncio.wait_for(stream(reference - 1.00, opening_at + timedelta(seconds=2)), 1)
                 assert not audit.done()
-                assert inst.position == -lot
+                assert inst.position == 0
             finally:
                 release_audit.set()
                 finalize_entry.set()
                 await audit
 
     opening_at = DAY.replace(hour=9, minute=15)
-    run(client, run_first_reversal)
+    run(client, run_first_stop)
     assert placements[0][4]["dispatch_target_ms"] == 2.0
     assert placements[0][4]["signal_to_broker_dispatch_ms"] >= 0
     if stream_book:
         assert placements[0][5] == 10.51
         assert placements[0][4]["initial_price_source"] == "stream"
 
-    assert inst.symbol_entry_fills[symbol][0] == reference - 1.00
-
     run(client, wait_for_order_records)
-    inst.symbol_entry_fills.clear()
-    run(client, runner._restore_primary_entry_fill, inst)
-    assert inst.symbol_entry_fills[symbol][0] == reference - 1.00
-
     run(client, stream, reference + 1.00, DAY.replace(hour=9, minute=18, second=58))
     assert inst.position == lot
     assert inst.symbol_entry_fills[symbol][0] == reference + 1.00
 
-    async def cutoff_stop():
-        await wait_for_order_records()
-        release_record = asyncio.Event()
-        original_record = runner._record
-
-        async def record(signal, account_id):
-            if signal.outcome != "placed":
-                await release_record.wait()
-            await original_record(signal, account_id)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(runner, "_record", record)
-            try:
-                await asyncio.wait_for(stream(
-                    reference - 1.00, DAY.replace(hour=9, minute=18, second=59),
-                    DAY.replace(hour=9, minute=19),
-                ), 1)
-                assert inst.position == 0
-            finally:
-                release_record.set()
-                await runner.drain()
-
-    run(client, cutoff_stop)
+    run(client, wait_for_order_records)
+    inst.symbol_entry_fills.clear()
+    run(client, runner._restore_primary_entry_fill, inst)
+    assert inst.symbol_entry_fills[symbol][0] == reference + 1.00
+    run(client, stream, reference - 1.00, DAY.replace(hour=9, minute=19))
+    run(client, stream, reference + 1.00, DAY.replace(hour=9, minute=19, second=1))
     assert inst.reconciliation_error
     assert inst.positions == {}
     assert broker.positions[hedge].quantity == 65
     assert [p[:4] for p in placements] == [
         (Side.BUY, Product.DELIVERY, order_type, lot),
-        (Side.SELL, Product.DELIVERY, order_type, 2 * lot),
-        (Side.BUY, Product.DELIVERY, order_type, 2 * lot),
+        (Side.SELL, Product.DELIVERY, order_type, lot),
+        (Side.BUY, Product.DELIVERY, order_type, lot),
         (Side.SELL, Product.DELIVERY, order_type, lot),
     ]
 
@@ -527,12 +524,13 @@ def test_fyers_option_entry_uses_selected_premium_and_streamed_book(monkeypatch)
         await rule.on_tick(Tick("NSE:NIFTY26DECFUT", 25_000, at, traded_epoch=int(at.timestamp())))
         await rule.on_tick(Tick(ctx.symbol, 100, at, traded_epoch=int(at.timestamp())))
         await rule.on_tick(Tick(ctx.symbol, 99.50, at, traded_epoch=int(at.timestamp())))
+        await rule.on_tick(Tick(ctx.symbol, 100.50, at, traded_epoch=int(at.timestamp())))
 
     asyncio.run(run())
-    ctx.buy.assert_not_called()
-    ctx.sell.assert_awaited_once()
-    assert ctx.sell.call_args.args[0] == 65
-    limits = ctx.sell.call_args.kwargs["option_entry_limits"]
+    ctx.sell.assert_not_called()
+    ctx.buy.assert_awaited_once()
+    assert ctx.buy.call_args.args[0] == 65
+    limits = ctx.buy.call_args.kwargs["option_entry_limits"]
     assert limits.stream_only and limits.max_quote_age_ms == 250
     assert limits.submit_before.time() == time(9, 19)
     assert rule.best_option_quote_age_ms == 250

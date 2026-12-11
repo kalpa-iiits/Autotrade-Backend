@@ -6409,7 +6409,13 @@ class StrategyRunner:
             )))
             entry = next((order for order in orders if order.id == inst.entry_order_id), None)
             for order in orders:
-                if order.id in inst.pending_order_ids and order.filled_quantity and order.filled_price is not None:
+                if order.id not in inst.pending_order_ids:
+                    continue
+                remaining = order.quantity - (order.filled_quantity or 0)
+                self._order_closing[(inst.account_id, order.id)] = self._is_closing_order(
+                    inst, order.symbol, Side(order.side), remaining,
+                )
+                if order.filled_quantity and order.filled_price is not None:
                     inst.pending_primary_fill_averages[order.id] = float(order.filled_price)
             if entry is None or entry.filled_price is None:
                 return
