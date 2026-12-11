@@ -82,6 +82,7 @@ async def _services(app: FastAPI):
         await accounts.resync_all()
         await runner.resume()  # ones that were running before the restart
         app.state.auto_login.start()  # each morning's Fyers / Zerodha login (and a catch-up now if due)
+        runner.opening_options.start()
     except BaseException:
         # Startup failed after brokers connected: close their sockets, or their threads
         # keep the process alive in a state that serves nothing.
@@ -90,6 +91,7 @@ async def _services(app: FastAPI):
         raise
     yield
     await app.state.auto_login.stop()
+    await runner.opening_options.close()
     # Stop new strategy work first, then close/drain broker sockets while the runner still keeps
     # order ownership. Only then may it finish telemetry tasks and discard in-memory attribution.
     await runner.quiesce()

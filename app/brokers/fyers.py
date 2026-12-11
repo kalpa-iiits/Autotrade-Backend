@@ -420,6 +420,7 @@ class FyersBroker(Broker):
         self._order_socket = None
         self._symbols: set[str] = set()
         self._live_depth: dict[str, tuple[float, Depth]] = {}
+        self._index_snapshots: dict[str, tuple[float, int]] = {}
         self._data_generation = 0
         self._order_connects = 0
         self._socket_errors: dict[str, str] = {}  # "data"/"order" -> last error, until it reconnects
@@ -507,6 +508,7 @@ class FyersBroker(Broker):
                 log.warning("Error while closing %s", type(sock).__name__, exc_info=True)
         self._data_socket = self._order_socket = None
         self._live_depth.clear()
+        self._index_snapshots.clear()
         events = self._events
         if events is not None and self._pump is not None:
             try:
@@ -527,6 +529,7 @@ class FyersBroker(Broker):
         # A market update already queued before shutdown may have repopulated the cache while
         # the event pump drained. A stopped broker must expose no stale streamed book.
         self._live_depth.clear()
+        self._index_snapshots.clear()
         await self._drain_order_updates(timeout=SHUTDOWN_DRAIN_TIMEOUT)
         self._async_order_results.clear()
         self._async_existing_action_targets.clear()
@@ -589,6 +592,7 @@ class FyersBroker(Broker):
         # Increment before clearing/re-subscribing so the first new-generation message is valid.
         self._data_generation += 1
         self._live_depth.clear()
+        self._index_snapshots.clear()
         if self._symbols:
             self._data_socket.subscribe(symbols=sorted(self._symbols), data_type="SymbolUpdate")
         # The SDK calls this ~2s into every attempt, even a failing one: only a live socket counts.
@@ -668,6 +672,14 @@ class FyersBroker(Broker):
             except (TypeError, ValueError):
                 return 0.0
             return price if math.isfinite(price) and price > 0 else 0.0
+
+        if symbol.endswith("-INDEX"):
+            epoch = message.get("exch_feed_time")
+            price = positive_price(message["ltp"])
+            if type(epoch) is int and epoch > 0 and price:
+                previous = self._index_snapshots.get(symbol)
+                if previous is None or previous[1] <= epoch:
+                    self._index_snapshots[symbol] = (price, epoch)
 
         bid = positive_price(message.get("bid_price"))
         ask = positive_price(message.get("ask_price"))
@@ -846,6 +858,7 @@ class FyersBroker(Broker):
         self._symbols -= gone
         for symbol in gone:
             self._live_depth.pop(symbol, None)
+            self._index_snapshots.pop(symbol, None)
         await asyncio.to_thread(
             self._data_socket.unsubscribe, symbols=sorted(gone), data_type="SymbolUpdate"
         )
@@ -1450,6 +1463,9 @@ class FyersBroker(Broker):
             if age < 0 or age > LIVE_BBO_MAX_AGE:
                 self._live_depth.pop(symbol, None)
         return None
+
+    def stream_index_snapshot(self, symbol: str) -> tuple[float, int] | None:
+        return self._index_snapshots.get(symbol)
 
     async def get_quotes(self, symbols: list[str]) -> dict[str, float]:
         resp = await asyncio.to_thread(self._model.quotes, {"symbols": ",".join(symbols)})

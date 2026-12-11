@@ -1,0 +1,133 @@
+from datetime import datetime, timedelta
+from time import monotonic_ns
+from unittest.mock import AsyncMock, Mock
+
+from sqlalchemy import select
+
+from app.accounts.models import BrokerAccount
+from app.brokers.base import Depth, OptionContract
+from app.core import broker_service, db
+from app.strategies import runner as runner_module
+from app.strategies.builtin import nifty_open_reference_futures as opening
+from app.strategies.models import StrategyInstance
+from app.strategies.opening_option_pairs import LEG_KEYS, NIFTY_SPOT, select_pair
+from tests.conftest import ACCOUNT, AUTH, run, runtime
+
+
+PREOPEN = datetime(2026, 12, 10, 9, 14, tzinfo=opening.IST)
+EXPIRY = PREOPEN.date() + timedelta(days=5)
+
+
+def option(strike, kind, expiry=EXPIRY):
+    return OptionContract(f"NSE:NIFTY26DEC{strike}{kind}", kind, strike, expiry, 65)
+
+
+def test_strikes_are_on_grid_strictly_over_100_itm_for_same_expiry():
+    chain = [option(strike, kind) for strike in range(24_100, 24_601, 50) for kind in LEG_KEYS]
+    chain.append(option(24_300, "CE", EXPIRY + timedelta(days=7)))
+    assert select_pair(chain, 24_342, PREOPEN.date()) == {"CE": option(24_200, "CE"), "PE": option(24_500, "PE")}
+    assert select_pair(chain, 24_300, PREOPEN.date()) == {"CE": option(24_100, "CE"), "PE": option(24_500, "PE")}
+
+
+def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch):
+    runner = client.app.state.strategy_runner
+    service = runtime(client).service
+    broker = service.broker
+    monkeypatch.setattr(service, "name", "fyers")
+    now = [PREOPEN - timedelta(minutes=1)]
+    for module in (db, opening, runner_module, broker_service):
+        monkeypatch.setattr(module, "utcnow", lambda: now[0])
+
+    async def setup_account():
+        async with db.session() as session, session.begin():
+            account = await session.get(BrokerAccount, ACCOUNT)
+            account.broker = "fyers"
+
+    run(client, setup_account)
+    call, put = option(24_200, "CE"), option(24_500, "PE")
+    chain = AsyncMock(return_value=[call, put])
+    subscribe = AsyncMock()
+    unsubscribe = AsyncMock()
+    snapshot = Mock(return_value=(24_342, int((PREOPEN - timedelta(minutes=6)).timestamp())))
+    monkeypatch.setattr(broker, "get_option_contracts", chain)
+    monkeypatch.setattr(broker, "subscribe", subscribe)
+    monkeypatch.setattr(broker, "unsubscribe", unsubscribe)
+    monkeypatch.setattr(broker, "stream_index_snapshot", snapshot)
+    monkeypatch.setattr(broker, "get_lot_size", AsyncMock(return_value=65))
+    monkeypatch.setattr(broker, "get_tick_size", AsyncMock(return_value=0.05))
+    broker.prices.update({call.symbol: 120, put.symbol: 105})
+    quoted = {call.symbol}
+
+    async def stream_depth(symbol, **kwargs):
+        if symbol not in quoted:
+            return None
+        price = broker.prices[symbol]
+        return Depth(bid=price - 0.05, ask=price, source="stream", age_ms=0)
+
+    monkeypatch.setattr(broker, "get_stream_depth", stream_depth)
+    rest_depth = AsyncMock(side_effect=AssertionError("Entry consulted REST depth"))
+    monkeypatch.setattr(broker, "get_depth", rest_depth)
+
+    response = client.post("/api/strategies/opening-option-pair", headers=AUTH, json={"account_id": ACCOUNT})
+    assert response.status_code == 201, response.text
+    ids = {row["opening_option"]["side"]: row["id"] for row in response.json()["strategies"]}
+    assert all(row["opening_option"]["armed"] for row in response.json()["strategies"])
+    assert not runner.running
+
+    run(client, runner.opening_options.prepare, now[0])
+    snapshot.assert_not_called()
+    now[0] = PREOPEN
+    run(client, runner.opening_options.prepare, now[0])
+    run(client, runner.opening_options.prepare, now[0])
+    snapshot.assert_called_once_with(NIFTY_SPOT)
+    chain.assert_awaited_once_with(NIFTY_SPOT)
+    assert subscribe.await_args_list[0].args == ([NIFTY_SPOT],)
+    assert subscribe.await_args_list[1].args == (sorted([call.symbol, put.symbol]),)
+    unsubscribe.assert_awaited_once_with([NIFTY_SPOT])
+    assert runner.running[ids["CE"]].symbol == call.symbol
+    assert runner.running[ids["PE"]].symbol == put.symbol
+
+    async def tick(contract, price):
+        broker.prices[contract.symbol] = price
+        await runner.on_tick(ACCOUNT, contract.symbol, price, at=now[0], received_ns=monotonic_ns(),
+                             traded_epoch=int(now[0].timestamp()))
+        await runner.running[ids[contract.kind]].ticks.join()
+
+    now[0] = PREOPEN + timedelta(minutes=1)
+    run(client, tick, call, 120)
+    run(client, tick, put, 105)
+    now[0] += timedelta(seconds=1)
+    run(client, tick, call, 120.50)
+    run(client, tick, put, 105.50)
+    assert runner.running[ids["CE"]].position == 65
+    assert runner.running[ids["PE"]].position == 0
+    quoted.add(put.symbol)
+    run(client, tick, put, 105.55)
+    assert runner.running[ids["PE"]].position == 65
+    rest_depth.assert_not_called()
+
+    async def checkpoints():
+        await runner.drain()
+        async with db.session() as session:
+            rows = (await session.scalars(select(StrategyInstance).where(StrategyInstance.id.in_(ids.values())))).all()
+        return {row.id: row.strategy_state for row in rows}
+
+    saved = run(client, checkpoints)
+    assert saved[ids["CE"]]["opening_reference"] == 12_000
+    assert saved[ids["PE"]]["opening_reference"] == 10_500
+    timing = client.get(f"/api/strategies/{ids['CE']}/latency", headers=AUTH).json()["tick_to_dispatch"]
+    assert timing["samples"] == 1
+    assert timing["p50_ms"] == timing["p95_ms"] == timing["p99_ms"]
+
+    run(client, runner.stop, ids["CE"])
+    run(client, runner.start, ids["CE"])
+    recovered = runner.running[ids["CE"]]
+    assert recovered.position == 65
+    assert recovered.strategy.opening_status(now[0]) == "Opening reference captured"
+    assert snapshot.call_count == 1
+
+    stopped = client.post("/api/strategies/stop-all", headers=AUTH)
+    assert set(stopped.json()["stopped"]) == set(ids.values())
+    for instance_id in ids.values():
+        leg = client.get(f"/api/strategies/{instance_id}", headers=AUTH).json()
+        assert not leg["opening_option"]["armed"]

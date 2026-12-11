@@ -25,7 +25,9 @@ from app.strategies.builtin.nifty_immediate_100_reversal_atm_options import Nift
 from app.strategies.builtin.nifty_open_reference_futures import (
     TARGET_POINTS as OPEN_REFERENCE_TARGET_POINTS,
     NiftyOpenReferenceFutures,
+    NiftyPreopenOptionReference,
 )
+from app.strategies.opening_option_pairs import LEG_KEYS, OPEN_REFERENCE_KEY
 from app.strategies.builtin.nifty_opening_close_reversal_atm_options import (
     NIFTY_SPOT,
     NiftyOpeningCloseReversalATMOptions,
@@ -63,16 +65,20 @@ NIFTY_SECOND_CANDLE_BREAKOUT = Deployment(
 )
 
 
+OPEN_REFERENCE = Deployment(
+    key=OPEN_REFERENCE_KEY,
+    label=f"09:15 Opening Reference · Long Only · SL 1 · TP {OPEN_REFERENCE_TARGET_POINTS}",
+    strategy=NiftyOpenReferenceFutures,
+    quantity=65,
+    max_order_qty=1_800,
+    max_position=1_800,
+    max_orders_per_day=100_000,
+)
+
 DEPLOYMENTS: list[Deployment] = [
-    Deployment(
-        key="nifty-open-reference-futures-1pt",
-        label=f"09:15 Opening Reference · Long Only · SL 1 · TP {OPEN_REFERENCE_TARGET_POINTS}",
-        strategy=NiftyOpenReferenceFutures,
-        quantity=65,
-        max_order_qty=1_800,
-        max_position=1_800,
-        max_orders_per_day=100_000,
-    ),
+    OPEN_REFERENCE,
+    *[replace(OPEN_REFERENCE, key=key, strategy=NiftyPreopenOptionReference,
+              label=f"09:15 Opening Reference · Auto {side}") for side, key in LEG_KEYS.items()],
     Deployment(
         key="nifty-1100-ce-pe-breakout",
         label="NIFTY 11:00 CE/PE Breakout",

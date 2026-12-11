@@ -57,6 +57,7 @@ from app.strategies.broker_exit_reconciliation import EXIT_RECONCILIATION_SOURCE
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import NIFTY_OPTION_SYMBOL, OPTION_SYMBOL
 from app.strategies.models import StrategyInstance, StrategySignal
+from app.strategies.opening_option_pairs import SIDES, OpeningOptionPairs
 from app.trades.models import Fill, Position as TradePosition
 
 if TYPE_CHECKING:
@@ -555,6 +556,17 @@ class StrategyContext:
         """Persist a decision-state checkpoint. This is for transitions, not market ticks."""
         await self._runner.save_strategy_state(self._inst, state)
 
+    @property
+    def orders_today(self) -> int:
+        return self._inst.orders_today
+
+    def checkpoint_in_background(self, state: dict) -> None:
+        self._runner.checkpoint_in_background(self._inst, state)
+
+    @property
+    def auto_option_entry_enabled(self) -> bool:
+        return self._runner.opening_options.entry_enabled(self._inst.config)
+
     async def sync_execution(self) -> bool:
         """Replay missed broker fills and verify the strategy's execution state."""
         return await self._runner.sync_execution(self._inst)
@@ -914,6 +926,7 @@ class StrategyRunner:
         # Taken out of `running` but status not yet saved: drain() must still wait for these.
         self._stopping: dict[int, RunningInstance] = {}
         self.deployments: dict[str, Deployment] = {}
+        self.opening_options = OpeningOptionPairs(self)
         self.backtester = Backtester()  # the strategy pages' performance reports
         # (account id, order id) -> instance that placed it. Order ids are only unique per account.
         self._order_owner: dict[tuple[int, str], int] = {}
@@ -970,6 +983,7 @@ class StrategyRunner:
         self._option_books: dict[tuple[int, str], tuple[float, float, float]] = {}
         self._stream_prices: dict[tuple[int, str], tuple[float, float]] = {}
         self._subscription_tasks: set[asyncio.Task] = set()
+        self._strategy_checkpoints: dict[int, asyncio.Task] = {}
         self._execution_timing_tasks: set[asyncio.Task] = set()
         self._execution_timing_by_order: dict[tuple[int, str], asyncio.Task] = {}
         self._submission_reconcile_tasks: set[asyncio.Task] = set()
@@ -1379,6 +1393,7 @@ class StrategyRunner:
         symbols = {
             inst.symbol for inst in instances.values()
         }
+        symbols.update(self.opening_options.watches.get(account_id, ()))
         symbols.update(
             pending.request.symbol
             for pending in submissions
@@ -1417,6 +1432,9 @@ class StrategyRunner:
                     changed = any(getattr(row, k) != v for k, v in wanted.items())
                     for k, v in wanted.items():
                         setattr(row, k, v)
+                    if changed and row.auto_armed:
+                        row.auto_armed = False
+                        row.last_error = "Settings changed in code; arm it again"
                     if row.status == "removed":
                         row.status, row.last_error = "stopped", None
                     elif changed and row.status in ("running", "error"):
@@ -2891,6 +2909,8 @@ class StrategyRunner:
         try:
             if inst is not None:
                 await self._end_worker(inst)
+                if checkpoint := self._strategy_checkpoints.get(instance_id):
+                    await asyncio.shield(checkpoint)
                 if status == "stopped":
                     inst.reconciliation_error = None
                 if inst.strategy is not None:
@@ -3137,6 +3157,7 @@ class StrategyRunner:
             for tasks in task_sets:
                 tasks.difference_update({task for task in tasks if task.done()})
             pending = set().union(*task_sets, set(self._containment_tasks.values()))
+            pending.update(t for t in self._strategy_checkpoints.values() if not t.done())
             if not pending:
                 break
             remaining = deadline - asyncio.get_running_loop().time()
@@ -3144,6 +3165,7 @@ class StrategyRunner:
                 break
             await asyncio.wait(pending, timeout=remaining)
         pending = set().union(*task_sets, set(self._containment_tasks.values()))
+        pending.update(t for t in self._strategy_checkpoints.values() if not t.done())
         if pending:
             for task in pending:
                 task.cancel()
@@ -3456,6 +3478,7 @@ class StrategyRunner:
         background = {
             task for task in (
                 self._submission_persistence_tasks | self._signal_record_tasks
+                | set(self._strategy_checkpoints.values())
             )
             if not task.done()
         }
@@ -5186,6 +5209,9 @@ class StrategyRunner:
         def mark_dispatch(at_ns: int) -> None:
             if inst.reconciliation_error and not trade_during_reconciliation:
                 raise OrderError("Broker reconciliation is pending; strategy orders are paused")
+            if (not closing and inst.config.deployment_key in SIDES
+                    and not self.opening_options.entry_enabled(inst.config)):
+                raise OrderError("The auto option leg was disarmed before dispatch")
             if reversal_from and inst.position != reversal_from:
                 raise OrderError("Position changed before reversal dispatch")
             if reduce_only and not self._is_closing_order(inst, signal.symbol, side, quantity):
@@ -6048,6 +6074,28 @@ class StrategyRunner:
         inst.strategy_state = checkpoint
         inst.config.strategy_state = checkpoint
 
+    def checkpoint_in_background(self, inst: RunningInstance, state: dict) -> None:
+        previous = self._strategy_checkpoints.get(inst.id)
+
+        async def save() -> None:
+            if previous is not None:
+                await previous
+            try:
+                await self.save_strategy_state(inst, state)
+                await self.accounts.publish(inst.account_id, {
+                    "type": "strategy_opening_reference", "instance_id": inst.id,
+                })
+            except Exception:
+                log.exception("Could not save strategy %s checkpoint", inst.id)
+
+        task = self._strategy_checkpoints[inst.id] = asyncio.create_task(save())
+
+        def done(completed: asyncio.Task) -> None:
+            if self._strategy_checkpoints.get(inst.id) is completed:
+                del self._strategy_checkpoints[inst.id]
+
+        task.add_done_callback(done)
+
     def _schedule_signal_record(
         self,
         signal: StrategySignal,
@@ -6309,6 +6357,11 @@ class StrategyRunner:
 
     async def has_unsettled_execution(self, config: StrategyInstance) -> bool:
         """A stopped direct-contract strategy still owns its open orders and positions."""
+        live = self.running.get(config.id)
+        if live is not None and (any(live.positions.values()) or live.pending_order_ids or live.unknown_submission_ids):
+            return True
+        if (config.account_id, config.symbol) in self._durable_unknown_symbols:
+            return True
         if config.id in self._stopping or any(
             pending.instance_id == config.id for pending in self._pending_submissions.values()
         ):

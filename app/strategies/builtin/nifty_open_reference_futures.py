@@ -283,3 +283,56 @@ class NiftyOpenReferenceFutures(Strategy):
             await self._cancel_entries_if_needed(now)
         if self._exit_reason is not None:
             await self._finish_exit(now, self._latest_tick)
+
+
+class NiftyPreopenOptionReference(NiftyOpenReferenceFutures):
+    """Opening Reference on a single option bound by the shared 09:14 selector."""
+
+    name = "nifty_preopen_option_reference"
+    description = "Trade this option's own 09:15 premium after the 09:14 NIFTY strike selection."
+    required_execution_broker = "fyers"
+
+    async def on_start(self) -> None:
+        state = self.ctx.strategy_state
+        self._selection_day = date.fromisoformat(state["selection_day"])
+        self._reported_missed = False
+        if state["contract"] != self.ctx.symbol:
+            raise ValueError("The selected option does not match this instance")
+        await super().on_start()
+        saved_reference = state.get("opening_reference")
+        if self._day == self._selection_day and type(saved_reference) is int and saved_reference > 0:
+            self._reference = saved_reference
+            # After a restart, require a reference touch before risking another entry if a
+            # previous order may have consumed this breakout.
+            self._wait_for_reference = self.ctx.orders_today > 0
+
+    def _reset_day(self, now: datetime, *, allow_open: bool) -> None:
+        super()._reset_day(now, allow_open=allow_open and now.date() == self._selection_day)
+
+    async def on_tick(self, tick: Tick) -> None:
+        previous = self._reference
+        await super().on_tick(tick)
+        if self._reference != previous and self._day == self._selection_day:
+            self.ctx.checkpoint_in_background(self.ctx.strategy_state | {"opening_reference": self._reference})
+
+    async def on_clock(self, now: datetime) -> None:
+        await super().on_clock(now)
+        local = now.astimezone(IST)
+        if (not self._reported_missed and self._reference is None and local.date() == self._selection_day
+                and local.time() >= OPEN_CAPTURE_END):
+            self._reported_missed = True
+            self.ctx.checkpoint_in_background(self.ctx.strategy_state | {"opening_reference": None})
+
+    async def _enter(self, now: datetime, tick: Tick, *, after_flat: bool = False) -> None:
+        if now.date() == self._selection_day and self.ctx.auto_option_entry_enabled:
+            await super()._enter(now, tick, after_flat=after_flat)
+
+    def opening_status(self, now: datetime) -> str:
+        now = now.astimezone(IST)
+        if now.date() != self._selection_day:
+            return "Waiting for 09:14 selection"
+        if self._reference is not None:
+            return "Opening reference captured"
+        if now.time() >= OPEN_CAPTURE_END:
+            return "Opening reference missed"
+        return "Waiting for option opening trade"

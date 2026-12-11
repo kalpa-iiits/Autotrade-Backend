@@ -316,6 +316,10 @@ class Broker(ABC):
         """Return only a fresh streamed BBO, without making a REST request."""
         return None
 
+    def stream_index_snapshot(self, symbol: str) -> tuple[float, int] | None:
+        """Return the cached index price and its exchange feed timestamp, if supported."""
+        return None
+
     @abstractmethod
     async def place_order(self, req: PlaceOrder) -> Order: ...
 

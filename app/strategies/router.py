@@ -29,6 +29,7 @@ from app.strategies.backtest import DEFAULT_CAPITAL, DEFAULT_SIZE_PCT, DEPLOYMEN
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import search_future_instruments, search_instruments, search_option_instruments
 from app.strategies.models import StrategyInstance, StrategySignal
+from app.strategies.opening_option_pairs import OPEN_REFERENCE_KEY, SIDES
 from app.strategies.runner import RETRY_NOTE, StrategyError, StrategyRunner, signal_dict, sized_quantity
 
 router = APIRouter(prefix="/strategies", tags=["strategies"])
@@ -69,6 +70,10 @@ class InstanceUpdate(Sizing):
     timeframe: str | None = None
 
 
+class OpeningOptionPairCreate(BaseModel):
+    account_id: int
+
+
 class LatencyMetric(BaseModel):
     samples: int
     p50_ms: float | None
@@ -76,10 +81,15 @@ class LatencyMetric(BaseModel):
     max_ms: float | None
 
 
+class DispatchLatencyMetric(LatencyMetric):
+    p99_ms: float | None
+
+
 class LatencySummary(BaseModel):
     window_signals: int
     measured_signals: int
     submit: LatencyMetric
+    tick_to_dispatch: DispatchLatencyMetric
     acknowledgement: LatencyMetric
     fill: LatencyMetric
 
@@ -204,7 +214,7 @@ def _instance_dict(row: StrategyInstance, runner: StrategyRunner) -> dict:
         default_to_lot=default_to_lot,
     )
     size_mode = "fixed" if locked is not None else row.size_mode
-    return {
+    data = {
         "id": row.id, "account_id": row.account_id, "deployment_key": row.deployment_key,
         "strategy": row.strategy, "description": dep.strategy.description if dep else None,
         "label": row.label, "symbol": row.symbol, "timeframe": row.timeframe,
@@ -233,6 +243,13 @@ def _instance_dict(row: StrategyInstance, runner: StrategyRunner) -> dict:
         "pending_order_id": live.pending_order_id if live else None,
         "dropped_ticks": live.dropped_ticks if live else None,
     }
+    if side := SIDES.get(row.deployment_key):
+        state = row.strategy_state or {}
+        data["opening_option"] = {
+            "side": side, "armed": row.auto_armed, "selected_on": state.get("selection_day"),
+            "status": (live.strategy.opening_status(db.utcnow()) if live and live.strategy else None),
+        }
+    return data
 
 
 async def _get(instance_id: int, user: User) -> StrategyInstance:
@@ -323,7 +340,7 @@ async def list_strategies(request: Request, include_hidden: bool = False, accoun
             {"key": d.key, "strategy": d.strategy.name, "description": d.strategy.description,
              "default_symbol": d.symbol, "default_timeframe": d.timeframe,
              "timeframes": list(d.strategy.timeframes)}
-            for d in runner.deployments.values()
+            for d in runner.deployments.values() if d.key not in SIDES
         ],
         "strategies": [_instance_dict(r, runner) for r in rows],
         "pagination": _pagination(
@@ -402,7 +419,7 @@ async def list_catalog(request: Request, page: int = Query(1, ge=1),
                        page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
                        user: User = Depends(require_user)):
     """Strategies defined in code, paginated for the strategy library."""
-    deployments = list(_runner(request).deployments.values())
+    deployments = [d for d in _runner(request).deployments.values() if d.key not in SIDES]
     start = (page - 1) * page_size
     return {
         "strategies": [_catalog_dict(d) for d in deployments[start:start + page_size]],
@@ -505,6 +522,8 @@ async def add_instance(request: Request, body: InstanceCreate, user: User = Depe
     runner = _runner(request)
     if not owns(user, await store.get_account(body.account_id)):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")
+    if body.deployment_key in SIDES:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Add these legs using Auto CE + PE")
     symbol = body.symbol.strip()
     _check_timeframe(runner, body.deployment_key, body.timeframe)
     warning = await _check_symbol(runner, body.account_id, symbol, body.deployment_key)
@@ -528,10 +547,24 @@ async def add_instance(request: Request, body: InstanceCreate, user: User = Depe
     return _instance_dict(row, runner) | {"warning": warning}
 
 
+@router.post("/opening-option-pair", status_code=status.HTTP_201_CREATED)
+async def arm_opening_option_pair(request: Request, body: OpeningOptionPairCreate,
+                                 user: User = Depends(require_user)):
+    account = await store.get_account(body.account_id)
+    if not owns(user, account):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")
+    if account.broker != "fyers":
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Auto CE + PE requires a FYERS account")
+    runner = _runner(request)
+    _deployment(runner, OPEN_REFERENCE_KEY)
+    rows = await runner.opening_options.arm_pair(body.account_id)
+    return {"strategies": [_instance_dict(row, runner) for row in rows]}
+
+
 @router.post("/stop-all")
 async def stop_all(request: Request, user: User = Depends(require_user)):
     """Kill switch: stop every running strategy on your accounts. Open orders are left as they are."""
-    return {"stopped": await _runner(request).stop_all(set(await store.account_ids(user.id)))}
+    return {"stopped": await _runner(request).opening_options.stop_all(set(await store.account_ids(user.id)))}
 
 
 @router.get("/{instance_id}")
@@ -611,6 +644,17 @@ async def update_instance(request: Request, instance_id: int, body: InstanceUpda
     """
     runner = _runner(request)
     row = await _get(instance_id, user)
+    if row.deployment_key in SIDES:
+        if body.symbol is not None or body.timeframe is not None:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                "The 09:14 selector owns this leg's instrument and timeframe")
+        async with runner.opening_options.locks[row.account_id]:
+            return await _update_instance(runner, await _get(instance_id, user), body)
+    return await _update_instance(runner, row, body)
+
+
+async def _update_instance(runner: StrategyRunner, row: StrategyInstance, body: InstanceUpdate) -> dict:
+    instance_id = row.id
     live = runner.running.get(instance_id)
     target_changed = (("symbol" in body.model_fields_set and body.symbol and body.symbol.strip() != row.symbol)
                       or ("timeframe" in body.model_fields_set and body.timeframe != row.timeframe))
@@ -660,7 +704,7 @@ async def update_instance(request: Request, instance_id: int, body: InstanceUpda
             row = await s.get(StrategyInstance, instance_id)
             for k, v in sizing.items():
                 setattr(row, k, v)
-            if (row.symbol, row.timeframe) != (symbol, timeframe):
+            if target_changed and (row.symbol, row.timeframe) != (symbol, timeframe):
                 # Its position history belongs to the old symbol: a different instrument now.
                 row.symbol, row.timeframe, row.last_error = symbol, timeframe, None
                 row.strategy_state = {}
@@ -678,7 +722,13 @@ async def archive_instance(request: Request, instance_id: int, user: User = Depe
     """Remove an instance from the list. Its signal history is kept; adding the same
     account, symbol and timeframe again brings it back."""
     runner = _runner(request)
-    await _get(instance_id, user)
+    row = await _get(instance_id, user)
+    if row.deployment_key in SIDES:
+        try:
+            await runner.opening_options.archive(row)
+        except ValueError as e:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
+        return _instance_dict(await _get(instance_id, user), runner)
     if instance_id in runner.running:
         raise HTTPException(status.HTTP_409_CONFLICT, "Stop the strategy before removing it")
     async with db.session() as s, s.begin():
@@ -690,10 +740,13 @@ async def archive_instance(request: Request, instance_id: int, user: User = Depe
 @router.post("/{instance_id}/start")
 async def start_instance(request: Request, instance_id: int, user: User = Depends(require_user)):
     runner = _runner(request)
-    await _get(instance_id, user)
+    row = await _get(instance_id, user)
     try:
-        await runner.start(instance_id, manual_start=True)
-    except StrategyError as e:
+        if row.deployment_key in SIDES:
+            await runner.opening_options.set_armed(row, True)
+        else:
+            await runner.start(instance_id, manual_start=True)
+    except (StrategyError, ValueError) as e:
         raise HTTPException(status.HTTP_409_CONFLICT, str(e))
     return _instance_dict(await _get(instance_id, user), runner)
 
@@ -703,7 +756,13 @@ async def stop_instance(request: Request, instance_id: int, user: User = Depends
     runner = _runner(request)
     row = await _get(instance_id, user)
     if row.status not in HIDDEN:
-        await runner.stop(instance_id)
+        if row.deployment_key in SIDES:
+            try:
+                await runner.opening_options.set_armed(row, False)
+            except ValueError as e:
+                raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
+        else:
+            await runner.stop(instance_id)
     return _instance_dict(await _get(instance_id, user), runner)
 
 
@@ -723,7 +782,7 @@ async def list_signals(instance_id: int, limit: int = Query(default=100, ge=1, l
 async def latency_summary(instance_id: int,
                           limit: int = Query(default=100, ge=1, le=1000),
                           user: User = Depends(require_user)):
-    """p50/p95 execution latency from monotonic traces; never uses broker wall clocks."""
+    """Execution latency percentiles from local monotonic traces."""
     await _get(instance_id, user)
     async with db.session() as s:
         rows = list(await s.scalars(
@@ -748,10 +807,17 @@ async def latency_summary(instance_id: int,
             for stage in stages.values())
         for row in rows
     )
+    dispatch = [value for row in rows
+                if type(value := (row.timings or {}).get("tick_to_broker_dispatch_ms")) in (int, float)
+                and 0 <= value < float("inf")]
     return LatencySummary(
         window_signals=len(rows),
         measured_signals=measured,
         submit=_latency_metric(values["submit"]),
+        tick_to_dispatch=DispatchLatencyMetric(
+            **_latency_metric(dispatch).model_dump(),
+            p99_ms=round(_percentile(dispatch, 0.99), 3) if dispatch else None,
+        ),
         acknowledgement=_latency_metric(values["acknowledgement"]),
         fill=_latency_metric(values["fill"]),
     )
