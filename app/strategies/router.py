@@ -29,7 +29,9 @@ from app.strategies.backtest import DEFAULT_CAPITAL, DEFAULT_SIZE_PCT, DEPLOYMEN
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import search_future_instruments, search_instruments, search_option_instruments
 from app.strategies.models import StrategyInstance, StrategySignal
-from app.strategies.opening_option_pairs import OPEN_REFERENCE_KEY, SIDES, opening_lot_settings, opening_lot_size
+from app.strategies.opening_option_pairs import (
+    OPEN_REFERENCE_KEY, SIDES, opening_lot_settings, opening_lot_size, opening_quantity_settings,
+)
 from app.strategies.runner import RETRY_NOTE, StrategyError, StrategyRunner, signal_dict, sized_quantity
 
 router = APIRouter(prefix="/strategies", tags=["strategies"])
@@ -73,6 +75,8 @@ class InstanceUpdate(Sizing):
 
 class OpeningOptionPairCreate(BaseModel):
     account_id: int
+    ce_quantity: int | None = Field(default=None, gt=0, strict=True)
+    pe_quantity: int | None = Field(default=None, gt=0, strict=True)
     ce_lots: int | None = Field(default=None, gt=0, strict=True)
     pe_lots: int | None = Field(default=None, gt=0, strict=True)
 
@@ -595,8 +599,12 @@ async def arm_opening_option_pair(request: Request, body: OpeningOptionPairCreat
     runner = _runner(request)
     _deployment(runner, OPEN_REFERENCE_KEY)
     lots = {side: count for side, count in (("CE", body.ce_lots), ("PE", body.pe_lots)) if count is not None}
+    quantities = {side: getattr(body, field) for side, field in (("CE", "ce_quantity"), ("PE", "pe_quantity"))
+                  if field in body.model_fields_set}
+    if lots.keys() & quantities.keys():
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Set either lots or units per leg")
     try:
-        rows = await runner.opening_options.arm_pair(body.account_id, lots)
+        rows = await runner.opening_options.arm_pair(body.account_id, lots, quantities)
     except ValueError as e:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
     return {"strategies": [_instance_dict(row, runner) for row in rows]}
@@ -736,7 +744,10 @@ async def _update_instance(runner: StrategyRunner, row: StrategyInstance, body: 
         except ValueError as e:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
     elif row.deployment_key in SIDES and "fixed_quantity" in body.model_fields_set:
-        sizing["opening_option_lots"] = None
+        try:
+            sizing = opening_quantity_settings(row, body.fixed_quantity, live.lot_size if live else 0)
+        except ValueError as e:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
     default_to_lot = bool(dep and dep.strategy.default_instrument_lot)
     lot_size = (live.lot_size if live and live.lot_size > 1 else
                 row.quantity if dep and not dep.strategy.capital_sizing and not default_to_lot else 1)
@@ -745,7 +756,7 @@ async def _update_instance(runner: StrategyRunner, row: StrategyInstance, body: 
         if total % lot_size:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 f"Quantity must be a whole number of {lot_size}-unit lots")
-    if body.opening_lots is None:
+    if row.deployment_key not in SIDES:
         await _check_available_capital(row, sizing, runner, dep)
 
     # Serialize a live edit with order submission. Once the database commit completes, the

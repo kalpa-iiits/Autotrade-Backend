@@ -44,6 +44,17 @@ def opening_lot_settings(row: StrategyInstance, lots: int, live_lot: int = 0) ->
             "fixed_quantity": None, "capital_per_trade": None}
 
 
+def opening_quantity_settings(row: StrategyInstance, units: int | None, live_lot: int = 0) -> dict:
+    maximum = min(row.max_order_qty, row.max_position)
+    if units is not None:
+        if not 1 <= units <= maximum:
+            raise ValueError(f"{SIDES[row.deployment_key]} allows between 1 and {maximum} units")
+        if live_lot and units % live_lot:
+            raise ValueError(f"{SIDES[row.deployment_key]} quantity must be a multiple of {live_lot} units")
+    return {"size_mode": "fixed", "opening_option_lots": None,
+            "fixed_quantity": units, "capital_per_trade": None}
+
+
 def select_pair(chain: list[OptionContract], spot: float, day: date) -> dict[str, OptionContract]:
     expiry = min((c.expiry for c in chain if c.expiry >= day), default=None)
     eligible = [c for c in chain if c.expiry == expiry and c.strike % STRIKE_STEP == 0]
@@ -82,10 +93,12 @@ class OpeningOptionPairs:
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
 
-    async def arm_pair(self, account_id: int, lots: dict[str, int]) -> list[StrategyInstance]:
+    async def arm_pair(self, account_id: int, lots: dict[str, int],
+                       quantities: dict[str, int | None]) -> list[StrategyInstance]:
         async with self.locks[account_id], AsyncExitStack() as locks:
+            changed_sides = lots.keys() | quantities.keys()
             live = {inst.config.deployment_key: inst for inst in self.runner.running.values()
-                    if inst.account_id == account_id and SIDES.get(inst.config.deployment_key) in lots}
+                    if inst.account_id == account_id and SIDES.get(inst.config.deployment_key) in changed_sides}
             for key in sorted(live):
                 await locks.enter_async_context(live[key].lock)
             sizes = {}
@@ -105,8 +118,13 @@ class OpeningOptionPairs:
                         session.add(row)
                     elif row.status == "archived":
                         row.status, row.last_error = "stopped", None
-                    if (side := SIDES[key]) in lots:
-                        sizes[key] = opening_lot_settings(row, lots[side], live[key].lot_size if key in live else 0)
+                    side = SIDES[key]
+                    lot_size = live[key].lot_size if key in live else 0
+                    if side in quantities:
+                        sizes[key] = opening_quantity_settings(row, quantities[side], lot_size)
+                    elif side in lots:
+                        sizes[key] = opening_lot_settings(row, lots[side], lot_size)
+                    if key in sizes:
                         for field, value in sizes[key].items():
                             setattr(row, field, value)
                     row.auto_armed = True

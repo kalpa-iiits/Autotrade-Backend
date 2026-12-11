@@ -70,21 +70,21 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch):
     monkeypatch.setattr(broker, "get_depth", rest_depth)
 
     invalid = client.post("/api/strategies/opening-option-pair", headers=AUTH,
-                          json={"account_id": ACCOUNT, "ce_lots": 2, "pe_lots": 80})
+                          json={"account_id": ACCOUNT, "ce_quantity": 65, "pe_quantity": 1801})
     assert invalid.status_code == 422 and "PE allows" in invalid.json()["detail"]
     assert client.get("/api/strategies", headers=AUTH).json()["strategies"] == []
 
     response = client.post("/api/strategies/opening-option-pair", headers=AUTH,
-                           json={"account_id": ACCOUNT, "ce_lots": 2, "pe_lots": 3})
+                           json={"account_id": ACCOUNT, "ce_quantity": 65, "pe_quantity": 130})
     assert response.status_code == 201, response.text
     ids = {row["opening_option"]["side"]: row["id"] for row in response.json()["strategies"]}
     assert all(row["opening_option"]["armed"] for row in response.json()["strategies"])
-    assert {row["opening_option"]["side"]: row["opening_option"]["lots"]
-            for row in response.json()["strategies"]} == {"CE": 2, "PE": 3}
+    assert {row["opening_option"]["side"]: row["fixed_quantity"]
+            for row in response.json()["strategies"]} == {"CE": 65, "PE": 130}
     assert not runner.running
-    edited = client.patch(f"/api/strategies/{ids['CE']}", headers=AUTH, json={"opening_lots": 4})
+    edited = client.patch(f"/api/strategies/{ids['PE']}", headers=AUTH, json={"fixed_quantity": 195})
     assert edited.status_code == 200, edited.text
-    assert edited.json()["opening_option"]["lots"] == 4
+    assert edited.json()["fixed_quantity"] == 195
 
     run(client, runner.opening_options.prepare, now[0])
     snapshot.assert_not_called()
@@ -111,7 +111,7 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch):
     now[0] += timedelta(seconds=1)
     run(client, tick, call, 120.50)
     run(client, tick, put, 105.50)
-    assert runner.running[ids["CE"]].position == 260
+    assert runner.running[ids["CE"]].position == 65
     assert runner.running[ids["PE"]].position == 0
     quoted.add(put.symbol)
     run(client, tick, put, 105.55)
@@ -134,15 +134,18 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch):
     run(client, runner.stop, ids["CE"])
     run(client, runner.start, ids["CE"])
     recovered = runner.running[ids["CE"]]
-    assert recovered.position == 260
+    assert recovered.position == 65
     assert recovered.strategy.opening_status(now[0]) == "Opening reference captured"
     assert snapshot.call_count == 1
 
+    invalid_live = client.post("/api/strategies/opening-option-pair", headers=AUTH,
+                               json={"account_id": ACCOUNT, "ce_quantity": 1})
+    assert invalid_live.status_code == 422 and "multiple of 65" in invalid_live.json()["detail"]
     resized = client.post("/api/strategies/opening-option-pair", headers=AUTH,
-                          json={"account_id": ACCOUNT, "pe_lots": 5})
+                          json={"account_id": ACCOUNT, "ce_lots": 1, "pe_quantity": 650})
     assert resized.status_code == 201, resized.text
-    assert runner.running[ids["CE"]].strategy.ctx.quantity == 260
-    assert runner.running[ids["PE"]].strategy.ctx.quantity == 325
+    assert runner.running[ids["CE"]].strategy.ctx.quantity == 65
+    assert runner.running[ids["PE"]].strategy.ctx.quantity == 650
     assert runner.running[ids["PE"]].position == 195
 
     # One settled leg can release its feed while the other still has exposure.
@@ -175,8 +178,8 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch):
     broker_lot.return_value = 50
     run(client, runner.opening_options.prepare, now[0])
     assert set(runner.running) == set(ids.values())
-    assert runner.running[ids["CE"]].strategy.ctx.quantity == 200
-    assert runner.running[ids["PE"]].strategy.ctx.quantity == 250
+    assert runner.running[ids["CE"]].strategy.ctx.quantity == 50
+    assert runner.running[ids["PE"]].strategy.ctx.quantity == 650
     assert all("opening_reference" not in state for state in run(client, checkpoints).values())
     now[0] += timedelta(minutes=1)
     run(client, tick, call, 123)
@@ -184,6 +187,10 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch):
     fresh = run(client, checkpoints)
     assert fresh[ids["CE"]]["opening_reference"] == 12_300
     assert fresh[ids["PE"]]["opening_reference"] == 10_800
+
+    reset = client.patch(f"/api/strategies/{ids['PE']}", headers=AUTH, json={"fixed_quantity": None})
+    assert reset.status_code == 200 and reset.json()["fixed_quantity"] is None
+    assert runner.running[ids["PE"]].strategy.ctx.quantity == 50
 
     stopped = client.post("/api/strategies/stop-all", headers=AUTH)
     assert set(stopped.json()["stopped"]) == set(ids.values())
