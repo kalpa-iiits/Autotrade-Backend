@@ -18,7 +18,7 @@ ENTRY_CUTOFF = time(9, 19)
 SQUARE_OFF = time(15, 29, 55)
 ENTRY_GAP = 50
 STOP = 100
-TARGET = 63_200
+TARGET_POINTS = 100
 MAX_ENTRY_TICK_AGE_NS = 250_000_000
 MAX_OPTION_BOOK_AGE_MS = 250.0
 EXIT_RETRY = timedelta(milliseconds=250)
@@ -29,7 +29,10 @@ PRODUCT = Product.DELIVERY  # FYERS MARGIN / Kite NRML keeps the late exit under
 class NiftyOpenReferenceFutures(Strategy):
     # Retain the identifier used by existing futures deployments.
     name = "nifty_open_reference_futures"
-    description = "Trade a selected futures or options contract around its 09:15 open with a one-point stop and a 632-point target."
+    description = (
+        "Trade a selected futures or options contract around its 09:15 open "
+        f"with a one-point stop and a {TARGET_POINTS}-point target."
+    )
     tags = ("Futures", "Options", "Live ticks", "1-point stop")
     timeframes = ("1m",)
     default_timeframe = "1m"
@@ -72,7 +75,7 @@ class NiftyOpenReferenceFutures(Strategy):
             {"kind": "entry_long", "title": "Long", "conditions": ["Enter at or above the open plus 0.50 points."]},
             {"kind": "entry_short", "title": "Short", "conditions": ["Enter at or below the open minus 0.50 points."]},
             {"kind": "exit", "title": "Stops, target and re-entry", "conditions": [
-                "Stop 1.00 point or take profit 632 points from the actual entry fill.",
+                f"Stop 1.00 point or take profit {TARGET_POINTS} points from the actual entry fill.",
                 "After a target or a stop on the same side of the reference, wait for a reference touch.",
                 "An eligible stop reversal sends one order for the current position plus the new position size.",
                 "Stop new entries at 09:19 IST. Exit a remaining position from 15:29:55 IST.",
@@ -208,9 +211,9 @@ class NiftyOpenReferenceFutures(Strategy):
                     self._wait_side = -side
                 self._exit_reason = "1-point stop"
                 await self._finish_exit(now, tick)
-            elif move >= TARGET:
+            elif move >= TARGET_POINTS * 100:
                 self._wait_side = side
-                self._exit_reason = "632-point target"
+                self._exit_reason = f"{TARGET_POINTS}-point target"
                 await self._finish_exit(now, tick)
         elif now < self._entry_deadline:
             await self._enter(now, tick)

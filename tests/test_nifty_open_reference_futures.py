@@ -130,9 +130,11 @@ def test_target_rearms_only_at_reference_and_cutoff_keeps_position(monkeypatch):
         await rule.on_start()
         await rule.on_tick(tick(25_000))
         await rule.on_tick(tick(25_000.50, second=1))
-        await rule.on_tick(tick(25_633.10, second=2))
+        await rule.on_tick(tick(25_101.09, second=2))
+        assert ctx.position == 65
+        await rule.on_tick(tick(25_101.10, second=2))
         await rule.on_tick(tick(25_010, second=3))
-        assert ctx.orders == [("entry", 65), ("close", "632-point target")]
+        assert ctx.orders == [("entry", 65), ("close", "100-point target")]
         await rule.on_tick(tick(25_000, second=4))
         await rule.on_tick(tick(25_000.50, second=5))
         await rule.on_clock(DAY.replace(hour=9, minute=19))
