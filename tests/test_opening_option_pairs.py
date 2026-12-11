@@ -10,7 +10,7 @@ from app.core import broker_service, db
 from app.strategies import runner as runner_module
 from app.strategies.builtin import nifty_open_reference_futures as opening
 from app.strategies.models import StrategyInstance
-from app.strategies.opening_option_pairs import LEG_KEYS, NIFTY_SPOT, select_pair
+from app.strategies.opening_option_pairs import LEG_KEYS, NIFTY_SPOT, RELEASE_AT, select_pair
 from tests.conftest import ACCOUNT, AUTH, run, runtime
 
 
@@ -125,6 +125,43 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch):
     assert recovered.position == 65
     assert recovered.strategy.opening_status(now[0]) == "Opening reference captured"
     assert snapshot.call_count == 1
+
+    # One settled leg can release its feed while the other still has exposure.
+    now[0] += timedelta(seconds=1)
+    run(client, tick, put, 205.60)
+    run(client, runner.drain)
+    assert runner.running[ids["PE"]].position == 0
+    release_at = datetime.combine(PREOPEN.date(), RELEASE_AT, opening.IST)
+    unsubscribe.reset_mock()
+    assert not run(client, runner.opening_options.release_flat_legs, release_at - timedelta(seconds=1))
+    unsubscribe.assert_not_called()
+    assert run(client, runner.opening_options.release_flat_legs, release_at)
+    assert ids["PE"] not in runner.running
+    assert ids["CE"] in runner.running
+    unsubscribe.assert_awaited_once_with([put.symbol])
+
+    run(client, tick, call, 220.55)
+    run(client, runner.drain)
+    assert not run(client, runner.opening_options.release_flat_legs, release_at + timedelta(seconds=2))
+    assert not runner.running
+    assert unsubscribe.await_args.args == ([call.symbol],)
+    for instance_id in ids.values():
+        leg = client.get(f"/api/strategies/{instance_id}", headers=AUTH).json()
+        assert leg["status"] == "stopped"
+        assert leg["opening_option"]["armed"]
+
+    # The same symbols can be selected again, but the prior premiums are discarded.
+    now[0] = PREOPEN + timedelta(days=1)
+    snapshot.return_value = (24_342, int((now[0] - timedelta(minutes=6)).timestamp()))
+    run(client, runner.opening_options.prepare, now[0])
+    assert set(runner.running) == set(ids.values())
+    assert all("opening_reference" not in state for state in run(client, checkpoints).values())
+    now[0] += timedelta(minutes=1)
+    run(client, tick, call, 123)
+    run(client, tick, put, 108)
+    fresh = run(client, checkpoints)
+    assert fresh[ids["CE"]]["opening_reference"] == 12_300
+    assert fresh[ids["PE"]]["opening_reference"] == 10_800
 
     stopped = client.post("/api/strategies/stop-all", headers=AUTH)
     assert set(stopped.json()["stopped"]) == set(ids.values())

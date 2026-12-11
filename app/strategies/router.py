@@ -372,6 +372,7 @@ def _catalog_dict(dep: Deployment) -> dict:
         "backtest_symbol": strategy.backtest_symbol,
         "backtest_initial_capital": dep.backtest_initial_capital,
         "backtest_fixed_quantity": dep.backtest_fixed_quantity,
+        "backtest_option_shorts": hasattr(strategy, "select_backtest_short_option"),
         "backtest_commission_per_unit": 0.0,
         **{k: v for k, v in dep.settings().items() if k in
            ("quantity", "max_order_qty", "max_position", "max_orders_per_day")},
@@ -387,7 +388,8 @@ def _deployment(runner: StrategyRunner, key: str) -> Deployment:
 
 async def _backtest(request: Request, user: User, key: str, account_id: int, symbol: str, timeframe: str,
                     start: date | None, end: date | None, capital: float, size_pct: float,
-                    size_mode: str | None = None, quantity: int | None = None) -> Run:
+                    size_mode: str | None = None, quantity: int | None = None,
+                    option_expiry: date | None = None, option_lots: int = 1) -> Run:
     runner = _runner(request)
     dep = _deployment(runner, key)
     account = await store.get_account(account_id)
@@ -409,7 +411,8 @@ async def _backtest(request: Request, user: User, key: str, account_id: int, sym
         try:
             start, end = Backtester.check_range(start, end)
             return await runner.backtester.run(account_id, broker, dep, symbol.strip(), timeframe, start, end,
-                                               capital, size_pct, fixed)
+                                               capital, size_pct, fixed,
+                                               option_expiry=option_expiry, option_lots=option_lots)
         except BacktestError as e:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e))
 
@@ -478,6 +481,23 @@ async def get_catalog(request: Request, key: str, user: User = Depends(require_u
     return _catalog_dict(_deployment(_runner(request), key))
 
 
+@router.get("/option-expiries")
+async def option_expiries(request: Request, account_id: int, symbol: str = Query(min_length=1, max_length=64),
+                          user: User = Depends(require_user)) -> list[date]:
+    """Listed expiries with both calls and puts for the underlying."""
+    if not owns(user, await store.get_account(account_id)):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")
+    service = _runner(request).service(account_id)
+    if service is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Broker account not available")
+    broker = broker_or_503(service)
+    async with broker_errors():
+        contracts = await broker.get_option_contracts(symbol.strip())
+    calls = {c.expiry for c in contracts if c.kind == "CE"}
+    puts = {c.expiry for c in contracts if c.kind == "PE"}
+    return sorted(calls & puts)
+
+
 @router.get("/catalog/{key}/performance")
 async def performance(request: Request, key: str, account_id: int, symbol: str = Query(min_length=1),
                       timeframe: str = Query(), start: date | None = None, end: date | None = None,
@@ -486,13 +506,15 @@ async def performance(request: Request, key: str, account_id: int, symbol: str =
                       size_mode: Literal["pct", "fixed"] | None = Query(
                           None, description="pct: size_pct of equity; fixed: `quantity` units (default: the strategy's)"),
                       quantity: int | None = Query(None, gt=0, description="Units per entry when size_mode=fixed"),
+                      option_expiry: date | None = None,
+                      option_lots: int = Query(1, gt=0),
                       user: User = Depends(require_user)):
     """Strategy tester: backtest on one timeframe over a date range (default: the last year) of
     the account's broker history. Entries use a fixed `quantity` or `size_pct` of equity
     (`size_mode`; by default the deployment's fixed tester quantity, if it has one). Summary for all / long / short trades, every simulated trade with
     its run-up and drawdown, and buy & hold for comparison. Cached for the IST day."""
     run = await _backtest(request, user, key, account_id, symbol, timeframe, start, end, capital, size_pct,
-                          size_mode, quantity)
+                          size_mode, quantity, option_expiry, option_lots)
     return run.report()
 
 
@@ -503,13 +525,15 @@ async def performance_matrix(request: Request, key: str, account_id: int, symbol
                              size_pct: float = Query(DEFAULT_SIZE_PCT, gt=0, le=100),
                              size_mode: Literal["pct", "fixed"] | None = None,
                              quantity: int | None = Query(None, gt=0),
+                             option_expiry: date | None = None,
+                             option_lots: int = Query(1, gt=0),
                              user: User = Depends(require_user)):
     """The same range on every timeframe the strategy supports: summaries only."""
     dep = _deployment(_runner(request), key)
     out = {}
     for tf in dep.strategy.timeframes:
         run = await _backtest(request, user, key, account_id, symbol, tf, start, end, capital, size_pct,
-                              size_mode, quantity)
+                              size_mode, quantity, option_expiry, option_lots)
         symbol = run.symbol
         out[tf] = run.report()["summary"]["all"]
     return {"symbol": symbol.strip(), "timeframes": out}

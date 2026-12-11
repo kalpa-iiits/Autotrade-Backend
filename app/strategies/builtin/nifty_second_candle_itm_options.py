@@ -174,6 +174,16 @@ class NiftySecondCandleITMOptions(NiftySecondCandleBreakoutOptions):
         "Option premiums, manual hedge fills and margin requirements are outside this replay."
     )
 
+    @staticmethod
+    def select_backtest_short_option(
+        contracts: list[OptionContract], direction: str, spot: float,
+    ) -> OptionContract | None:
+        kind = "PE" if direction == "LONG" else "CE"
+        sign = STRIKE_DIRECTION[kind]
+        eligible = (c for c in contracts if c.kind == kind and sign * (c.strike - spot) >= ITM_POINTS)
+        return min(eligible, key=lambda c: (c.strike % STRIKE_STEP != 0, sign * c.strike, c.symbol),
+                   default=None)
+
     @classmethod
     def _entry_rules(cls, p) -> list[dict]:
         return [

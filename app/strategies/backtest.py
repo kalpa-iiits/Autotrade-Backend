@@ -12,14 +12,15 @@ backtest quantity. The deployment's max_orders_per_day still applies; live posit
 """
 
 import asyncio
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from itertools import chain, pairwise
 from zoneinfo import ZoneInfo
 
 from app.brokers import Broker, OrderError
-from app.brokers.base import Candle
+from app.brokers.base import Candle, OptionContract
 from app.strategies.backtest_execution import BacktestExecution, adverse_price
 from app.strategies.base import TIMEFRAMES, Tick
 from app.strategies.deployment import Deployment
@@ -59,6 +60,7 @@ class SimTrade:
     exit_reason: str | None = None
     high: float = 0.0  # best and worst prices while it was open
     low: float = 0.0
+    option: OptionContract | None = None
 
     def __post_init__(self) -> None:
         self.high = self.high or self.entry_price
@@ -495,6 +497,11 @@ def trade_rows(trades: list[SimTrade]) -> list[dict]:
             "run_up": _r(t.run_up), "drawdown": _r(t.drawdown), "cum_pnl": _r(cum),
             "entry_reason": t.entry_reason, "exit_reason": t.exit_reason,
         })
+        if t.option:
+            rows[-1]["option"] = {
+                "symbol": t.option.symbol, "kind": t.option.kind, "strike": t.option.strike,
+                "expiry": t.option.expiry.isoformat(), "lot": t.option.lot,
+            }
     return rows
 
 
@@ -517,6 +524,8 @@ class Run:
     fixed_quantity: int | None = None
     assumptions: tuple[str, ...] | None = None
     realized_drawdown: bool = False
+    option_expiry: date | None = None
+    option_lots: int | None = None
 
     def report(self) -> dict:
         capital = self.capital
@@ -528,6 +537,8 @@ class Run:
             "deployment_key": self.deployment_key, "symbol": self.symbol, "timeframe": self.timeframe,
             "capital": capital, "size_pct": self.size_pct,
             "fixed_quantity": self.fixed_quantity,
+            "option_expiry": self.option_expiry.isoformat() if self.option_expiry else None,
+            "option_lots": self.option_lots,
             "commission_per_unit": 0.0,
             "start": self.start.isoformat(), "end": self.end.isoformat(),
             "data_from": self.data_from.isoformat(), "data_to": self.data_to.isoformat(),
@@ -578,6 +589,86 @@ async def fetch_execution_candles(broker: Broker, symbol: str, start: date, end:
         return ()
 
 
+async def replay_option_shorts(
+    broker: Broker, dep: Deployment, run: Run, expiry: date, lots: int,
+) -> Run:
+    """Price spot-triggered trades on the selected expiry's option candles."""
+    select = getattr(dep.strategy, "select_backtest_short_option", None)
+    if select is None:
+        raise BacktestError("This strategy does not support an options replay")
+    chain = [c for c in await broker.get_option_contracts(run.symbol) if c.expiry == expiry]
+    if not chain:
+        raise BacktestError(f"The broker does not list {run.symbol} options expiring on {expiry}")
+
+    selected: list[tuple[SimTrade, OptionContract]] = []
+    windows: dict[str, tuple[date, date]] = {}
+    for trade in run.trades:
+        contract = select(chain, trade.direction, trade.entry_price)
+        if contract is None:
+            raise BacktestError(f"No eligible ITM option for the spot signal at {trade.entry_at:%Y-%m-%d %H:%M}")
+        first = trade.entry_at.astimezone(IST).date()
+        last = trade.exit_at.astimezone(IST).date()
+        if first != last:
+            raise BacktestError(f"Missing intraday spot exit for the signal on {first}")
+        current = windows.get(contract.symbol)
+        windows[contract.symbol] = (min(first, current[0]), max(last, current[1])) if current else (first, last)
+        selected.append((trade, contract))
+
+    histories = {}
+    for symbol, (first, last) in windows.items():
+        try:
+            candles, _ = await fetch_minutes(broker, symbol, first, last)
+        except OrderError as e:
+            raise BacktestError(f"Could not load premium history for {symbol} from {first} to {last}: {e}") from e
+        by_minute = {c.start: c for c in candles}
+        detail = BacktestExecution(candles, await fetch_execution_candles(broker, symbol, first, last))
+        histories[symbol] = by_minute, sorted(by_minute), detail, await broker.get_tick_size(symbol)
+
+    priced: list[SimTrade] = []
+    for trade, contract in selected:
+        entry = trade.entry_at.astimezone(IST).replace(second=0, microsecond=0)
+        exit = trade.exit_at.astimezone(IST).replace(second=0, microsecond=0)
+        # The timed exit at 15:10 fills on the completed 15:09 candle.
+        if exit.time() == time(15, 10):
+            exit -= timedelta(minutes=1)
+        quotes, stamps, detail, tick_size = histories[contract.symbol]
+        entry_open = detail.next_open(trade.entry_at)
+        exit_open = detail.next_open(trade.exit_at, include_at=trade.exit_at.astimezone(IST).time() == time(15, 10))
+        for minute, observed in ((entry, entry_open), (exit, exit_open)):
+            if observed is None and minute not in quotes:
+                raise BacktestError(
+                    f"Missing premium candle for {contract.symbol} at {minute:%Y-%m-%d %H:%M} IST. "
+                    "Choose a date range covered by the selected expiry."
+                )
+        entry_price = adverse_price(entry_open.open if entry_open else quotes[entry].close, False, tick_size)
+        exit_price = adverse_price(exit_open.open if exit_open else quotes[exit].close, True, tick_size)
+        entry_at = entry_open.start if entry_open else entry + timedelta(seconds=59)
+        exit_at = exit_open.start if exit_open else exit + timedelta(seconds=59)
+        if exit_at < entry_at:
+            raise BacktestError(f"Premium quote history gives an exit before entry for {contract.symbol}")
+        # The entry and exit bars can contain extrema from before entry or after exit.
+        held = [quotes[at] for at in stamps[bisect_right(stamps, entry):bisect_left(stamps, exit)]]
+        priced.append(SimTrade(
+            "SHORT", lots * contract.lot, entry_at, entry_price, trade.entry_reason,
+            exit_at, exit_price, trade.exit_reason,
+            max([entry_price, exit_price] + [c.high for c in held]),
+            min([entry_price, exit_price] + [c.low for c in held]),
+            option=contract,
+        ))
+    return replace(
+        run, trades=priced, closes=[], fixed_quantity=None, option_expiry=expiry, option_lots=lots,
+        assumptions=(
+            "Entries and exits follow the NIFTY spot replay",
+            "Each bullish signal shorts a put and each bearish signal shorts a call on the selected expiry, "
+            "at least 200 points ITM, preferring strikes divisible by 100",
+            "Option fills use the contract's next five-second open with one adverse tick when available.",
+            "When seconds history is unavailable, option fills use the signal minute close "
+            "or the 15:09 close for the 15:10 exit.",
+            "Premium P&L excludes hedges, margin, commission and taxes.",
+        ),
+    )
+
+
 @dataclass
 class History:
     """The 1-minute and daily candles fetched for a symbol today; grows backwards on demand."""
@@ -613,7 +704,8 @@ class Backtester:
 
     async def run(self, account_id: int, broker: Broker, dep: Deployment, symbol: str, timeframe: str,
                   start: date, end: date, capital: float = DEFAULT_CAPITAL, size_pct: float = DEFAULT_SIZE_PCT,
-                  fixed_quantity: int | None = DEPLOYMENT_SIZE) -> Run:
+                  fixed_quantity: int | None = DEPLOYMENT_SIZE, *,
+                  option_expiry: date | None = None, option_lots: int = 1) -> Run:
         """`fixed_quantity` units per entry, or None to size from `size_pct` of equity
         (default: the deployment's backtest_fixed_quantity)."""
         if dep.strategy.backtest_unavailable:
@@ -624,8 +716,16 @@ class Backtester:
             fixed_quantity = locked_quantity
         elif fixed_quantity == DEPLOYMENT_SIZE:
             fixed_quantity = dep.backtest_fixed_quantity
+        if option_expiry is not None:
+            if getattr(dep.strategy, "select_backtest_short_option", None) is None:
+                raise BacktestError("This strategy does not support an options replay")
+            if start > option_expiry:
+                raise BacktestError("The start date is after the option expiry")
+            end = min(end, option_expiry)
+            # Replay signals in single units. Actual option sizing is in whole lots.
+            fixed_quantity = 1
         key = (account_id, dep.key, repr(dep.settings()),
-               symbol, timeframe, start, end, capital, size_pct, fixed_quantity, today)
+               symbol, timeframe, start, end, capital, size_pct, fixed_quantity, today, option_expiry, option_lots)
         if key in self._results:
             self._results.move_to_end(key)
             return self._results[key]
@@ -649,6 +749,8 @@ class Backtester:
                         self._execution_histories.popitem(last=False)
                 result = await asyncio.to_thread(_run_sync, dep, symbol, timeframe, history, start, end, capital, size_pct,
                                                  fixed_quantity, execution_candles)
+                if option_expiry is not None:
+                    result = await replay_option_shorts(broker, dep, result, option_expiry, option_lots)
             self._results[key] = result
             while len(self._results) > self.max_results:
                 self._results.popitem(last=False)

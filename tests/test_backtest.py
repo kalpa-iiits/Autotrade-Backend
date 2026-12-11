@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from pydantic import BaseModel
 
-from app.brokers.base import Candle
+from app.brokers.base import Candle, OptionContract
 from app.strategies.backtest import Simulation, _aggregate, summarize, trade_rows
 from app.strategies.base import Bar, Strategy
 from app.strategies.builtin.sma_crossover import SmaCrossover
@@ -358,6 +358,80 @@ def test_opening_close_tester_replays_the_selected_chart(deploy, monkeypatch, sy
     assert [trade["direction"] for trade in report.json()["trades"]] == ["LONG", "SHORT"]
 
 
+def test_breakout_options_reports_premium_fills_through_the_tester(deploy, monkeypatch):
+    keys = {"nifty-second-candle-breakout-options", "nifty-0922-range-breakout-options"}
+    deployments = [dep for dep in DEPLOYMENTS if dep.key in keys]
+    client = deploy(*deployments)
+    broker = client.app.state.accounts.get(ACCOUNT).service.broker
+    symbol = deployments[0].symbol
+    first, last, expiry = date(2026, 10, 26), date(2026, 10, 27), date(2026, 10, 29)
+    put = OptionContract("NFO:PUT", "PE", 1300, expiry, 65)
+    call = OptionContract("NFO:CALL", "CE", 700, expiry, 65)
+    missing_exit = False
+
+    def bar(day, minute, price, *, high=None, low=None):
+        return Candle(datetime.combine(day, minute, IST), price, high or price, low or price, price)
+
+    async def contracts(underlying):
+        assert underlying == symbol
+        return [
+            OptionContract("NFO:NEARER_PUT", "PE", 1250, expiry, 65),
+            OptionContract("NFO:NEARER_CALL", "CE", 750, expiry, 65),
+            OptionContract("NFO:LATER_PUT", "PE", 1300, expiry + timedelta(days=7), 65),
+            call, put,
+        ]
+
+    async def history(instrument, resolution, start, end):
+        if resolution == "D":
+            return []
+        if instrument == symbol:
+            return [
+                candle for day, price in ((first, 1002), (last, 998))
+                for candle in (
+                    bar(day, time(9, 16), 1000, high=1001, low=999),
+                    bar(day, time(9, 17), price),
+                    bar(day, time(9, 22), 1000, high=1001, low=999),
+                    bar(day, time(9, 23), price),
+                    bar(day, time(15, 9), price),
+                )
+                if start <= day <= end
+            ]
+        assert (instrument, start, end) in {(put.symbol, first, first), (call.symbol, last, last)}
+        day, sell, buy = (first, 320, 300) if instrument == put.symbol else (last, 290, 300)
+        premiums = [bar(day, time(9, 17), sell), bar(day, time(9, 23), sell)]
+        return premiums if missing_exit else [*premiums, bar(day, time(15, 9), buy)]
+
+    monkeypatch.setattr(broker, "get_option_contracts", contracts)
+    monkeypatch.setattr(broker, "get_history", history)
+    query = {"account_id": ACCOUNT, "symbol": symbol}
+    expiries = client.get("/api/strategies/option-expiries", params=query, headers=AUTH)
+    assert expiries.json() == [expiry.isoformat()]
+    assert client.get("/api/strategies/option-expiries", params={**query, "account_id": 999}, headers=AUTH).status_code == 404
+    query.update(start=first, end=last, timeframe="1m", option_expiry=expiry, option_lots=2)
+
+    for dep in deployments:
+        url = f"/api/strategies/catalog/{dep.key}/performance"
+        response = client.get(url, params=query, headers=AUTH)
+        assert response.is_success, response.text
+        report = response.json()
+        assert report["option_expiry"] == expiry.isoformat() and report["option_lots"] == 2
+        assert report["summary"]["short"]["net_pnl"] == 1300
+        assert report["buy_hold"] == []
+        assert [
+            (row["option"]["symbol"], row["quantity"], row["entry_price"], row["exit_price"], row["pnl"])
+            for row in report["trades"]
+        ] == [(put.symbol, 130, 320, 300, 2600), (call.symbol, 130, 290, 300, -1300)]
+        matrix = client.get(f"{url}/matrix", params=query, headers=AUTH)
+        assert matrix.json()["timeframes"]["1m"] == report["summary"]["all"]
+        spot = client.get(url, params={k: v for k, v in query.items() if not k.startswith("option_")}, headers=AUTH)
+        assert spot.json()["option_expiry"] is None and spot.json()["buy_hold"]
+
+    missing_exit = True
+    response = client.get(url, params={**query, "option_lots": 1}, headers=AUTH)
+    assert response.status_code == 422
+    assert "Missing premium candle for NFO:PUT at 2026-10-26 15:09 IST" in response.json()["detail"]
+
+
 @pytest.mark.parametrize("symbol", [
     "NSE:NIFTY26OCT26000CE", "NFO:NIFTY26OCT26000PE", "NSE:NIFTY26OCTFUT", "NFO:NIFTY26OCTFUT",
 ])
@@ -393,7 +467,7 @@ def test_previous_candle_reversal_runs_on_the_selected_contract_candles(deploy, 
     })
     assert response.is_success, response.text
     report = response.json()
-    assert report["symbol"] == symbol
+    assert report["symbol"] == symbol and report["option_expiry"] is None
     assert [
         (trade["direction"], trade["entry_price"], trade["exit_price"])
         for trade in report["trades"]

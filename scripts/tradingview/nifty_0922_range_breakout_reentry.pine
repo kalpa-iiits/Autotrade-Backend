@@ -1,5 +1,5 @@
 //@version=6
-strategy("NIFTY 09:22 Range Breakout · Intraminute Re-entry",
+strategy("ORB 9:22",
      overlay = true, pyramiding = 0, initial_capital = 500000, currency = currency.INR,
      margin_long = 0, margin_short = 0, calc_on_every_tick = true,
      calc_on_order_fills = true, process_orders_on_close = false)
@@ -16,7 +16,7 @@ const float LOCK_TRIGGER = 80.0
 const float LOCKED_POINTS = 50.0
 const float SECOND_LOCK_TRIGGER = 190.0
 const float SECOND_LOCKED_POINTS = 120.0
-int units = input.int(65, "Simulated spot units", minval = 1)
+int units = input.int(65, "Simulated spot units", minval = 1, display = display.none)
 
 if not (chart.is_standard and timeframe.isminutes and timeframe.multiplier == 1)
     runtime.error("Use a standard one-minute NIFTY 50 spot chart.")
@@ -78,7 +78,7 @@ if squareOff or overnight
     strategy.cancel_all()
     pendingSpot := na
     if direction != 0
-        strategy.close_all(comment = overnight ? "Overnight position" : "Session square-off", immediately = true)
+        strategy.close_all(immediately = true)
 else if direction == 0
     entryBar := na
     entrySpot := na
@@ -95,18 +95,18 @@ else if direction == 0
             // Live ticks can return inside and then break out in the same minute.
             if close > rangeHigh
                 pendingSpot := close
-                strategy.entry("Live long", strategy.long, qty = units, comment = "CE signal")
+                strategy.entry("Live long", strategy.long, qty = units)
             else if close < rangeLow
                 pendingSpot := close
-                strategy.entry("Live short", strategy.short, qty = units, comment = "PE signal")
+                strategy.entry("Live short", strategy.short, qty = units)
     else if historyEntryWindow and not awaitingInside
         // Historical stop entries let the emulator choose the side on its next fillable tick.
         float buyLevel = math.round_to_mintick(rangeHigh + syminfo.mintick)
         float sellLevel = math.round_to_mintick(rangeLow - syminfo.mintick)
         strategy.entry("History long", strategy.long, qty = units, stop = buyLevel,
-             oca_name = "Range entry", oca_type = strategy.oca.cancel, comment = "CE signal")
+             oca_name = "Range entry", oca_type = strategy.oca.cancel)
         strategy.entry("History short", strategy.short, qty = units, stop = sellLevel,
-             oca_name = "Range entry", oca_type = strategy.oca.cancel, comment = "PE signal")
+             oca_name = "Range entry", oca_type = strategy.oca.cancel)
     else
         strategy.cancel("History long")
         strategy.cancel("History short")
@@ -140,7 +140,7 @@ float plottedStop = direction == 0 or na(entrySpot) ? na :
      math.round_to_mintick(entrySpot + direction * stopOffset)
 float plottedTarget = direction == 0 or na(entrySpot) ? na :
      math.round_to_mintick(entrySpot + direction * TARGET)
-plot(rangeHigh, "09:22 high", color = color.teal, style = plot.style_linebr)
-plot(rangeLow, "09:22 low", color = color.orange, style = plot.style_linebr)
-plot(plottedStop, "Spot stop", color = color.red, style = plot.style_linebr)
-plot(plottedTarget, "Spot target", color = color.green, style = plot.style_linebr)
+plot(rangeHigh, "09:22 high", color = color.teal, style = plot.style_linebr, display = display.pane)
+plot(rangeLow, "09:22 low", color = color.orange, style = plot.style_linebr, display = display.pane)
+plot(plottedStop, "Spot stop", color = color.red, style = plot.style_linebr, display = display.pane)
+plot(plottedTarget, "Spot target", color = color.green, style = plot.style_linebr, display = display.pane)

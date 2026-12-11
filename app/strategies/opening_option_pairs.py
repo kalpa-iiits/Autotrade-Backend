@@ -17,7 +17,7 @@ from app.strategies.base import MARKET_OPEN
 from app.strategies.models import StrategyInstance
 
 if TYPE_CHECKING:
-    from app.strategies.runner import StrategyRunner
+    from app.strategies.runner import RunningInstance, StrategyRunner
 
 log = logging.getLogger(__name__)
 OPEN_REFERENCE_KEY = "nifty-open-reference-futures-1pt"
@@ -27,6 +27,7 @@ NIFTY_SPOT = "NSE:NIFTY50-INDEX"
 PREOPEN_START = time(9)
 WARM_UP = time(9, 13)
 SELECT_AT = time(9, 14)
+RELEASE_AT = time(15, 30)
 STRIKE_STEP = 100
 
 
@@ -138,19 +139,54 @@ class OpeningOptionPairs:
     async def _run(self) -> None:
         while True:
             now = db.utcnow().astimezone(IST)
-            if now.weekday() >= 5 or now.time() >= MARKET_OPEN:
-                day = now.date() + timedelta(days=1)
-                while day.weekday() >= 5:
-                    day += timedelta(days=1)
-                await asyncio.sleep((datetime.combine(day, WARM_UP, IST) - now).total_seconds())
-            elif now.time() < WARM_UP:
-                await asyncio.sleep((datetime.combine(now.date(), WARM_UP, IST) - now).total_seconds())
-            else:
+            clock = now.time()
+            if now.weekday() < 5 and WARM_UP <= clock < MARKET_OPEN:
                 try:
                     await self.prepare(now)
                 except Exception:
                     log.exception("09:14 option selector failed")
                 await asyncio.sleep(0.5)
+                continue
+            if now.weekday() < 5 and MARKET_OPEN <= clock < RELEASE_AT:
+                wake_at = datetime.combine(now.date(), RELEASE_AT, IST)
+            else:
+                if await self.release_flat_legs(now):
+                    await asyncio.sleep(2)
+                    continue
+                day = now.date()
+                if clock >= WARM_UP:
+                    day += timedelta(days=1)
+                while day.weekday() >= 5:
+                    day += timedelta(days=1)
+                wake_at = datetime.combine(day, WARM_UP, IST)
+            await asyncio.sleep(max(0, (wake_at - db.utcnow().astimezone(IST)).total_seconds()))
+
+    async def release_flat_legs(self, now: datetime) -> bool:
+        """Release completed sessions and retry any leg still managing orders or exposure."""
+        now = now.astimezone(IST)
+        day = now.date().isoformat()
+        include_today = now.time() >= RELEASE_AT
+
+        async def release(inst: "RunningInstance") -> bool:
+            async with self.locks[inst.account_id]:
+                if self.runner.running.get(inst.id) is not inst:
+                    return False
+                try:
+                    if await self.runner.has_unsettled_execution(inst.config):
+                        return True
+                    await self.runner.stop(inst.id)
+                except Exception:
+                    log.exception("Could not release opening option instance %s", inst.id)
+                    return True
+                return False
+
+        due = []
+        for inst in self.runner.running.values():
+            if inst.config.deployment_key in SIDES:
+                selected = inst.strategy_state.get("selection_day")
+                if selected and (selected < day or (include_today and selected == day)):
+                    due.append(inst)
+        return any(await asyncio.gather(*(release(inst) for inst in due)))
 
     async def prepare(self, now: datetime) -> None:
         now = now.astimezone(IST)
