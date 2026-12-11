@@ -534,3 +534,68 @@ def test_fyers_option_entry_uses_selected_premium_and_streamed_book(monkeypatch)
     assert limits.stream_only and limits.max_quote_age_ms == 250
     assert limits.submit_before.time() == time(9, 19)
     assert rule.best_option_quote_age_ms == 250
+
+
+@pytest.mark.parametrize("touch_opening_reference", [False, True])
+def test_option_stop_reentry_keeps_a_one_point_stop(monkeypatch, touch_opening_reference):
+    ctx = Context()
+    ctx.symbol = "NSE:NIFTY26DEC24200CE"
+    ctx.strategy_state = {"selection_day": DAY.date().isoformat(), "contract": ctx.symbol}
+    ctx.orders_today = 0
+    ctx.auto_option_entry_enabled = True
+    ctx.checkpoint_in_background = lambda state: setattr(ctx, "strategy_state", state)
+    second_fill = 238.50 if touch_opening_reference else 247.00
+    fills = iter((246.00, second_fill))
+
+    async def buy(quantity, reason, **kwargs):
+        assert ctx.position == 0 and not ctx.order_pending
+        ctx.position = quantity
+        ctx.fill = (next(fills), 0)
+        ctx.orders_today += 1
+        ctx.orders.append(("entry", quantity))
+
+    ctx.buy = buy
+
+    async def run():
+        now = DAY.replace(hour=9, minute=14)
+        monkeypatch.setattr(opening, "utcnow", lambda: now)
+        rule = opening.NiftyPreopenOptionReference(opening.NiftyPreopenOptionReference.Params(), ctx)
+        await rule.on_start()
+
+        async def feed(price, *, minute=15, second):
+            at = DAY.replace(hour=9, minute=minute, second=second)
+            await rule.on_tick(Tick(ctx.symbol, price, at, traded_epoch=int(at.timestamp())))
+
+        await feed(238, second=0)
+        await feed(246, second=1)
+        await feed(245.01, second=2)
+        assert ctx.position == 65
+        await feed(245, second=3)
+        assert ctx.position == 0
+        assert ctx.strategy_state["stop_reentry"] == 24_600
+
+        # The reference and reclaim level survive a restart after the confirmed close.
+        now = DAY.replace(hour=9, minute=15, second=4)
+        rule = opening.NiftyPreopenOptionReference(opening.NiftyPreopenOptionReference.Params(), ctx)
+        await rule.on_start()
+        if touch_opening_reference:
+            await feed(238, second=5)
+            await feed(238.49, second=6)
+            trigger = 238.50
+        else:
+            await feed(245.99, second=6)
+            trigger = 246.00
+        assert ctx.position == 0
+        await feed(trigger, second=7)
+        assert ctx.position == 65
+
+        await feed(second_fill - 0.99, second=8)
+        assert ctx.position == 65
+        await feed(second_fill - 1.00, second=9)
+        assert ctx.position == 0
+        assert ctx.orders == [
+            ("entry", 65), ("close", "1-point stop"),
+            ("entry", 65), ("close", "1-point stop"),
+        ]
+
+    asyncio.run(run())

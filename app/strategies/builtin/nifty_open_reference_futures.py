@@ -77,7 +77,9 @@ class NiftyOpenReferenceFutures(Strategy):
             {"kind": "entry_long", "title": "Long", "conditions": ["Enter at or above the open plus 0.50 points."]},
             {"kind": "exit", "title": "Stops, target and re-entry", "conditions": [
                 f"Stop 1.00 point or take profit {TARGET_POINTS} points from the actual entry fill.",
-                "A stop closes the long. After a target or a stop above the reference, wait for a reference touch.",
+                "After an option stop above the opening reference, re-enter at or above the previous fill. "
+                "A touch of the opening reference restores the opening breakout.",
+                "After a target or a futures stop above the opening reference, wait for a reference touch.",
                 "Stop new entries at 09:19 IST. Exit a remaining position from 15:29:55 IST.",
             ]},
         ]
@@ -125,6 +127,7 @@ class NiftyOpenReferenceFutures(Strategy):
         self._entry_deadline = datetime.combine(self._day, ENTRY_CUTOFF, IST)
         self._capture_open = allow_open
         self._reference = None
+        self._stop_reentry: int | None = None
         self._wait_for_reference = False
         self._latest_tick = None
         self._last_trade_epoch = 0
@@ -171,10 +174,12 @@ class NiftyOpenReferenceFutures(Strategy):
             self._dropped_ticks = self.ctx.dropped_ticks
             self._capture_open = False
             self._reference = None
+            self._stop_reentry = None
             self.ctx.log("Opening-reference entries paused after dropped ticks", level=logging.WARNING)
         self._latest_tick = tick
         if self._reference is not None and price <= self._reference:
             self._wait_for_reference = False
+            self._stop_reentry = None
         if now.time() >= SQUARE_OFF or self.ctx.position and self._carried:
             await self._flatten(now, "15:29:55 IST square-off" if not self._carried
                                 else "Close a position carried past the previous session")
@@ -185,19 +190,24 @@ class NiftyOpenReferenceFutures(Strategy):
         if self._exit_reason is not None:
             await self._finish_exit(now, tick)
         elif position:
+            self._stop_reentry = None
             fill = self.ctx.symbol_entry_fill(self.ctx.symbol)
             side = 1 if position > 0 else -1
             if fill is None:
                 if not self.ctx.order_pending:
                     await self._flatten(now, "Entry fill price unavailable")
                 return
-            move = side * (price - round(fill[0] * 100))
+            entry_price = round(fill[0] * 100)
+            move = side * (price - entry_price)
             if move <= -STOP:
-                self._wait_for_reference = self._reference is not None and price > self._reference
+                above_reference = self._reference is not None and price > self._reference
+                self._stop_reentry = entry_price if above_reference and self._is_option and side > 0 else None
+                self._wait_for_reference = above_reference and self._stop_reentry is None
                 self._exit_reason = "1-point stop"
                 await self._finish_exit(now, tick)
             elif move >= TARGET_POINTS * 100:
                 self._wait_for_reference = True
+                self._stop_reentry = None
                 self._exit_reason = f"{TARGET_POINTS}-point target"
                 await self._finish_exit(now, tick)
         elif now < self._entry_deadline:
@@ -206,7 +216,7 @@ class NiftyOpenReferenceFutures(Strategy):
     async def _enter(self, now: datetime, tick: Tick, *, after_flat: bool = False) -> None:
         if (
             self._reference is None or self._wait_for_reference
-            or round(tick.price * 100) < self._reference + ENTRY_GAP
+            or round(tick.price * 100) < max(self._reference + ENTRY_GAP, self._stop_reentry or 0)
             or now >= self._entry_deadline or self.ctx.position or self.ctx.order_pending
             or not self.ctx.entry_orders_available
         ):
@@ -242,6 +252,11 @@ class NiftyOpenReferenceFutures(Strategy):
             await self.ctx.cancel_symbol_entry(self.ctx.symbol, reason)
         if self.ctx.order_pending or not self.ctx.position:
             return
+        if reason == "1-point stop" and self._stop_reentry is not None:
+            # A last partial buy can change the actual fill while cancellation settles.
+            fill = self.ctx.symbol_entry_fill(self.ctx.symbol)
+            if fill is not None:
+                self._stop_reentry = round(fill[0] * 100)
         self._exit_retry_at = now + EXIT_RETRY
         self.ctx.start_execution_trace("exit")
         await self.ctx.close_position(self.ctx.symbol, self.ctx.position, reason, product=PRODUCT)
@@ -307,17 +322,28 @@ class NiftyPreopenOptionReference(NiftyOpenReferenceFutures):
         if self._day == self._selection_day and type(saved_reference) is int and saved_reference > 0:
             self._reference = saved_reference
             # After a restart, require a reference touch before risking another entry if a
-            # previous order may have consumed this breakout.
+            # previous order may have consumed this breakout. A checkpoint for the same order
+            # count can supply the reclaim level of a stop whose position is already closed.
             self._wait_for_reference = self.ctx.orders_today > 0
+            reclaim = state.get("stop_reentry")
+            if (type(reclaim) is int and reclaim > saved_reference
+                    and state.get("stop_reentry_order_count") == self.ctx.orders_today
+                    and not (self.ctx.position or self.ctx.order_pending)):
+                self._stop_reentry = reclaim
+                self._wait_for_reference = False
 
     def _reset_day(self, now: datetime, *, allow_open: bool) -> None:
         super()._reset_day(now, allow_open=allow_open and now.date() == self._selection_day)
 
     async def on_tick(self, tick: Tick) -> None:
-        previous = self._reference
+        previous = self._reference, self._stop_reentry
         await super().on_tick(tick)
-        if self._reference != previous and self._day == self._selection_day:
-            self.ctx.checkpoint_in_background(self.ctx.strategy_state | {"opening_reference": self._reference})
+        if (self._reference, self._stop_reentry) != previous and self._day == self._selection_day:
+            self.ctx.checkpoint_in_background(self.ctx.strategy_state | {
+                "opening_reference": self._reference,
+                "stop_reentry": self._stop_reentry,
+                "stop_reentry_order_count": self.ctx.orders_today if self._stop_reentry is not None else None,
+            })
 
     async def on_clock(self, now: datetime) -> None:
         await super().on_clock(now)
