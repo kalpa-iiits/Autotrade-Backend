@@ -281,11 +281,13 @@ def _status(c, instance_id):
     return c.get(f"/api/strategies/{instance_id}", headers=AUTH).json()
 
 
-def _wait_running(c, instance_id, running=True, timeout=3.0):
+def _wait_running(c, instance_id, running=True, timeout=3.0, *, require_persisted_status=False):
     runner = c.app.state.strategy_runner
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if (instance_id in runner.running) == running:
+        if (instance_id in runner.running) == running and (
+            not require_persisted_status or (_status(c, instance_id)["status"] == "running") == running
+        ):
             return True
         time.sleep(0.02)
     return False
@@ -318,8 +320,8 @@ def test_strategy_stopped_by_a_broker_blip_resumes_when_the_broker_is_back(deplo
 
     restore()  # Fyers answers again
     run(c, runner.retry_now)  # e.g. the account reconnected
-    assert _wait_running(c, inst["id"])
-    assert _status(c, inst["id"])["status"] == "running"
+    # The worker is registered before its running status is committed.
+    assert _wait_running(c, inst["id"], require_persisted_status=True)
     assert runner.running[inst["id"]].position == 1  # resumed holding its position
 
 
