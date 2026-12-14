@@ -202,9 +202,14 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
     assert ids["PE"] not in runner.running
     assert ids["CE"] in runner.running
     unsubscribe.assert_awaited_once_with([put.symbol])
+    pe = client.get(f"/api/strategies/{ids['PE']}", headers=AUTH).json()
+    ce = client.get(f"/api/strategies/{ids['CE']}", headers=AUTH).json()
+    assert pe["symbol"] == NIFTY_SPOT and pe["opening_option"]["selected_on"] is None
+    assert ce["symbol"] == call.symbol and ce["opening_option"]["selected_on"] == PREOPEN.date().isoformat()
 
     run(client, tick, call, 120.55 + target)
     run(client, runner.drain)
+    run(client, runner.stop, ids["CE"])  # Also clear a settled leg whose worker already stopped.
     assert not run(client, runner.opening_options.release_flat_legs, release_at + timedelta(seconds=2))
     assert not runner.running
     assert unsubscribe.await_args.args == ([call.symbol],)
@@ -212,6 +217,9 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
         leg = client.get(f"/api/strategies/{instance_id}", headers=AUTH).json()
         assert leg["status"] == "stopped"
         assert leg["opening_option"]["armed"]
+        assert leg["symbol"] == NIFTY_SPOT
+        assert leg["opening_option"]["selected_on"] is None
+        assert leg["lot_size"] == 65
 
     # The same symbols can be selected again, but the prior premiums are discarded.
     now[0] = PREOPEN + timedelta(days=1)

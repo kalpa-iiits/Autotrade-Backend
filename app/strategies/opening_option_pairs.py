@@ -18,7 +18,7 @@ from app.strategies.base import MARKET_OPEN
 from app.strategies.models import StrategyInstance
 
 if TYPE_CHECKING:
-    from app.strategies.runner import RunningInstance, StrategyRunner
+    from app.strategies.runner import StrategyRunner
 
 log = logging.getLogger(__name__)
 OPEN_REFERENCE_KEY = "nifty-open-reference-futures-1pt"
@@ -210,31 +210,54 @@ class OpeningOptionPairs:
             await asyncio.sleep(max(0, (wake_at - db.utcnow().astimezone(IST)).total_seconds()))
 
     async def release_flat_legs(self, now: datetime) -> bool:
-        """Release completed sessions and retry any leg still managing orders or exposure."""
+        """Clear completed selections once their orders and exposure have settled."""
         now = now.astimezone(IST)
-        day = now.date().isoformat()
-        include_today = now.time() >= RELEASE_AT
+        last_session = now.date() if now.time() >= RELEASE_AT else now.date() - timedelta(days=1)
+        cutoff = last_session.isoformat()
+        try:
+            async with db.session() as session:
+                due = (await session.execute(
+                    select(StrategyInstance.id, StrategyInstance.account_id).where(
+                        StrategyInstance.deployment_key.in_(SIDES),
+                        StrategyInstance.status.not_in(("archived", "removed")),
+                        StrategyInstance.strategy_state["selection_day"].as_string() <= cutoff,
+                    ),
+                )).all()
+        except Exception:
+            log.exception("Could not find completed opening option selections")
+            return True
 
-        async def release(inst: "RunningInstance") -> bool:
-            async with self.locks[inst.account_id]:
-                if self.runner.running.get(inst.id) is not inst:
-                    return False
+        async def release(instance_id: int, account_id: int) -> bool:
+            async with self.locks[account_id]:
                 try:
-                    if await self.runner.has_unsettled_execution(inst.config):
+                    async with db.session() as session:
+                        row = await session.get(StrategyInstance, instance_id)
+                    if row is None or row.status in ("archived", "removed"):
+                        return False
+                    selected = (row.strategy_state or {}).get("selection_day")
+                    if not selected or selected > cutoff:
+                        return False
+                    if await self.runner.has_unsettled_execution(row):
                         return True
-                    await self.runner.stop(inst.id)
+                    if self.runner.strategy_active(row):
+                        await self.runner.stop(instance_id)
+                        if await self.runner.has_unsettled_execution(row):
+                            return True
+                    async with db.session() as session, session.begin():
+                        current = await session.get(StrategyInstance, instance_id)
+                        lot = (current.strategy_state or {}).get("lot")
+                        current.symbol = NIFTY_SPOT
+                        current.strategy_state = {"lot": lot} if lot else {}
+                    await self.runner.accounts.publish(account_id, {
+                        "type": "strategy_status", "instance_id": instance_id,
+                        "status": current.status, "error": current.last_error, "active": False,
+                    })
                 except Exception:
-                    log.exception("Could not release opening option instance %s", inst.id)
+                    log.exception("Could not release opening option instance %s", instance_id)
                     return True
                 return False
 
-        due = []
-        for inst in self.runner.running.values():
-            if inst.config.deployment_key in SIDES:
-                selected = inst.strategy_state.get("selection_day")
-                if selected and (selected < day or (include_today and selected == day)):
-                    due.append(inst)
-        return any(await asyncio.gather(*(release(inst) for inst in due)))
+        return any(await asyncio.gather(*(release(instance_id, account_id) for instance_id, account_id in due)))
 
     async def prepare(self, now: datetime) -> None:
         now = now.astimezone(IST)
