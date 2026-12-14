@@ -27,7 +27,12 @@ from app.strategies.builtin.nifty_open_reference_futures import (
     NiftyOpenReferenceFutures,
     NiftyPreopenOptionReference,
 )
-from app.strategies.opening_option_pairs import LEG_KEYS, OPEN_REFERENCE_KEY
+from app.strategies.builtin.nifty_open_reference_futures_tp50 import (
+    TARGET_POINTS as OPEN_REFERENCE_TP50_TARGET_POINTS,
+    NiftyOpenReferenceFuturesTP50,
+    NiftyPreopenOptionReferenceTP50,
+)
+from app.strategies.opening_option_pairs import LEG_KEYS, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, TP50_LEG_KEYS
 from app.strategies.builtin.nifty_opening_close_reversal_atm_options import (
     NIFTY_SPOT,
     NiftyOpeningCloseReversalATMOptions,
@@ -75,10 +80,21 @@ OPEN_REFERENCE = Deployment(
     max_orders_per_day=100_000,
 )
 
+OPEN_REFERENCE_TP50 = replace(
+    OPEN_REFERENCE,
+    key=OPEN_REFERENCE_TP50_KEY,
+    label=f"09:15 Opening Reference · Long Only · SL 1 · TP {OPEN_REFERENCE_TP50_TARGET_POINTS}",
+    strategy=NiftyOpenReferenceFuturesTP50,
+)
+
 DEPLOYMENTS: list[Deployment] = [
     OPEN_REFERENCE,
     *[replace(OPEN_REFERENCE, key=key, strategy=NiftyPreopenOptionReference,
               label=f"09:15 Opening Reference · Auto {side}") for side, key in LEG_KEYS.items()],
+    OPEN_REFERENCE_TP50,
+    *[replace(OPEN_REFERENCE_TP50, key=key, strategy=NiftyPreopenOptionReferenceTP50,
+              label=f"09:15 Opening Reference · Auto {side} · TP {OPEN_REFERENCE_TP50_TARGET_POINTS}")
+      for side, key in TP50_LEG_KEYS.items()],
     Deployment(
         key="nifty-1100-ce-pe-breakout",
         label="NIFTY 11:00 CE/PE Breakout",

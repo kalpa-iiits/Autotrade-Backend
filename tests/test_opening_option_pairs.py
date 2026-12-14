@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 from time import monotonic_ns
 from unittest.mock import AsyncMock, Mock
 
+import pytest
 from sqlalchemy import select
 
 from app.accounts.models import BrokerAccount
@@ -9,8 +10,11 @@ from app.brokers.base import Depth, OptionContract
 from app.core import broker_service, db
 from app.strategies import runner as runner_module
 from app.strategies.builtin import nifty_open_reference_futures as opening
+from app.strategies.builtin import nifty_open_reference_futures_tp50 as opening_tp50
 from app.strategies.models import StrategyInstance
-from app.strategies.opening_option_pairs import LEG_KEYS, NIFTY_SPOT, RELEASE_AT, select_pair
+from app.strategies.opening_option_pairs import (
+    LEG_KEYS, NIFTY_SPOT, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, RELEASE_AT, select_pair,
+)
 from tests.conftest import ACCOUNT, AUTH, run, runtime
 
 
@@ -29,14 +33,46 @@ def test_strikes_are_on_grid_strictly_over_100_itm_for_same_expiry():
     assert select_pair(chain, 24_300, PREOPEN.date()) == {"CE": option(24_100, "CE"), "PE": option(24_500, "PE")}
 
 
-def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch):
+def test_target_variants_share_preopen_snapshot_but_keep_separate_settings(client, monkeypatch):
+    runner = client.app.state.strategy_runner
+    service = runtime(client).service
+    broker = service.broker
+    monkeypatch.setattr(service, "name", "fyers")
+    monkeypatch.setattr(db, "utcnow", lambda: PREOPEN)
+    monkeypatch.setattr(runner, "start", AsyncMock())
+    monkeypatch.setattr(broker, "subscribe", AsyncMock())
+    monkeypatch.setattr(broker, "unsubscribe", AsyncMock())
+    call, put = option(24_200, "CE"), option(24_500, "PE")
+    chain = AsyncMock(return_value=[call, put])
+    snapshot = Mock(return_value=(24_342, int((PREOPEN - timedelta(minutes=6)).timestamp())))
+    monkeypatch.setattr(broker, "get_option_contracts", chain)
+    monkeypatch.setattr(broker, "stream_index_snapshot", snapshot)
+
+    original = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 65})
+    copy = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 130}, OPEN_REFERENCE_TP50_KEY)
+    run(client, runner.opening_options.prepare, PREOPEN)
+    snapshot.assert_called_once_with(NIFTY_SPOT)
+    chain.assert_awaited_once_with(NIFTY_SPOT)
+    assert {request.args[0] for request in runner.start.await_args_list} == {row.id for row in original + copy}
+    for rows, ce_units in ((original, 65), (copy, 130)):
+        instances = [client.get(f"/api/strategies/{row.id}", headers=AUTH).json() for row in rows]
+        legs = {leg["opening_option"]["side"]: leg for leg in instances}
+        assert legs["CE"]["fixed_quantity"] == ce_units
+        assert (legs["CE"]["symbol"], legs["PE"]["symbol"]) == (call.symbol, put.symbol)
+
+
+@pytest.mark.parametrize(("deployment_key", "target"), [(None, 100), (OPEN_REFERENCE_TP50_KEY, 50)])
+def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, deployment_key, target):
     runner = client.app.state.strategy_runner
     service = runtime(client).service
     broker = service.broker
     monkeypatch.setattr(service, "name", "fyers")
     now = [PREOPEN - timedelta(minutes=1)]
-    for module in (db, opening, runner_module, broker_service):
+    for module in (db, opening, opening_tp50, runner_module, broker_service):
         monkeypatch.setattr(module, "utcnow", lambda: now[0])
+    payload = {"account_id": ACCOUNT}
+    if deployment_key is not None:
+        payload["deployment_key"] = deployment_key
 
     async def setup_account():
         async with db.session() as session, session.begin():
@@ -70,15 +106,18 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch):
     monkeypatch.setattr(broker, "get_depth", rest_depth)
 
     invalid = client.post("/api/strategies/opening-option-pair", headers=AUTH,
-                          json={"account_id": ACCOUNT, "ce_quantity": 65, "pe_quantity": 1801})
+                          json={**payload, "ce_quantity": 65, "pe_quantity": 1801})
     assert invalid.status_code == 422 and "PE allows" in invalid.json()["detail"]
     assert client.get("/api/strategies", headers=AUTH).json()["strategies"] == []
 
     response = client.post("/api/strategies/opening-option-pair", headers=AUTH,
-                           json={"account_id": ACCOUNT, "ce_quantity": 65, "pe_quantity": 130})
+                           json={**payload, "ce_quantity": 65, "pe_quantity": 130})
     assert response.status_code == 201, response.text
     ids = {row["opening_option"]["side"]: row["id"] for row in response.json()["strategies"]}
     assert all(row["opening_option"]["armed"] for row in response.json()["strategies"])
+    assert {row["opening_option"]["deployment_key"] for row in response.json()["strategies"]} == {
+        deployment_key or OPEN_REFERENCE_KEY,
+    }
     assert {row["opening_option"]["side"]: row["fixed_quantity"]
             for row in response.json()["strategies"]} == {"CE": 65, "PE": 130}
     assert not runner.running
@@ -139,10 +178,10 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch):
     assert snapshot.call_count == 1
 
     invalid_live = client.post("/api/strategies/opening-option-pair", headers=AUTH,
-                               json={"account_id": ACCOUNT, "ce_quantity": 1})
+                               json={**payload, "ce_quantity": 1})
     assert invalid_live.status_code == 422 and "multiple of 65" in invalid_live.json()["detail"]
     resized = client.post("/api/strategies/opening-option-pair", headers=AUTH,
-                          json={"account_id": ACCOUNT, "ce_lots": 1, "pe_quantity": 650})
+                          json={**payload, "ce_lots": 1, "pe_quantity": 650})
     assert resized.status_code == 201, resized.text
     assert runner.running[ids["CE"]].strategy.ctx.quantity == 65
     assert runner.running[ids["PE"]].strategy.ctx.quantity == 650
@@ -150,7 +189,9 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch):
 
     # One settled leg can release its feed while the other still has exposure.
     now[0] += timedelta(seconds=1)
-    run(client, tick, put, 205.60)
+    run(client, tick, put, 105.50 + target)
+    assert runner.running[ids["PE"]].position == 195
+    run(client, tick, put, 105.60 + target)
     run(client, runner.drain)
     assert runner.running[ids["PE"]].position == 0
     release_at = datetime.combine(PREOPEN.date(), RELEASE_AT, opening.IST)
@@ -162,7 +203,7 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch):
     assert ids["CE"] in runner.running
     unsubscribe.assert_awaited_once_with([put.symbol])
 
-    run(client, tick, call, 220.55)
+    run(client, tick, call, 120.55 + target)
     run(client, runner.drain)
     assert not run(client, runner.opening_options.release_flat_legs, release_at + timedelta(seconds=2))
     assert not runner.running

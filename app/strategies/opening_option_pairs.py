@@ -22,8 +22,12 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 OPEN_REFERENCE_KEY = "nifty-open-reference-futures-1pt"
+OPEN_REFERENCE_TP50_KEY = "nifty-open-reference-futures-1pt-tp50"
 LEG_KEYS = {side: f"nifty-open-reference-auto-{side.lower()}" for side in ("CE", "PE")}
-SIDES = {key: side for side, key in LEG_KEYS.items()}
+TP50_LEG_KEYS = {side: f"{key}-tp50" for side, key in LEG_KEYS.items()}
+PAIR_KEYS = {OPEN_REFERENCE_KEY: LEG_KEYS, OPEN_REFERENCE_TP50_KEY: TP50_LEG_KEYS}
+SIDES = {key: side for legs in PAIR_KEYS.values() for side, key in legs.items()}
+PAIR_BY_LEG = {leg: parent for parent, legs in PAIR_KEYS.items() for leg in legs.values()}
 NIFTY_SPOT = "NSE:NIFTY50-INDEX"
 PREOPEN_START = time(9)
 WARM_UP = time(9, 13)
@@ -94,20 +98,22 @@ class OpeningOptionPairs:
             self._task = None
 
     async def arm_pair(self, account_id: int, lots: dict[str, int],
-                       quantities: dict[str, int | None]) -> list[StrategyInstance]:
+                       quantities: dict[str, int | None],
+                       deployment_key: str = OPEN_REFERENCE_KEY) -> list[StrategyInstance]:
+        keys = PAIR_KEYS[deployment_key]
         async with self.locks[account_id], AsyncExitStack() as locks:
-            changed_sides = lots.keys() | quantities.keys()
+            changed_keys = {keys[side] for side in lots.keys() | quantities.keys()}
             live = {inst.config.deployment_key: inst for inst in self.runner.running.values()
-                    if inst.account_id == account_id and SIDES.get(inst.config.deployment_key) in changed_sides}
+                    if inst.account_id == account_id and inst.config.deployment_key in changed_keys}
             for key in sorted(live):
                 await locks.enter_async_context(live[key].lock)
             sizes = {}
             async with db.session() as session, session.begin():
                 rows = {row.deployment_key: row for row in await session.scalars(
                     select(StrategyInstance).where(StrategyInstance.account_id == account_id,
-                                                   StrategyInstance.deployment_key.in_(SIDES)),
+                                                   StrategyInstance.deployment_key.in_(keys.values())),
                 )}
-                for key in SIDES:
+                for side, key in keys.items():
                     row = rows.get(key)
                     if row is None:
                         dep = self.runner.deployments[key]
@@ -118,7 +124,6 @@ class OpeningOptionPairs:
                         session.add(row)
                     elif row.status == "archived":
                         row.status, row.last_error = "stopped", None
-                    side = SIDES[key]
                     lot_size = live[key].lot_size if key in live else 0
                     if side in quantities:
                         sizes[key] = opening_quantity_settings(row, quantities[side], lot_size)
@@ -253,6 +258,9 @@ class OpeningOptionPairs:
                 rows = list(await session.scalars(select(StrategyInstance).where(
                     StrategyInstance.account_id == account_id, StrategyInstance.deployment_key.in_(SIDES),
                 )))
+            groups: dict[str, list[StrategyInstance]] = defaultdict(list)
+            for row in rows:
+                groups[PAIR_BY_LEG[row.deployment_key]].append(row)
             armed = [row for row in rows if row.auto_armed and row.status not in ("archived", "removed")]
             selected = now.time() >= SELECT_AT
             try:
@@ -265,7 +273,9 @@ class OpeningOptionPairs:
                     raise OrderError("FYERS is disconnected")
                 broker = service.broker
                 day = now.date().isoformat()
-                if all(row.strategy_state.get("selection_day") == day for row in armed):
+                pending = {PAIR_BY_LEG[row.deployment_key] for row in armed
+                           if row.strategy_state.get("selection_day") != day}
+                if not pending:
                     if selected:
                         await self._start_legs(armed, broker)
                     return
@@ -281,12 +291,30 @@ class OpeningOptionPairs:
                 if not selected:
                     await self._chain(account_id, broker)
                     return
-                snapshot = await self._snapshot(broker, now.date())
-                self._prepared.pop(account_id, None)
-                await self._release(account_id, broker, {NIFTY_SPOT})
-                pair = select_pair(await self._chain(account_id, broker), snapshot[0], now.date())
-                await self._bind(rows, pair, day, snapshot)
-                await self._start_legs(armed, broker)
+                ready = [row for row in armed if PAIR_BY_LEG[row.deployment_key] not in pending]
+                try:
+                    snapshot = await self._snapshot(broker, now.date())
+                    self._prepared.pop(account_id, None)
+                    await self._release(account_id, broker, {NIFTY_SPOT})
+                    pair = select_pair(await self._chain(account_id, broker), snapshot[0], now.date())
+                except Exception as exc:
+                    await self._selection_failed(
+                        [row for row in armed if PAIR_BY_LEG[row.deployment_key] in pending],
+                        str(exc) or type(exc).__name__,
+                    )
+                else:
+                    for key, group in groups.items():
+                        if key not in pending:
+                            continue
+                        legs = [row for row in armed if PAIR_BY_LEG[row.deployment_key] == key]
+                        try:
+                            await self._bind(group, pair, day, snapshot)
+                        except Exception as exc:
+                            await self._selection_failed(legs, str(exc) or type(exc).__name__)
+                        else:
+                            ready.extend(legs)
+                if ready:
+                    await self._start_legs(ready, broker)
             except Exception as exc:
                 if selected:
                     await self._selection_failed(armed, str(exc) or type(exc).__name__)

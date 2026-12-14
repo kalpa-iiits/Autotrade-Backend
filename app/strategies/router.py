@@ -30,7 +30,8 @@ from app.strategies.deployment import Deployment
 from app.strategies.instruments import search_future_instruments, search_instruments, search_option_instruments
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.strategies.opening_option_pairs import (
-    OPEN_REFERENCE_KEY, SIDES, opening_lot_settings, opening_lot_size, opening_quantity_settings,
+    OPEN_REFERENCE_KEY, PAIR_BY_LEG, PAIR_KEYS, SIDES,
+    opening_lot_settings, opening_lot_size, opening_quantity_settings,
 )
 from app.strategies.runner import RETRY_NOTE, StrategyError, StrategyRunner, signal_dict, sized_quantity
 
@@ -75,6 +76,7 @@ class InstanceUpdate(Sizing):
 
 class OpeningOptionPairCreate(BaseModel):
     account_id: int
+    deployment_key: str = OPEN_REFERENCE_KEY
     ce_quantity: int | None = Field(default=None, gt=0, strict=True)
     pe_quantity: int | None = Field(default=None, gt=0, strict=True)
     ce_lots: int | None = Field(default=None, gt=0, strict=True)
@@ -263,6 +265,7 @@ def _instance_dict(row: StrategyInstance, runner: StrategyRunner) -> dict:
                 lots = row.fixed_quantity // lot_size
         data["opening_option"] = {
             "side": side, "armed": row.auto_armed, "selected_on": state.get("selection_day"),
+            "deployment_key": PAIR_BY_LEG[row.deployment_key],
             "lots": lots, "max_lots": min(row.max_order_qty, row.max_position) // lot_size,
             "status": (live.strategy.opening_status(db.utcnow()) if live and live.strategy else None),
         }
@@ -597,14 +600,16 @@ async def arm_opening_option_pair(request: Request, body: OpeningOptionPairCreat
     if account.broker != "fyers":
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Auto CE + PE requires a FYERS account")
     runner = _runner(request)
-    _deployment(runner, OPEN_REFERENCE_KEY)
+    _deployment(runner, body.deployment_key)
+    if body.deployment_key not in PAIR_KEYS:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This strategy has no auto option pair")
     lots = {side: count for side, count in (("CE", body.ce_lots), ("PE", body.pe_lots)) if count is not None}
     quantities = {side: getattr(body, field) for side, field in (("CE", "ce_quantity"), ("PE", "pe_quantity"))
                   if field in body.model_fields_set}
     if lots.keys() & quantities.keys():
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Set either lots or units per leg")
     try:
-        rows = await runner.opening_options.arm_pair(body.account_id, lots, quantities)
+        rows = await runner.opening_options.arm_pair(body.account_id, lots, quantities, body.deployment_key)
     except ValueError as e:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
     return {"strategies": [_instance_dict(row, runner) for row in rows]}
