@@ -15,7 +15,7 @@ import logging
 from decimal import Decimal
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import db
@@ -167,6 +167,8 @@ class TradeLedger:
             return
 
         avg = to_decimal(order.filled_price) if order.filled_price else None
+        if avg is None and filled_qty == prev_qty:
+            avg = prev_avg
         state = (order.status.value, filled_qty, avg)
         if prev is None or (prev.status, prev.filled_quantity, prev.filled_price) != state:
             s.add(OrderEvent(
@@ -176,18 +178,28 @@ class TradeLedger:
                 reason=order.reason, at=order.updated_at,
             ))
 
-        new_qty = filled_qty - prev_qty
-        if new_qty > 0:
-            if avg is None:
-                log.warning("Order %s filled %d without a price; fill not recorded", order.id, new_qty)
-            else:
-                # Price of just the new part, backed out of the two cumulative averages.
-                if prev_qty and prev_avg:
-                    price = to_decimal((avg * filled_qty - prev_avg * prev_qty) / new_qty)
-                else:
-                    price = avg
+        if filled_qty > prev_qty and avg is None:
+            log.warning("Order %s reported %d fills without a price; awaiting a priced update",
+                        order.id, filled_qty)
+        elif filled_qty > 0 and avg is not None:
+            booked_qty = prev_qty
+            booked_cost = prev_qty * (prev_avg or Decimal(0))
+            if prev_qty and (prev_avg is None or filled_qty == prev_qty):
+                # An earlier update may have advanced the order quantity without a price.
+                # Recover from the actual ledger, even if this update repeats the quantity.
+                booked_qty, booked_cost = (await s.execute(select(
+                    func.coalesce(func.sum(Fill.quantity), 0),
+                    type_coerce(func.coalesce(func.sum(Fill.price * Fill.quantity), 0), db.Money()),
+                ).where(Fill.account_id == self.account_id, Fill.order_id == order.id))).one()
+            new_qty = filled_qty - booked_qty
+            if new_qty > 0:
+                price = to_decimal((avg * filled_qty - booked_cost) / new_qty)
+                fill_id = f"{self.account_id}:{order.id}:{filled_qty}"
+                if booked_qty < prev_qty and await s.get(Fill, fill_id) is not None:
+                    # A legacy row can already have used the cumulative ID for a later slice.
+                    fill_id += ":repair"
                 fill = Fill(
-                    id=f"{self.account_id}:{order.id}:{filled_qty}", account_id=self.account_id,
+                    id=fill_id, account_id=self.account_id,
                     broker=self.broker,
                     order_id=order.id, symbol=order.symbol, side=order.side.value,
                     quantity=new_qty, price=price, filled_at=order.updated_at,

@@ -88,6 +88,25 @@ def test_partial_fills_and_duplicates(client, ledger):
     assert (p.status, p.quantity, p.avg_entry_price) == ("OPEN", 10, 101.0)
 
 
+@pytest.mark.parametrize("initially_priced", [0, 4])
+def test_late_cumulative_price_books_previously_unpriced_quantity(client, ledger, initially_priced):
+    if initially_priced:
+        ledger.feed(order("b1", Side.BUY, 10, OrderStatus.OPEN, filled=4, price=100.0))
+    unpriced = order("b1", Side.BUY, 10)
+    priced = order("b1", Side.BUY, 10, price=103.0)
+    ledger.feed(unpriced, priced, unpriced, priced)
+
+    async def fills():
+        async with db.session() as session:
+            rows = list(await session.scalars(select(Fill).order_by(Fill.filled_at)))
+            return [(fill.quantity, fill.price) for fill in rows]
+
+    expected = [(4, Decimal("100")), (6, Decimal("105"))] if initially_priced else [(10, Decimal("103"))]
+    assert run(client, fills) == expected
+    [position] = positions(client)
+    assert (position.quantity, position.avg_entry_price) == (10, Decimal("103"))
+
+
 def test_scale_in_then_partial_exit(client, ledger):
     ledger.feed(
         order("b1", Side.BUY, 10, price=100.0),

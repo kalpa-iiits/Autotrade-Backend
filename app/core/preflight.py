@@ -1,14 +1,17 @@
 """Fail-closed validation used both at startup and by the deployment pipeline."""
 
 import asyncio
+from datetime import datetime, time
 
 from sqlalchemy import or_, select
 
 from app.core.config import production_config_errors, settings
 from app.core.database_credentials import create_database_engine
+from app.core.market import IST
 from app.orders.models import OrderRecord
 from app.orders.schemas import OrderStatus
-from app.strategies.models import StrategySignal
+from app.strategies.models import StrategyInstance, StrategySignal
+from app.strategies.opening_option_pairs import SIDES, WARM_UP
 from app.trades.models import Position
 
 
@@ -43,6 +46,24 @@ async def _check_managed_database() -> None:
             await connection.exec_driver_sql("SELECT 1")
     finally:
         await engine.dispose()
+
+
+async def check_opening_strategy_restart(now: datetime | None = None) -> None:
+    """Keep armed opening strategies online from pre-open selection through the last close."""
+    now = (now or datetime.now(IST)).astimezone(IST)
+    if now.weekday() >= 5 or not WARM_UP <= now.time() < time(15, 45):
+        return
+    engine = create_database_engine(hide_parameters=True)
+    try:
+        async with asyncio.timeout(10), engine.connect() as connection:
+            active = await connection.scalar(select(select(StrategyInstance.id).where(
+                StrategyInstance.deployment_key.in_(SIDES),
+                or_(StrategyInstance.auto_armed.is_(True), StrategyInstance.status == "running"),
+            ).exists()))
+    finally:
+        await engine.dispose()
+    if active:
+        raise RuntimeError("Release staged. Restart after 15:45 IST while TP50 or TP100 is armed or running.")
 
 
 def validate_production() -> None:

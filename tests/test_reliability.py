@@ -510,6 +510,21 @@ def test_resync_replays_known_ledger_state_for_an_exact_unknown_client_id(client
     assert run(client, service.resync) == 0
 
 
+def test_resync_persists_a_late_client_tag_without_replaying_unchanged_fill(client):
+    from app.orders.history import find_by_client_order_id
+
+    service = runtime(client).service
+    order = Order(id="tag-later", symbol=SYM, side=Side.BUY, quantity=2, order_type=OrderType.MARKET,
+                  status=OrderStatus.FILLED, filled_quantity=2, filled_price=100)
+    run(client, service.broker._record, order)
+    service.broker.orders[order.id] = order.model_copy(update={"client_order_id": "latertag"})
+    assert run(client, service.resync) == 1
+    recorded = run(client, find_by_client_order_id, 1, "latertag")
+    assert recorded.id == order.id and recorded.filled_quantity == 2
+    assert run(client, service.resync) == 0
+    assert client.get("/api/trades/open", headers=AUTH).json()["totals"]["count"] == 1
+
+
 def test_resync_unblocks_a_strategy_waiting_on_a_lost_fill(deploy, monkeypatch):
     c = deploy(dep("a"))
     inst = start_strategy(c, "a")

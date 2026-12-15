@@ -3,8 +3,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from app.orders.schemas import Product, Side
+from app.strategies import runner as runner_module
 from app.strategies.opening_option_pairs import OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY
-from app.strategies.runner import RunningInstance
+from app.strategies.runner import OptionPrice, RunningInstance
 from tests.conftest import ACCOUNT, run, runtime
 
 
@@ -55,5 +56,78 @@ def test_blocked_stop_retry_does_not_discard_matching_audit_for_both_variants(cl
         assert all(inst.opening_position_error is None for inst in instances)
         assert all(inst.reconciliation_error is None for inst in instances)
         place.assert_not_awaited()
+
+    run(client, exercise)
+
+
+def test_opening_exit_reprice_rechecks_coverage_after_waiting_for_capacity(client, monkeypatch):
+    runner = client.app.state.strategy_runner
+    service = runtime(client).service
+    symbol = "NSE:NIFTY26DEC24200CE"
+    modify = AsyncMock()
+    monkeypatch.setattr(service.broker, "modify_order", modify)
+    monkeypatch.setattr(service, "name", "fyers")
+    monkeypatch.setattr(runner, "_option_price", AsyncMock(return_value=OptionPrice(90, "bid", "stream", 1)))
+
+    async def exercise():
+        row, _ = await runner.opening_options.arm_pair(ACCOUNT, {}, {"CE": 65}, OPEN_REFERENCE_TP50_KEY)
+        row.symbol = symbol
+        inst = RunningInstance(row)
+        inst.strategy = SimpleNamespace(trade_during_reconciliation=True)
+        inst.position = inst.positions[symbol] = 65
+        inst.pending_order_ids.add("own-exit")
+        runner.running[inst.id] = inst
+        waiting, release, acquired = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def wait_for_capacity(**options):
+            assert options["priority"]
+            waiting.set()
+            await release.wait()
+            acquired.set()
+
+        monkeypatch.setattr(service._orders_limit, "acquire", wait_for_capacity)
+        chase = asyncio.create_task(runner._chase(inst, "own-exit", symbol, Side.SELL, 95, closing=True))
+        try:
+            await asyncio.wait_for(waiting.wait(), 1)
+            inst.opening_position_error = "Confirmed MARGIN shortfall"
+            release.set()
+            await asyncio.wait_for(acquired.wait(), 1)
+            modify.assert_not_awaited()
+        finally:
+            chase.cancel()
+            await asyncio.gather(chase, return_exceptions=True)
+            del runner.running[inst.id]
+
+    run(client, exercise)
+
+
+def test_shutdown_order_deadline_bounds_an_inflight_orderbook_read(client, monkeypatch):
+    runner = client.app.state.strategy_runner
+    service = runtime(client).service
+    monkeypatch.setattr(runner_module, "SHUTDOWN_ORDER_TIMEOUT", 0.02)
+    monkeypatch.setattr(runner, "_recover_stopped_unknown_submissions", AsyncMock())
+
+    async def exercise():
+        read_cancelled = asyncio.Event()
+
+        async def read_orders(*, recovery_priority):
+            assert recovery_priority
+            try:
+                await asyncio.Future()
+            finally:
+                read_cancelled.set()
+
+        monkeypatch.setattr(service, "resync", read_orders)
+        key = (ACCOUNT, "unresolved")
+        runner._pending_submissions[key] = SimpleNamespace(
+            submission_unknown=True, request=SimpleNamespace(client_order_id=key[1]),
+            instance=SimpleNamespace(account_id=ACCOUNT),
+        )
+        try:
+            await asyncio.wait_for(runner.quiesce(), 0.5)
+            assert read_cancelled.is_set()
+            assert key in runner._pending_submissions  # Shutdown preserves genuinely unknown ownership.
+        finally:
+            runner._pending_submissions.pop(key, None)
 
     run(client, exercise)

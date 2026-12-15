@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.core import db
-from app.orders.schemas import OrderStatus, OrderType, PlaceOrder, Position, Product, Side
+from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Position, Product, Side
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.strategies.opening_option_pairs import BROKER_STOP_REASON, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY
 from app.strategies.runner import BrokerStateMismatch, OpeningPositionMismatch, RunningInstance
@@ -120,8 +120,8 @@ def test_new_reconciliation_fence_preserves_stop_while_cancel_waits_for_capacity
     run(client, exercise)
 
 
-@pytest.mark.parametrize("fill_seen", ["initial_book", "confirmation_book", "cancel_capacity"])
-def test_reconciliation_keeps_peers_backed_stop_after_owned_fill(client, monkeypatch, fill_seen):
+@pytest.mark.parametrize("fill_seen", ["initial_book", "confirmation_book", "cancel_capacity", "external_buy"])
+def test_reconciliation_preserves_stops_when_coverage_changes(client, monkeypatch, fill_seen):
     runner = client.app.state.strategy_runner
     service = runtime(client).service
     broker = service.broker
@@ -161,21 +161,28 @@ def test_reconciliation_keeps_peers_backed_stop_after_owned_fill(client, monkeyp
         with pytest.raises(OpeningPositionMismatch, match="strategy ledger 130, broker 65") as failure:
             await runner._reconcile_broker_state(configs[0], service, (positions, initial_book))
 
-        final_book = open_book if fill_seen == "cancel_capacity" else settled_book
+        final_book = open_book if fill_seen in ("cancel_capacity", "external_buy") else settled_book
         physical_cancel = AsyncMock(wraps=broker.cancel_order)
+        position_snapshot = AsyncMock(return_value=positions)
+        restored = Order(symbol=symbol, side=Side.BUY, quantity=65, product=Product.DELIVERY,
+                         order_type=OrderType.MARKET, status=OrderStatus.FILLED,
+                         filled_quantity=65, filled_price=150)
 
         async def acquire(*, priority=False):
             if fill_seen == "cancel_capacity":
                 await runner.on_order(ACCOUNT, settled)
+            elif fill_seen == "external_buy":
+                position_snapshot.return_value = [positions[0].model_copy(update={"quantity": 130})]
+                await runner.on_order(ACCOUNT, restored)
 
         with monkeypatch.context() as replay:
             replay.setattr(broker, "get_orders", AsyncMock(side_effect=[initial_book, final_book]))
-            replay.setattr(broker, "get_positions", AsyncMock(return_value=positions))
+            replay.setattr(broker, "get_positions", position_snapshot)
             replay.setattr(broker, "cancel_order", physical_cancel)
             replay.setattr(service._orders_limit, "acquire", acquire)
             await runner._cancel_uncovered_opening_sells(service, failure.value)
         physical_cancel.assert_not_awaited()
-        assert broker.orders[stops[0].id].status == OrderStatus.OPEN
+        assert all(broker.orders[stop.id].status == OrderStatus.OPEN for stop in stops)
         for stop in stops:
             await broker.cancel_order(stop.id)
 

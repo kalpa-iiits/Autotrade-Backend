@@ -249,43 +249,308 @@ def test_partial_entry_protects_owned_quantity_while_rest_of_buy_is_open(monkeyp
     ctx.arm_broker_stop.assert_awaited_once_with(65, 149.0, 9.0, product=Product.DELIVERY)
 
 
+def opening_execution_context(*, stream_depth=None, rest_depth=None, limits=None):
+    limits = limits if limits is not None else {"old-stop": 140}
+    inst = SimpleNamespace(
+        id=8, account_id=1, symbol="NSE:NIFTY26DEC24500PE", tick_size=0.05,
+        entry_order_id="our-buy", opening_reentry=None, strategy_state={},
+        broker_stop_limits=limits, pending_order_ids=set(limits), filled={},
+        opening_pending_sell_remaining={order_id: 65 for order_id in limits},
+        opening_pending_buy_ids=set(), unknown_submission_ids=set(), position=65 * len(limits),
+    )
+    runner = SimpleNamespace(
+        settings=SimpleNamespace(option_exit_stream_bbo_max_age=0.25, option_exit_limit_buffer_pct=1),
+        _stream_depth=AsyncMock(return_value=stream_depth),
+        _depth=AsyncMock(return_value=rest_depth),
+        _cancel_unfilled=AsyncMock(return_value=True),
+        _opening_order_reconciliation_block=Mock(return_value=None),
+        request=AsyncMock(),
+        accounts=SimpleNamespace(publish=AsyncMock()),
+        _strategy_checkpoints={},
+        _order_closing={(inst.account_id, order_id): True for order_id in limits},
+    )
+    runner.checkpoint_in_background = lambda *args, **kwargs: runner_module.StrategyRunner.checkpoint_in_background(
+        runner, *args, **kwargs,
+    )
+
+    async def save(instance, state):
+        instance.strategy_state = state
+
+    runner.save_strategy_state = AsyncMock(side_effect=save)
+    runner._opening_unreserved_sell_quantity = lambda inst: runner_module.StrategyRunner._opening_unreserved_sell_quantity(
+        runner, inst,
+    )
+    runner._pending_orders_for = lambda inst, symbol: sorted(inst.pending_order_ids)
+    return runner_module.StrategyContext(runner, inst)
+
+
 @pytest.mark.parametrize("rest_bid, cancelled", [(139.95, True), (140, False), (None, False)])
 def test_stop_replacement_checks_rest_when_stream_has_no_fresh_bid(rest_bid, cancelled):
     depth = Depth(bid=rest_bid, ask=141, source="rest") if rest_bid is not None else None
-    ctx = SimpleNamespace(
-        symbol="NSE:NIFTY26DEC24500PE",
-        opening_exit_replacement_blocked=False,
-        _inst=SimpleNamespace(account_id=1, broker_stop_limits={"old-stop": 140}),
-        _runner=SimpleNamespace(
-            settings=SimpleNamespace(option_exit_stream_bbo_max_age=0.25),
-            _stream_depth=AsyncMock(return_value=None),
-            _depth=AsyncMock(return_value=depth),
-            _cancel_unfilled=AsyncMock(return_value=True),
-        ),
-    )
-    assert asyncio.run(runner_module.StrategyContext.release_broker_stop(
-        ctx, "1-point stop", bid_below_limit=True,
-    )) is cancelled
+    ctx = opening_execution_context(rest_depth=depth)
+    assert asyncio.run(ctx.release_broker_stop("1-point stop", bid_below_limit=True)) is cancelled
     ctx._runner._depth.assert_awaited_once_with(1, ctx.symbol, stream_max_age=0.25)
     assert ctx._runner._cancel_unfilled.await_count == int(cancelled)
 
 
 def test_overlap_replaces_only_stranded_old_stop():
-    inst = SimpleNamespace(account_id=1, broker_stop_limits={"old-a": 140, "old-b": 139, "new": 142})
-    ctx = SimpleNamespace(
-        symbol="NSE:NIFTY26DEC24500PE", opening_exit_replacement_blocked=False, _inst=inst,
-        _runner=SimpleNamespace(
-            settings=SimpleNamespace(option_exit_stream_bbo_max_age=0.25),
-            _stream_depth=AsyncMock(return_value=Depth(bid=139.50, ask=140, source="stream")),
-            _cancel_unfilled=AsyncMock(return_value=True),
-        ),
+    ctx = opening_execution_context(
+        stream_depth=Depth(bid=139.50, ask=140, source="stream"),
+        limits={"old-a": 140, "old-b": 139, "new": 142},
     )
-    assert asyncio.run(runner_module.StrategyContext.release_broker_stop(
-        ctx, "1-point stop", bid_below_limit=True, order_ids=("old-a", "old-b"),
-    ))
+    assert asyncio.run(ctx.release_broker_stop("1-point stop", bid_below_limit=True,
+                                               order_ids=("old-a", "old-b")))
     ctx._runner._cancel_unfilled.assert_awaited_once_with(
-        inst, "old-a", "1-point stop", require_opening_exit_clear=True,
+        ctx._inst, "old-a", "1-point stop", require_opening_exit_clear=True,
     )
+
+
+@pytest.mark.parametrize("reason", ["50-point target", "100-point target", "15:29:30 IST square-off"])
+def test_native_stop_release_needs_a_fresh_bid_and_durable_replacement_limit(reason):
+    ctx = opening_execution_context(stream_depth=Depth(bid=199, ask=200, source="stream", age_ms=900))
+
+    async def exercise():
+        assert not await ctx.release_broker_stop(reason, bid_below_limit=False)
+        ctx._runner._cancel_unfilled.assert_not_awaited()
+        ctx._runner.save_strategy_state.assert_not_awaited()
+
+        ctx._runner._depth.return_value = Depth(bid=200, ask=201, source="rest")
+        original_save = ctx._runner.save_strategy_state.side_effect
+
+        async def failed_save(*args):
+            raise OSError("database unavailable")
+
+        ctx._runner.save_strategy_state.side_effect = failed_save
+        assert not await ctx.release_broker_stop(reason, bid_below_limit=False)
+        ctx._runner._cancel_unfilled.assert_not_awaited()
+        ctx._runner.save_strategy_state.side_effect = original_save
+
+        async def cancel(*args, **kwargs):
+            assert ctx.opening_exit_intent["fallback_limit"] == 198.0
+            assert ctx.opening_exit_intent["reason"] == reason
+            ctx._inst.broker_stop_limits.clear()
+            return True
+
+        ctx._runner._cancel_unfilled.side_effect = cancel
+        assert await ctx.release_broker_stop(reason, bid_below_limit=False)
+        ctx.checkpoint_in_background({"opening_reference": 15_000, "opening_exit_intent": None})
+        await ctx._runner._strategy_checkpoints[ctx._inst.id]
+        assert ctx.opening_exit_intent["entry_order_id"] == "our-buy"
+        assert ctx.strategy_state["opening_reference"] == 15_000
+        await ctx.close_position(ctx.symbol, 65, reason)
+        assert ctx._runner.request.await_args.kwargs["opening_exit_fallback_limit"] == 198.0
+        ctx._inst.entry_order_id = "later-buy"
+        assert ctx.opening_exit_intent is None
+        await ctx.close_position(ctx.symbol, 65, reason)
+        assert "opening_exit_fallback_limit" not in ctx._runner.request.await_args.kwargs
+
+    asyncio.run(exercise())
+
+
+def test_broker_stop_at_single_tick_keeps_a_valid_equal_sell_limit():
+    ctx = opening_execution_context()
+    asyncio.run(ctx.arm_broker_stop(65, -0.30, 9.0, product=Product.DELIVERY))
+    ctx._runner.request.assert_awaited_once_with(
+        ctx._inst, Side.SELL, 65, runner_module.BROKER_STOP_REASON, ctx.symbol, Product.DELIVERY,
+        reduce_only=True, broker_stop=(0.05, 0.05), opening_protection=True,
+    )
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_only_terminal_cancelled_stop_slice_is_replaced_when_another_stop_keeps_its_reservation(overlap):
+    ctx = opening_execution_context(limits={"released-stop": 140, "still-covered": 139})
+    inst, runner = ctx._inst, ctx._runner
+    inst.opening_pending_sell_remaining["released-stop"] = 130
+    inst.position = 195
+    if overlap:
+        inst.opening_reentry = runner_module.OpeningOptionReentry(
+            ("released-stop",), "overlap-client", "overlap-buy",
+        )
+        inst.filled["overlap-buy"] = 65
+    rule = opening.NiftyPreopenOptionReference(opening.NiftyPreopenOptionReference.Params(), ctx)
+    reason = "Re-entry 100-point target" if overlap else "100-point target"
+    ctx.start_execution_trace = Mock()
+
+    async def exercise():
+        quote = Depth(bid=200, ask=201, source="stream", age_ms=0)
+        runner._stream_depth.side_effect = [quote, quote, None]
+        runner._cancel_unfilled.return_value = False
+        await rule._release_opening_protection(reason, overlap=overlap)
+        runner.request.assert_not_awaited()
+        assert ctx.opening_released_exit_quantity(overlap=overlap) == 0
+
+        async def cancel_slice(instance, order_id, *args, **kwargs):
+            assert instance is inst and order_id == "released-stop"
+            assert ctx.opening_exit_intent["stop_replacements"] == {"released-stop": 130}
+            # One lot fills before the cancellation confirms. Only the other lot is released.
+            inst.position -= 65
+            inst.filled[order_id] = 65
+            inst.pending_order_ids.remove(order_id)
+            del inst.opening_pending_sell_remaining[order_id]
+            del inst.broker_stop_limits[order_id]
+            return True
+
+        runner._cancel_unfilled.side_effect = cancel_slice
+        await rule._release_opening_protection(reason, overlap=overlap)
+        assert inst.broker_stop_limits == {"still-covered": 139}
+        runner.request.assert_awaited_once()
+        assert runner.request.await_args.args[:3] == (inst, Side.SELL, 65)
+        kwargs = runner.request.await_args.kwargs
+        assert kwargs["opening_protection"] and kwargs["reduce_only"]
+        assert kwargs["opening_exit_fallback_limit"] == 198
+        assert kwargs["opening_exit_release_check"]()
+        recovered = runner_module.StrategyContext(runner, inst)
+        assert recovered.opening_released_exit_quantity(overlap=overlap) == 65
+
+        # A queued replacement cannot duplicate units reserved by an already-working sell.
+        inst.opening_pending_sell_remaining["working-replacement"] = 65
+        inst.pending_order_ids.add("working-replacement")
+        assert not kwargs["opening_exit_release_check"]()
+        await rule._replace_released_opening_slice(reason, overlap=overlap)
+        assert runner.request.await_count == 1
+
+    asyncio.run(exercise())
+
+
+def test_flat_old_cohort_does_not_clear_an_unacknowledged_overlap_buy():
+    ctx = opening_execution_context(limits={})
+    inst = ctx._inst
+    inst.position = 0
+    inst.pending_order_ids = inst.unknown_submission_ids = set()
+    inst.opening_reentry = runner_module.OpeningOptionReentry(("old-stop",), "new-client-id")
+
+    assert not ctx.complete_opening_reentry()
+    assert not ctx.clear_flat_opening_reentry()
+    assert ctx.opening_reentry.client_order_id == "new-client-id"
+
+
+@pytest.mark.parametrize("variant", [opening.NiftyPreopenOptionReference, NiftyPreopenOptionReferenceTP50])
+def test_fresh_overlap_buy_and_new_stop_do_not_wait_for_an_old_broker_action(monkeypatch, variant):
+    ctx = Context()
+    ctx.symbol = "NSE:NIFTY26DEC24500PE"
+    ctx.strategy_state = {"selection_day": DAY.date().isoformat(), "contract": ctx.symbol,
+                          "opening_reference": 15_000}
+    ctx.orders_today, ctx.auto_option_entry_enabled = 1, True
+    ctx.position, ctx.order_pending, ctx.fill = 65, True, (150.0, 0)
+    ctx.broker_stop_enabled = ctx.broker_stop_pending = ctx.broker_stop_action_pending = True
+    ctx.broker_stop_triggered = False
+    ctx.opening_entry_action_pending = False
+    ctx.opening_reentry = None
+    ctx.working_reentry_exits = ("old-sell",)
+    ctx.take_broker_stop_fill = Mock(return_value=None)
+    ctx.use_reentry_trigger = Mock(return_value=True)
+    ctx.capture_reentry_trigger = Mock()
+    ctx.arm_broker_stop = AsyncMock()
+    rule = variant(variant.Params(), ctx)
+    now = DAY.replace(hour=9, minute=16)
+    monkeypatch.setattr(opening, "utcnow", lambda: now)
+
+    async def exercise():
+        buy_started, release_buy = asyncio.Event(), asyncio.Event()
+        entries, stops = [], []
+
+        async def buy(*args, **kwargs):
+            buy_started.set()
+            await release_buy.wait()
+
+        def start_entry(action, *args, **kwargs):
+            ctx.opening_entry_action_pending = True
+            entries.append(asyncio.create_task(action(*args, **kwargs)))
+
+        ctx.buy = AsyncMock(side_effect=buy)
+        ctx.start_opening_entry_action = start_entry
+        ctx.start_opening_overlap_stop_action = lambda action, *args, **kwargs: stops.append(action(*args, **kwargs))
+        await rule.on_start()
+        rule._exit_reason = "1-point stop"
+        rule._wait_for_reference = False
+        rule._stop_reentry = 15_050
+        reclaim = Tick(ctx.symbol, 150.50, now, traded_epoch=int(now.timestamp()))
+        await rule.on_tick(reclaim)
+        await asyncio.wait_for(buy_started.wait(), 1)
+        await rule.on_tick(reclaim)
+        assert len(entries) == 1
+        assert ctx.buy.await_args.args[0] == 65
+        assert ctx.buy.await_args.kwargs["reentry_exit_order_ids"] == ("old-sell",)
+
+        ctx.opening_reentry = SimpleNamespace(entry_price=150.50, new_stop_triggered=False)
+        ctx.position = 130
+        ctx.opening_reentry_unprotected_new_quantity = ctx.opening_unreserved_sell_quantity = 65
+        await rule.on_clock(now)
+        assert not entries[0].done()
+        assert ctx.broker_stop_action_pending
+        await stops.pop()
+        ctx.arm_broker_stop.assert_awaited_once_with(65, 149.50, 9.0, product=Product.DELIVERY)
+        release_buy.set()
+        await entries[0]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("variant", [opening.NiftyPreopenOptionReference, NiftyPreopenOptionReferenceTP50])
+def test_restarted_leg_resumes_owned_target_instead_of_rearming_stop(monkeypatch, variant):
+    ctx = Context()
+    ctx.symbol = "NSE:NIFTY26DEC24500CE"
+    ctx.strategy_state = {"selection_day": DAY.date().isoformat(), "contract": ctx.symbol,
+                          "opening_reference": 14_900}
+    ctx.orders_today, ctx.position = 1, 65
+    ctx.fill = (150.0, 0)
+    ctx.broker_stop_enabled = True
+    ctx.broker_stop_pending = ctx.broker_stop_triggered = ctx.broker_stop_action_pending = False
+    ctx.opening_exit_intent = {"reason": f"{variant.target_points}-point target"}
+    ctx.take_broker_stop_fill = lambda: None
+    ctx.arm_broker_stop = AsyncMock()
+    ctx.close_position = AsyncMock()
+    actions = []
+    ctx.start_broker_stop_action = lambda action, *args, **kwargs: actions.append(action(*args, **kwargs))
+    now = DAY.replace(hour=9, minute=16)
+    monkeypatch.setattr(opening, "utcnow", lambda: now)
+    rule = variant(variant.Params(), ctx)
+
+    async def exercise():
+        await rule.on_start()
+        await rule.on_clock(now)
+        await actions.pop()
+
+    asyncio.run(exercise())
+    ctx.close_position.assert_awaited_once_with(
+        ctx.symbol, 65, ctx.opening_exit_intent["reason"], product=Product.DELIVERY, buffered=False,
+    )
+    ctx.arm_broker_stop.assert_not_called()
+
+
+@pytest.mark.parametrize("price_arrives", [False, True])
+def test_unpriced_owned_fill_gets_bounded_grace_then_stop_or_close(monkeypatch, price_arrives):
+    ctx = Context()
+    ctx.symbol = "NSE:NIFTY26DEC24500PE"
+    ctx.broker_stop_enabled = True
+    ctx.broker_stop_pending = ctx.broker_stop_triggered = ctx.broker_stop_action_pending = False
+    ctx.take_broker_stop_fill = lambda: None
+    ctx.arm_broker_stop = AsyncMock()
+    ctx.close_position = AsyncMock()
+    actions = []
+    ctx.start_broker_stop_action = lambda action, *args, **kwargs: actions.append(action(*args, **kwargs))
+    now = DAY.replace(hour=9, minute=16)
+    rule = strategy(monkeypatch, ctx)
+
+    async def exercise():
+        await rule.on_start()
+        ctx.position, ctx.entry_fill_at = 65, now
+        await rule.on_clock(now + timedelta(milliseconds=100))
+        assert not actions
+        if price_arrives:
+            ctx.fill = (150.0, 0)
+        await rule.on_clock(now + opening.UNPRICED_FILL_GRACE)
+        await actions.pop()
+
+    asyncio.run(exercise())
+    if price_arrives:
+        ctx.arm_broker_stop.assert_awaited_once_with(65, 149.0, 9.0, product=Product.DELIVERY)
+        ctx.close_position.assert_not_called()
+    else:
+        ctx.close_position.assert_awaited_once_with(
+            ctx.symbol, 65, "Entry fill price unavailable", product=Product.DELIVERY, buffered=False,
+        )
+        ctx.arm_broker_stop.assert_not_called()
 
 
 @pytest.mark.parametrize(("bid", "position_error", "cancelled"), [
@@ -297,22 +562,27 @@ def test_unmodifiable_exit_is_cancelled_only_with_fresh_worse_bid_and_owned_posi
     symbol = "NSE:NIFTY26DEC24500PE"
     order = Order(id="old-exit", symbol=symbol, side=Side.SELL, order_type=OrderType.LIMIT,
                   quantity=130, filled_quantity=65, limit_price=140)
-    inst = SimpleNamespace(id=2, account_id=1, symbol=symbol, position=65,
-                           strategy=SimpleNamespace(opening_fallback_exit_latched=True),
-                           unknown_submission_ids=set(), pending_order_ids={order.id})
+    inst = SimpleNamespace(id=2, account_id=1, symbol=symbol, position=65, tick_size=0.05,
+                           strategy=SimpleNamespace(opening_fallback_exit_reason="1-point stop"),
+                           unknown_submission_ids=set(), pending_order_ids={order.id},
+                           opening_reentry=None, strategy_state={})
     runner = SimpleNamespace(
         running={inst.id: inst}, _order_instances={(inst.account_id, order.id): inst},
-        settings=SimpleNamespace(option_exit_stream_bbo_max_age=0.25),
+        settings=SimpleNamespace(option_exit_stream_bbo_max_age=0.25, option_exit_limit_buffer_pct=1.5),
         _opening_order_reconciliation_block=Mock(return_value=position_error),
         _stream_depth=AsyncMock(return_value=Depth(bid=bid, ask=141, source="stream")),
+        _depth=AsyncMock(return_value=None),
         _cancel_unfilled=AsyncMock(return_value=True),
     )
-    service = SimpleNamespace(require=lambda: SimpleNamespace(get_orders=AsyncMock(return_value=[order])))
+    ctx = inst.strategy.ctx = runner_module.StrategyContext(runner, inst)
+    ctx.persist_opening_exit_intent = AsyncMock(return_value=True)
+    service = SimpleNamespace(recovery_orderbook=AsyncMock(return_value=[order]))
     result = asyncio.run(runner_module.StrategyRunner._cancel_unmodifiable_opening_exit(
         runner, inst, order.id, service,
     ))
     assert result is cancelled
     assert runner._cancel_unfilled.await_count == int(cancelled)
+    assert ctx.persist_opening_exit_intent.await_count == int(cancelled)
 
 
 @pytest.mark.parametrize("elapsed_ms", [50, 251])

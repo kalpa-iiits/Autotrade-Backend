@@ -10,6 +10,7 @@ from app.accounts.models import BrokerAccount
 from app.brokers import OrderError
 from app.brokers.base import Depth, OptionContract
 from app.core import broker_service, db
+from app.core.preflight import check_opening_strategy_restart
 from app.orders.schemas import OrderStatus, OrderType, Product, Side
 from app.strategies import runner as runner_module
 from app.strategies.builtin import nifty_open_reference_futures as opening
@@ -33,6 +34,16 @@ def test_strikes_are_on_grid_strictly_over_100_itm_for_same_expiry():
     chain.append(option(24_300, "CE", EXPIRY + timedelta(days=7)))
     assert select_pair(chain, 24_342, PREOPEN.date()) == {"CE": option(24_200, "CE"), "PE": option(24_500, "PE")}
     assert select_pair(chain, 24_300, PREOPEN.date()) == {"CE": option(24_100, "CE"), "PE": option(24_500, "PE")}
+
+
+def test_release_restart_leaves_armed_strategies_online_in_session(client, monkeypatch):
+    runner = client.app.state.strategy_runner
+    monkeypatch.setattr(runtime(client).service, "name", "fyers")
+    run(client, check_opening_strategy_restart, PREOPEN)
+    run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 65}, OPEN_REFERENCE_TP50_KEY)
+    with pytest.raises(RuntimeError, match="Restart after 15:45 IST"):
+        run(client, check_opening_strategy_restart, PREOPEN)
+    run(client, check_opening_strategy_restart, PREOPEN.replace(hour=15, minute=45))
 
 
 def test_target_variants_share_preopen_snapshot_but_keep_separate_settings(client, monkeypatch):
@@ -76,7 +87,7 @@ def test_transient_preopen_selection_failure_retries_both_variants(client, monke
 
     async def subscribe(symbols):
         nonlocal rejected
-        route = "spot subscription" if symbols == [NIFTY_SPOT] else "option subscription"
+        route = {NIFTY_SPOT: "spot subscription", call.symbol: "option subscription"}.get(symbols[0])
         if failure == route and not rejected:
             rejected = True
             raise OrderError("temporary subscription failure")
@@ -96,7 +107,12 @@ def test_transient_preopen_selection_failure_retries_both_variants(client, monke
     original = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 65})
     copy = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 130}, OPEN_REFERENCE_TP50_KEY)
     run(client, runner.opening_options.prepare, now[0])
-    runner.start.assert_not_awaited()
+    if failure == "option subscription":
+        assert {request.args[0] for request in runner.start.await_args_list} == {
+            row.id for row in original + copy if "-pe" in row.deployment_key
+        }
+    else:
+        runner.start.assert_not_awaited()
     monkeypatch.setattr(service, "name", "fyers")
     now[0] += timedelta(seconds=5)
     run(client, runner.opening_options.prepare, now[0])
@@ -209,7 +225,8 @@ def test_selector_retries_unconfirmed_subscription_even_with_another_watcher(cli
 
 
 @pytest.mark.parametrize("side", ["CE", "PE"])
-def test_target_variants_execute_independently_on_the_same_contract(client, monkeypatch, side):
+@pytest.mark.parametrize("buy_fills_before_reply", [False, True])
+def test_target_variants_execute_independently_on_the_same_contract(client, monkeypatch, side, buy_fills_before_reply):
     runner = client.app.state.strategy_runner
     service = runtime(client).service
     broker = service.broker
@@ -257,8 +274,12 @@ def test_target_variants_execute_independently_on_the_same_contract(client, monk
 
         async def delay_tp100_entry(request):
             if request.side == Side.BUY and request.quantity == 65:
+                if buy_fills_before_reply:
+                    filled = await real_place(request)
                 entry_started.set()
                 await release_entry.wait()
+                if buy_fills_before_reply:
+                    return filled.model_copy(update={"status": OrderStatus.OPEN, "filled_quantity": 0, "filled_price": None})
             return await real_place(request)
 
         with monkeypatch.context() as patch:
@@ -268,10 +289,13 @@ def test_target_variants_execute_independently_on_the_same_contract(client, monk
             try:
                 await asyncio.wait_for(entry_started.wait(), 1)
                 await until(lambda: tp50.position == 130)
-                assert tp100.position == 0
+                assert tp100.position == (65 if buy_fills_before_reply else 0)
                 now[0] += timedelta(milliseconds=250)
                 await tick(120.60)
                 await until(lambda: tp50.broker_stop_limits and tp50.broker_stop_action is None)
+                if buy_fills_before_reply:
+                    await until(lambda: tp100.broker_stop_limits and tp100.broker_stop_action is None)
+                    assert len(tp100.broker_stop_limits) == 1
                 broker.prices[contract.symbol] = 120.50
             finally:
                 release_entry.set()
@@ -437,7 +461,9 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
     snapshot.assert_called_once_with(NIFTY_SPOT)
     chain.assert_awaited_once_with(NIFTY_SPOT)
     assert subscribe.await_args_list[0].args == ([NIFTY_SPOT],)
-    assert subscribe.await_args_list[1].args == (sorted([call.symbol, put.symbol]),)
+    assert set(tuple(request.args[0]) for request in subscribe.await_args_list[1:3]) == {
+        (call.symbol,), (put.symbol,),
+    }
     unsubscribe.assert_awaited_once_with([NIFTY_SPOT])
     assert runner.running[ids["CE"]].symbol == call.symbol
     assert runner.running[ids["PE"]].symbol == put.symbol
@@ -445,9 +471,10 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
     async def settle_actions(inst):
         while True:
             await inst.ticks.join()
-            if inst.broker_stop_action is None:
+            tasks = [task for task in (inst.strategy.ctx.opening_entry_action, inst.broker_stop_action) if task is not None]
+            if not tasks:
                 return
-            await asyncio.wait_for(asyncio.shield(inst.broker_stop_action), 1)
+            await asyncio.wait_for(asyncio.gather(*(asyncio.shield(task) for task in tasks)), 1)
 
     async def tick(contract, price, received_ns=None, *, settle=True):
         broker.prices[contract.symbol] = price
@@ -744,7 +771,9 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
             await settle_actions(leg)
 
     run(client, fill_previous_sell_first)
-    assert leg.position == 50 and leg.opening_reentry is None
+    assert leg.position == 50 and leg.opening_reentry is None, [
+        (pending.side, pending.quantity, pending.rest_error) for pending in runner._pending_submissions.values()
+    ]
     assert leg.symbol_entry_fills[call.symbol][0] == pytest.approx(138)
     successor_stop, = leg.broker_stop_limits
     assert broker.orders[successor_stop].trigger_price == pytest.approx(137)

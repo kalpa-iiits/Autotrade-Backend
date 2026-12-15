@@ -89,6 +89,7 @@ jobs:
           DATABASE_NAME=$(.venv/bin/python -c 'from sqlalchemy.engine import make_url; from app.core.config import settings; print(make_url(settings.database_url).database)')
           PUBLIC_HOST=$(.venv/bin/python -c 'from app.core.config import settings; print(settings.trusted_hosts[0])')
 
+          .venv/bin/python -c 'import asyncio; from app.core.preflight import check_opening_strategy_restart; asyncio.run(check_opening_strategy_restart())'
           # Freeze application writes before the backup so an automatic rollback cannot lose
           # orders accepted between a live backup and the release swap.
           sudo systemctl stop autotrade

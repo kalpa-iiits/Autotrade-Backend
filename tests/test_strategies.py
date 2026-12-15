@@ -2966,6 +2966,7 @@ def test_manual_stop_cannot_restart_while_submission_is_unknown(options, monkeyp
 
 def test_stopped_unknown_fill_is_recovered_and_contained_without_resuming_strategy(
         options, monkeypatch):
+    from app.core import db
     from app.orders.schemas import Position
 
     quiet, inst = options()
@@ -3007,6 +3008,17 @@ def test_stopped_unknown_fill_is_recovered_and_contained_without_resuming_strate
     run(quiet, service.resync)
 
     monkeypatch.setattr(broker, "place_order", type(broker).place_order.__get__(broker))
+
+    async def record_unsent_containment():
+        async with db.session() as session, session.begin():
+            session.add(StrategySignal(
+                instance_id=inst["id"], symbol=OPT, side=Side.SELL.value, quantity=1,
+                outcome="blocked", reason="Contain entry fill received after strategy stop",
+                timings={"containment_for_client_order_id": client_order_id,
+                         "containment_for_order_id": filled.id},
+            ))
+
+    run(quiet, record_unsent_containment)
     run(quiet, runner._recover_stopped_unknown_submissions)
 
     recorded = signals(quiet, inst["id"])
@@ -3093,10 +3105,16 @@ def test_stopped_recovery_reprices_open_containment_and_replaces_partial_termina
     first_close.filled_price = 200.0
     broker.positions[OPT].quantity = 1
     BOOK["bid"] = 200.0
-    for _ in range(40):
-        if (ACCOUNT, OPT) not in runner._recovery_submission_symbols:
-            break
-        wait(quiet, 0.1)
+
+    async def settle_recovery():
+        # Explicitly replay the fake broker book change through the durable order ledger.
+        # The original socket event is intentionally absent in this test.
+        await service.resync(recovery_priority=True)
+        async with asyncio.timeout(8):
+            while (ACCOUNT, OPT) in runner._recovery_submission_symbols or runner._recovery_chase_by_order:
+                await asyncio.sleep(0.02)
+
+    run(quiet, settle_recovery)
 
     final = signals(quiet, inst["id"])
     parent = next(signal for signal in final if signal["reason"] == "unknown two-lot entry")
@@ -3112,6 +3130,23 @@ def test_stopped_recovery_reprices_open_containment_and_replaces_partial_termina
     assert OPT not in broker.positions
     assert not runner._recovery_chase_by_order
     assert (ACCOUNT, OPT) not in runner._recovery_submission_symbols
+
+    async def check_completed_lineage():
+        await broker._drain_order_updates()
+        get_orders = AsyncMock(wraps=broker.get_orders)
+        with monkeypatch.context() as replay:
+            replay.setattr(broker, "get_orders", get_orders)
+            await runner._recover_stopped_unknown_submissions()
+            get_orders.assert_not_awaited()
+            assert (ACCOUNT, OPT) not in runner._recovery_submission_symbols
+
+            # A newer cached fill on a terminal child invalidates the historical proof.
+            replay.setitem(runner._recent_orders, (ACCOUNT, first_close.id),
+                           first_close.model_copy(update={"filled_quantity": 2}))
+            await runner._recover_stopped_unknown_submissions()
+            get_orders.assert_awaited()
+
+    run(quiet, check_completed_lineage)
 
 
 @pytest.mark.parametrize(("side", "origin", "filled", "expected"), [
@@ -3289,6 +3324,7 @@ def test_stopped_opening_sell_keeps_its_peer_free_to_exit(deploy, side):
             )
             assert stop.outcome == "placed" and broker.orders[stop.order_id].status == OrderStatus.OPEN
             stops.append(stop)
+            await broker._drain_order_updates()
             await runner.drain()
 
         stopped_stop, live_stop = stops
@@ -3296,6 +3332,29 @@ def test_stopped_opening_sell_keeps_its_peer_free_to_exit(deploy, side):
             action="place_order", symbol=symbol, side=Side.BUY, quantity=1,
             order_type=OrderType.LIMIT, limit_price=180, product=Product.INTRADAY,
         ))
+        # This same-strike INTRADAY order belongs to another strategy in the runner.
+        runner._order_symbols[(ACCOUNT, intraday.id)] = symbol
+        peer_entry = await broker.place_order(PlaceOrder(
+            action="place_order", symbol=symbol, side=Side.BUY, quantity=2,
+            order_type=OrderType.LIMIT, limit_price=180, product=Product.DELIVERY,
+            client_order_id="peerentry",
+        ))
+        peer_entry.filled_quantity, peer_entry.filled_price = 1, 180
+        broker.positions[symbol].quantity += 1
+        entry_key = (ACCOUNT, peer_entry.id)
+        runner._order_owner[entry_key] = second.id
+        runner._order_instances[entry_key] = second
+        runner._order_symbols[entry_key] = symbol
+        runner._order_closing[entry_key] = False
+        second.pending_order_ids.add(peer_entry.id)
+        await broker._emit_order(peer_entry)
+        async with db.session() as session, session.begin():
+            session.add(StrategySignal(
+                instance_id=second.id, order_id=peer_entry.id, symbol=symbol, side=Side.BUY.value,
+                quantity=2, outcome="placed", timings={"submission_closing": False,
+                                                     "unknown_client_order_id": peer_entry.client_order_id},
+            ))
+        assert second.position == 2
         await runner.stop(first.id)
         await runner._recover_stopped_unknown_submissions()
 
@@ -3305,9 +3364,17 @@ def test_stopped_opening_sell_keeps_its_peer_free_to_exit(deploy, side):
             stored = await session.get(StrategySignal, stopped_stop.id)
             assert stored.outcome == "placed" and stored.timings.get("stopped_opening_exit_monitor")
 
+        extra_stop = await runner.request(
+            second, Side.SELL, 1, BROKER_STOP_REASON, product=Product.DELIVERY,
+            broker_stop=(179, 170), reduce_only=True, opening_protection=True,
+        )
+        assert extra_stop.outcome == "placed", extra_stop.message
+        assert broker.orders[extra_stop.order_id].status == OrderStatus.OPEN
+        await broker.cancel_order(peer_entry.id)
+        assert await runner._cancel_unfilled(second, extra_stop.order_id, "50-point target")
         assert await runner._cancel_unfilled(second, live_stop.order_id, "50-point target")
         close = await runner.request(
-            second, Side.SELL, 1, "50-point target", product=Product.DELIVERY, reduce_only=True,
+            second, Side.SELL, 2, "50-point target", product=Product.DELIVERY, reduce_only=True,
         )
         assert close.outcome == "placed" and second.position == 0
         assert broker.orders[stopped_stop.order_id].status == OrderStatus.OPEN
@@ -3317,10 +3384,64 @@ def test_stopped_opening_sell_keeps_its_peer_free_to_exit(deploy, side):
         broker.prices[symbol] = 195
         await broker._match_limit_orders()
         assert broker.orders[stopped_stop.order_id].status == OrderStatus.FILLED
+        await broker._drain_order_updates()
+        await runner.drain()
         await runner._recover_stopped_unknown_submissions()
         async with db.session() as session:
             stored = await session.get(StrategySignal, stopped_stop.id)
             assert stored.outcome == "placed" and not stored.timings.get("stopped_opening_exit_monitor")
+
+    run(quiet, exercise)
+
+
+def test_stopped_opening_retries_unsent_containment_while_peer_stop_remains(deploy):
+    from app.core import db
+    from app.strategies.opening_option_pairs import BROKER_STOP_REASON, LEG_KEYS, TP50_LEG_KEYS
+
+    first_key, second_key = LEG_KEYS["CE"], TP50_LEG_KEYS["CE"]
+    quiet = deploy(dep(first_key, symbol=OPT), dep(second_key, symbol=OPT))
+    runner = quiet.app.state.strategy_runner
+    broker = runtime(quiet).service.broker
+    broker.prices[OPT] = 200
+    first_id, second_id = (by_key(quiet, key)["id"] for key in (first_key, second_key))
+
+    async def exercise():
+        await runner.start(first_id)
+        await runner.start(second_id)
+        stopped, live = runner.running[first_id], runner.running[second_id]
+        stopped.config.auto_armed = live.config.auto_armed = True
+        assert (await runner.request(live, Side.BUY, 1, "Peer entry", product=Product.DELIVERY)).outcome == "placed"
+        stop = await runner.request(live, Side.SELL, 1, BROKER_STOP_REASON, product=Product.DELIVERY,
+                                    broker_stop=(199, 190), reduce_only=True)
+        assert stop.outcome == "placed"
+        await broker._drain_order_updates()
+        await runner.drain()
+        entry = await runner.request(stopped, Side.BUY, 1, "Stopped fill", product=Product.DELIVERY)
+        assert entry.outcome == "placed", entry.message
+        assert broker.positions[OPT].quantity == 2
+        await broker._drain_order_updates()
+        await runner.drain()
+        await runner.stop(first_id)
+        tag = broker.orders[entry.order_id].client_order_id
+        async with db.session() as session, session.begin():
+            session.add(StrategySignal(
+                instance_id=first_id, symbol=OPT, side=Side.SELL.value, quantity=1,
+                outcome="blocked", reason="Contain entry fill received after strategy stop",
+                timings={"containment_for_client_order_id": tag, "containment_for_order_id": entry.order_id},
+            ))
+
+        await runner._recover_stopped_unknown_submissions()
+        assert broker.positions[OPT].quantity == 1
+        assert live.position == 1
+        assert broker.orders[stop.order_id].status == OrderStatus.OPEN
+        assert (ACCOUNT, OPT) not in runner._recovery_submission_symbols
+        async with db.session() as session:
+            containment = await session.scalar(select(StrategySignal).where(
+                StrategySignal.instance_id == first_id,
+                StrategySignal.reason == "Contain stopped entry fill recovered after restart",
+            ))
+        assert containment.outcome == "placed" and broker.orders[containment.order_id].status == OrderStatus.FILLED
+        await broker.cancel_order(stop.order_id)
 
     run(quiet, exercise)
 

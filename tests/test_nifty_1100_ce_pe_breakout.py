@@ -272,9 +272,10 @@ async def test_fyers_ranks_from_opening_quotes_in_standard_plan_batches():
             for symbol in batch
         ]}
 
-    model = SimpleNamespace(_model=SimpleNamespace(quotes=quotes))
+    model = SimpleNamespace(_model=SimpleNamespace(quotes=quotes), _acquire_data_read=AsyncMock())
     prices = await FyersBroker.get_session_opens(model, [f"option{i}" for i in range(51)])
     assert [len(batch) for batch in batches] == [50, 1]
+    assert model._acquire_data_read.await_count == len(batches)
     assert len(prices) == 50
     assert prices["option50"] == 150.05
     assert "option0" not in prices

@@ -442,22 +442,33 @@ class OpeningOptionPairs:
 
     async def _start_legs(self, rows: list[StrategyInstance], broker: Broker) -> None:
         account_id = rows[0].account_id
-        symbols = {row.symbol for row in rows}
+        grouped = defaultdict(list)
+        for row in rows:
+            grouped[row.symbol].append(row)
+        symbols = set(grouped)
         service = self.runner.service(account_id)
         if unconfirmed := getattr(broker, "unconfirmed_subscriptions", None):
             unwatched = unconfirmed(symbols)
         else:
             unwatched = symbols - service.watched_symbols() if service is not None else symbols
-        self.watches[account_id].update(symbols)
-        try:
-            if unwatched:
-                async with asyncio.timeout(min(5.0, self._seconds_before_open())):
-                    await broker.subscribe(sorted(unwatched))
-            self._seconds_before_open()
-            results = await asyncio.gather(*(self.runner.start(row.id) for row in rows), return_exceptions=True)
-            for row, result in zip(rows, results):
+
+        async def start_symbol(symbol: str, legs: list[StrategyInstance]) -> None:
+            try:
+                if symbol in unwatched:
+                    async with asyncio.timeout(min(5.0, self._seconds_before_open())):
+                        await broker.subscribe([symbol])
+                self._seconds_before_open()
+            except Exception as exc:
+                await self._selection_failed(legs, str(exc) or type(exc).__name__)
+                return
+            results = await asyncio.gather(*(self.runner.start(row.id) for row in legs), return_exceptions=True)
+            for row, result in zip(legs, results, strict=True):
                 if isinstance(result, Exception):
                     await self._selection_failed([row], str(result) or type(result).__name__)
+
+        self.watches[account_id].update(symbols)
+        try:
+            await asyncio.gather(*(start_symbol(symbol, legs) for symbol, legs in grouped.items()))
         finally:
             await self._release(account_id, broker, symbols)
 

@@ -73,6 +73,7 @@ SOCKET_FAST_RESYNC_CHECKS = 60  # check the order book every 10s for the first ~
 SHUTDOWN_DRAIN_TIMEOUT = 10.0
 FYERS_API_BASE_URL = "https://api-t1.fyers.in/api/v3"
 ASYNC_ORDER_RESULT_CACHE_SIZE = 500
+DATA_SUBSCRIPTION_TIMEOUT = 8.0
 # Full-mode SymbolUpdate carries exchange top-of-book bid/ask. Reuse it only briefly; stale
 # or missing streamed depth falls back to FYERS REST in ``get_depth``.
 LIVE_BBO_MAX_AGE = 1.0
@@ -99,6 +100,30 @@ def _sdk_gave_up(sock) -> bool:
     return getattr(sock, "reconnect_attempts", 0) >= getattr(sock, "max_reconnect_attempts", float("inf"))
 
 
+class _BoundedSymbolRequests:
+    """Supply timeouts to FYERS' SDK symbol conversion without patching requests globally."""
+
+    def __init__(self, requests):
+        self._requests = requests
+
+    def get(self, *args, **kwargs):
+        kwargs["timeout"] = 3
+        return self._requests.get(*args, **kwargs)
+
+    def post(self, *args, **kwargs):
+        kwargs["timeout"] = 3
+        return self._requests.post(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._requests, name)
+
+
+# The installed SDK's symbol-token request does not set a timeout. This module-local facade
+# covers its POST and index mapping GET while leaving all other SDK modules untouched.
+if not isinstance(data_ws.requests, _BoundedSymbolRequests):
+    data_ws.requests = _BoundedSymbolRequests(data_ws.requests)
+
+
 _specs: dict[str, tuple[date, dict[str, tuple[float, int]]]] = {}  # master URL -> (day, symbol -> (tick, lot))
 _specs_lock = asyncio.Lock()
 
@@ -116,11 +141,10 @@ FYERS_STATUS = {
 FYERS_ORDER_TYPE = {OrderType.LIMIT: 1, OrderType.MARKET: 2, OrderType.SL_M: 3, OrderType.SL: 4}
 FYERS_ORDER_TYPE_OF = {code: t for t, code in FYERS_ORDER_TYPE.items()}
 CANCEL_TERMINAL_STATUSES = {OrderStatus.CANCELLED, OrderStatus.FILLED}
-CANCEL_ALREADY_TERMINAL = re.compile(
-    r"\balready\b.{0,25}\b(?:filled|cancelled|canceled|traded|executed|completed)\b"
-    r"|\border (?:is )?not (?:open|pending)\b|\btoo late to cancel\b",
-    re.IGNORECASE,
-)
+
+
+class FyersRateLimited(OrderError):
+    pass
 
 
 def parse_nse_instruments(text: str) -> list[Instrument]:
@@ -320,18 +344,25 @@ def _normalized_report_type(data: dict) -> str:
 def _order_from_fyers(data: dict) -> Order:
     """Build an Order from an orderbook row or an order-socket update (same field names)."""
     order_type = FYERS_ORDER_TYPE_OF.get(data.get("type"), OrderType.MARKET)
+    quantity = int(data.get("qty", 0))
+    status = FYERS_STATUS.get(data.get("status"), OrderStatus.OPEN)
+    filled = int(data.get("filledQty") or 0)
+    # Normalize before stale-update comparisons so a partial followed by a terminal
+    # snapshot without filledQty progresses to a full fill on both transports.
+    if status == OrderStatus.FILLED and not filled:
+        filled = quantity
     return Order(
         id=str(data["id"]),
         client_order_id=_client_order_id(data.get("orderTag")),
         symbol=data["symbol"],
         side=Side.BUY if data.get("side") == 1 else Side.SELL,
-        quantity=int(data.get("qty", 0)),
+        quantity=quantity,
         order_type=order_type,
         limit_price=data.get("limitPrice") if order_type in (OrderType.LIMIT, OrderType.SL) else None,
         trigger_price=data.get("stopPrice") if order_type in (OrderType.SL, OrderType.SL_M) else None,
         product=_product_from_fyers(data.get("productType")),
-        status=FYERS_STATUS.get(data.get("status"), OrderStatus.OPEN),
-        filled_quantity=int(data.get("filledQty") or 0),
+        status=status,
+        filled_quantity=filled,
         filled_price=data.get("tradedPrice") or None,
         reason=data.get("message") or None,
         broker_event_at=_broker_event_at(data.get("orderDateTime")),
@@ -394,6 +425,7 @@ class FyersBroker(Broker):
         self._async_orders = async_orders
         self._async_order_timeout = async_order_timeout
         self._account_api_limiter: RateLimiter | None = None
+        self._data_api_limiter: RateLimiter | None = None
         self._owns_async_http = bool(async_orders and async_http_client is None)
         self._async_http = async_http_client
         if async_orders and self._async_http is None:
@@ -437,6 +469,7 @@ class FyersBroker(Broker):
         self._subscription_generation = 0
         self._subscription_lock = asyncio.Lock()
         self._subscription_thread = local()
+        self._subscription_restore_task: asyncio.Task[None] | None = None
         self._live_depth: dict[str, tuple[float, Depth]] = {}
         self._index_snapshots: dict[str, tuple[float, int]] = {}
         self._data_generation = 0
@@ -444,6 +477,8 @@ class FyersBroker(Broker):
         self._socket_errors: dict[str, str] = {}  # "data"/"order" -> last error, until it reconnects
         self._auth_rejected: set[str] = set()  # sockets Fyers refused the token on
         self._order_resync_due = False  # order socket was down; check the order book once it is back
+        self._order_resync_requested = False
+        self._order_resync_task: asyncio.Task[None] | None = None
         self._watchdog_interval = watchdog_interval
         self._watchdog: asyncio.Task | None = None
         self._option_expiries: dict[tuple[str, date], str] = {}
@@ -503,6 +538,9 @@ class FyersBroker(Broker):
                     "FYERS broker stopped before the async order outcome arrived",
                 ))
         self._async_order_waiters.clear()
+        if self._order_resync_task is not None:
+            self._order_resync_task.cancel()
+            await asyncio.wait((self._order_resync_task,), timeout=1)
         if self._watchdog is not None:
             self._watchdog.cancel()
             try:
@@ -572,12 +610,16 @@ class FyersBroker(Broker):
                 if _socket_alive(sock):
                     down[which] = 0
                     self._socket_up(which)
+                    if which == "data" and self._symbols and (
+                        self._subscription_generation != self._data_generation or self._symbols - self._subscribed
+                    ):
+                        self._schedule_resubscribe(self._data_generation)
                     continue
                 down[which] += 1
                 if which == "order":
                     self._order_resync_due = True
                     if down[which] <= SOCKET_FAST_RESYNC_CHECKS and in_market_hours():
-                        self._schedule(self._emit_reconnect())
+                        self._schedule_order_resync()
                 if down[which] < SOCKET_DOWN_CHECKS:
                     continue  # a short miss can be an SDK retry still in flight
                 if which not in self._socket_errors:
@@ -636,7 +678,35 @@ class FyersBroker(Broker):
         if which == "order" and self._order_resync_due:
             # One order-book check per real reconnect, not one per failed attempt.
             self._order_resync_due = False
-            self._schedule(self._emit_reconnect())
+            self._schedule_order_resync()
+
+    def _schedule_order_resync(self) -> None:
+        loop = self._loop
+        if loop is None:
+            return
+        try:
+            loop.call_soon_threadsafe(self._start_order_resync)
+        except RuntimeError:  # the socket callback raced with application shutdown
+            pass
+
+    def _start_order_resync(self) -> None:
+        if self._stopped:
+            return
+        self._order_resync_requested = True
+        if self._order_resync_task is not None and not self._order_resync_task.done():
+            return
+
+        async def recover() -> None:
+            # Order-book capacity and the ledger must never stall the live socket event pump.
+            # Keep one pending pass if a new reconnect arrives during an existing pass.
+            while self._order_resync_requested and not self._stopped:
+                self._order_resync_requested = False
+                try:
+                    await self._emit_reconnect()
+                except Exception:
+                    log.exception("FYERS order socket recovery failed")
+
+        self._order_resync_task = asyncio.create_task(recover())
 
     def _on_socket_error(self, which: str, message) -> None:
         if which == "data" and hasattr(self._subscription_thread, "error"):
@@ -877,27 +947,36 @@ class FyersBroker(Broker):
         if not task.cancelled() and (error := task.exception()) is not None:
             log.warning("FYERS data subscription change did not complete: %s", error)
 
-    async def _wait_subscription_change(self, operation: Coroutine[object, object, None]) -> None:
-        # Cancelling the caller does not stop the SDK thread. Let the operation account for
-        # its outcome before a queued retry or unsubscribe acquires the subscription lock.
-        task = asyncio.create_task(operation)
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            task.add_done_callback(self._observe_subscription_task)
-            raise
+    async def _wait_subscription_change(self, operation: Callable[[], Coroutine[object, object, None]]) -> None:
+        async with asyncio.timeout(DATA_SUBSCRIPTION_TIMEOUT):
+            # A cancelled waiter never issues its queued operation. Once the non-cancellable
+            # SDK thread is active, release the gate only when it actually finishes.
+            await self._subscription_lock.acquire()
+            task = asyncio.create_task(operation())
+            task.add_done_callback(lambda _: self._subscription_lock.release())
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                task.add_done_callback(self._observe_subscription_task)
+                raise
 
     def _schedule_resubscribe(self, generation: int) -> None:
-        if self._stopped or generation != self._data_generation:
+        if (self._stopped or generation != self._data_generation or
+                (self._subscription_restore_task is not None and not self._subscription_restore_task.done())):
             return
 
         async def restore() -> None:
-            async with self._subscription_lock:
-                if not self._stopped and generation == self._data_generation:
-                    await self._subscribe_current(set(self._symbols))
+            if not self._stopped and generation == self._data_generation:
+                await self._subscribe_current(set(self._symbols))
 
-        task = asyncio.create_task(restore())
-        task.add_done_callback(self._observe_subscription_task)
+        self._subscription_restore_task = asyncio.create_task(self._wait_subscription_change(restore))
+
+        def finished(task: asyncio.Task) -> None:
+            self._observe_subscription_task(task)
+            if generation != self._data_generation and self._symbols:
+                self._schedule_resubscribe(self._data_generation)
+
+        self._subscription_restore_task.add_done_callback(finished)
 
     def _reset_subscription_generation(self) -> None:
         if self._subscription_generation != self._data_generation:
@@ -934,15 +1013,14 @@ class FyersBroker(Broker):
 
     async def subscribe(self, symbols: list[str]) -> None:
         async def change() -> None:
-            async with self._subscription_lock:
-                wanted = set(symbols)
-                # Re-submit if an earlier unsubscribe was uncertain, even if it left the
-                # symbol in the old generation's locally accepted set.
-                self._subscribed.difference_update(wanted - self._symbols)
-                self._symbols.update(wanted)
-                await self._subscribe_current(wanted)
+            wanted = set(symbols)
+            # Re-submit if an earlier unsubscribe was uncertain, even if it left the
+            # symbol in the old generation's locally accepted set.
+            self._subscribed.difference_update(wanted - self._symbols)
+            self._symbols.update(wanted)
+            await self._subscribe_current(wanted)
 
-        await self._wait_subscription_change(change())
+        await self._wait_subscription_change(change)
 
     def unconfirmed_subscriptions(self, symbols: set[str]) -> set[str]:
         if self._subscription_generation != self._data_generation:
@@ -951,22 +1029,21 @@ class FyersBroker(Broker):
 
     async def unsubscribe(self, symbols: list[str]) -> None:
         async def change() -> None:
-            async with self._subscription_lock:
-                self._reset_subscription_generation()
-                gone = set(symbols) & (self._symbols | self._subscribed)
-                if not gone:
-                    return
-                self._symbols.difference_update(gone)
-                for symbol in gone:
-                    self._live_depth.pop(symbol, None)
-                    self._index_snapshots.pop(symbol, None)
-                socket = self._data_socket
-                if socket is None or self._stopped:
-                    return  # releasing an old watcher after the socket closed needs no SDK work
-                await asyncio.to_thread(self._change_sdk_subscription, socket, gone, subscribe=False)
-                self._subscribed.difference_update(gone)
+            self._reset_subscription_generation()
+            gone = set(symbols) & (self._symbols | self._subscribed)
+            if not gone:
+                return
+            self._symbols.difference_update(gone)
+            for symbol in gone:
+                self._live_depth.pop(symbol, None)
+                self._index_snapshots.pop(symbol, None)
+            socket = self._data_socket
+            if socket is None or self._stopped:
+                return  # releasing an old watcher after the socket closed needs no SDK work
+            await asyncio.to_thread(self._change_sdk_subscription, socket, gone, subscribe=False)
+            self._subscribed.difference_update(gone)
 
-        await self._wait_subscription_change(change())
+        await self._wait_subscription_change(change)
 
     async def get_instruments(self, exchange: str = "NSE") -> list[Instrument]:
         if exchange.upper() != "NSE":
@@ -1062,18 +1139,31 @@ class FyersBroker(Broker):
         self, payload: dict, request_permit: RequestPermit | None,
     ) -> dict:
         """Make exactly one physical optionchain call after its optional durable permit."""
+        await self._acquire_data_read()
         if request_permit is not None:
             await request_permit()
         return await asyncio.to_thread(self._model.optionchain, payload)
 
     # ---------- orders ----------
 
-    def bind_account_api_limiter(self, limiter: RateLimiter) -> None:
+    def bind_account_api_limiter(self, limiter: RateLimiter, *, data_limiter: RateLimiter | None = None) -> None:
         self._account_api_limiter = limiter
+        self._data_api_limiter = data_limiter
 
-    async def _acquire_account_read(self) -> None:
+    async def _acquire_data_read(self, *, pricing_priority: bool = False) -> None:
+        if self._data_api_limiter is not None:
+            await self._data_api_limiter.acquire(priority=pricing_priority)
+        if self._stopped:
+            raise ConnectionError("FYERS broker stopped before the market-data request")
+
+    async def _read_pricing(self, reader: Callable, payload: dict) -> dict:
+        async with asyncio.timeout(self._async_order_timeout):
+            await self._acquire_data_read(pricing_priority=True)
+            return await asyncio.to_thread(reader, payload)
+
+    async def _acquire_account_read(self, *, recovery_priority: bool = False) -> None:
         if self._account_api_limiter is not None:
-            await self._account_api_limiter.acquire()
+            await self._account_api_limiter.acquire(priority=recovery_priority)
 
     def _apply_retry_after(self, response: httpx.Response, now: datetime) -> None:
         limiter = self._account_api_limiter
@@ -1097,7 +1187,7 @@ class FyersBroker(Broker):
         limiter.defer_for(max((delay for delay in delays if math.isfinite(delay) and delay >= 0), default=1.0))
 
     async def _async_api_json(
-        self, method: str, path: str, payload: dict | None = None,
+        self, method: str, path: str, payload: dict | None = None, *, recovery_priority: bool = False,
     ) -> tuple[dict, int, datetime]:
         """Call FYERS on the reusable async connection and capture queue-ack timing."""
         if self._async_http is None:
@@ -1107,12 +1197,16 @@ class FyersBroker(Broker):
                 raise OrderError("FYERS broker stopped before the order request was sent")
             raise ConnectionError("FYERS broker is stopped")
         if method == "GET" and path in {"/orders", "/positions"}:
-            await self._acquire_account_read()
+            await self._acquire_account_read(recovery_priority=recovery_priority)
             if self._stopped:
                 raise ConnectionError("FYERS broker stopped while waiting for account read capacity")
         kwargs = {"json": payload} if payload is not None else {}
         try:
             response = await self._async_http.request(method, path, **kwargs)
+        except (httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError) as error:
+            # These occur before HTTPX can send the order. A write/read failure remains
+            # ambiguous because some or all of the operation may have reached the broker.
+            raise OrderError(f"FYERS {method} {path} did not send: {error}") from error
         except (httpx.HTTPError, RuntimeError) as error:
             raise ConnectionError(f"FYERS {method} {path} did not respond: {error}") from error
         if self._stopped:
@@ -1124,13 +1218,14 @@ class FyersBroker(Broker):
         except ValueError as error:
             if response.status_code == 429:
                 self._apply_retry_after(response, response_at)
-                raise OrderError("FYERS rate limit exceeded") from error
+                raise FyersRateLimited("FYERS rate limit exceeded") from error
             raise ConnectionError(
                 f"FYERS {method} {path} returned an invalid response",
             ) from error
         if response.status_code == 429 or (isinstance(body, dict) and str(body.get("code")) in {"-429", "429"}):
             self._apply_retry_after(response, response_at)
-            raise OrderError((body.get("message") if isinstance(body, dict) else None) or "FYERS rate limit exceeded")
+            raise FyersRateLimited((body.get("message") if isinstance(body, dict) else None) or
+                                   "FYERS rate limit exceeded")
         if not isinstance(body, dict):
             raise ConnectionError(f"FYERS {method} {path} returned an invalid response")
         if response.status_code >= 500:
@@ -1172,6 +1267,7 @@ class FyersBroker(Broker):
         wait_for_order_record: bool = True,
         placement: PlaceOrder | None = None,
         cancel_order_id: str | None = None,
+        recovery_priority: bool = False,
     ) -> Order:
         """Wait for an exact WebSocket action id, then make one bounded orderbook fallback."""
         if self._stopped:
@@ -1215,7 +1311,8 @@ class FyersBroker(Broker):
                 future.cancel()
             try:
                 orders = await asyncio.wait_for(
-                    self.get_orders(), timeout=self._async_order_timeout,
+                    self.get_orders(recovery_priority=True) if recovery_priority or cancel_order_id is not None
+                    else self.get_orders(), timeout=self._async_order_timeout,
                 )
             except (asyncio.TimeoutError, OrderError, ConnectionError) as error:
                 # The exact socket outcome can arrive while a simultaneous order-book fallback
@@ -1333,7 +1430,8 @@ class FyersBroker(Broker):
         order = self._known_cancel_outcome(order_id)
         if order is None:
             try:
-                orders = await asyncio.wait_for(self.get_orders(), timeout=self._async_order_timeout)
+                orders = await asyncio.wait_for(self.get_orders(recovery_priority=True),
+                                                timeout=self._async_order_timeout)
             except (asyncio.TimeoutError, OrderError, ConnectionError) as error:
                 order = self._known_cancel_outcome(order_id)
                 if order is None:
@@ -1346,7 +1444,9 @@ class FyersBroker(Broker):
                 return recorded
         raise ConnectionError(f"FYERS cancellation outcome for {order_id} unavailable")
 
-    async def place_order(self, req: PlaceOrder, *, wait_for_order_record: bool = True) -> Order:
+    async def place_order(
+        self, req: PlaceOrder, *, wait_for_order_record: bool = True, recovery_priority: bool = False,
+    ) -> Order:
         payload = {
             "symbol": req.symbol,
             "qty": req.quantity,
@@ -1363,10 +1463,25 @@ class FyersBroker(Broker):
             payload["orderTag"] = req.client_order_id
         if self._async_orders:
             fyers_id, response_ns, response_at = await self._queue_async_order("POST", payload)
-            return await self._await_async_order(
+            order = await self._await_async_order(
                 fyers_id, lambda order: True, response_ns, response_at,
-                wait_for_order_record=wait_for_order_record, placement=req,
+                wait_for_order_record=wait_for_order_record, placement=req, recovery_priority=recovery_priority,
             )
+            if (req.client_order_id and not order.client_order_id and order.symbol == req.symbol
+                    and order.side == req.side and order.quantity in (0, req.quantity)):
+                canonical = self._orders.get(order.id)
+                if canonical is not None and canonical.client_order_id not in (None, req.client_order_id):
+                    return order  # do not replace a conflicting broker-supplied tag
+                order = order.model_copy(update={"client_order_id": req.client_order_id})
+                if canonical is None:
+                    await self._record(order, wait_for_deferred=wait_for_order_record)
+                elif not canonical.client_order_id:
+                    # An exact placement action establishes the tag even when the socket omitted
+                    # it. Publish the latest canonical state, not the earlier action snapshot.
+                    canonical = canonical.model_copy(update={"client_order_id": req.client_order_id})
+                    self._orders[order.id] = canonical
+                    await self._emit_order(canonical, wait_for_deferred=wait_for_order_record)
+            return order
         resp = await asyncio.to_thread(self._model.place_order, payload)
         response_ns = monotonic_ns()
         response_at = datetime.now(timezone.utc)
@@ -1488,7 +1603,9 @@ class FyersBroker(Broker):
                     raise OrderError(order.reason or f"Could not cancel order {order_id!r}")
                 return order
             except OrderError as refusal:
-                if self._known_cancel_outcome(order_id) is None and not CANCEL_ALREADY_TERMINAL.search(str(refusal)):
+                if self._known_cancel_outcome(order_id) is None and (
+                    self._stopped or isinstance(refusal, FyersRateLimited)
+                ):
                     raise
                 # A refusal can race a fill or cancellation. Only the terminal snapshot of
                 # the original order can tell its owner it is safe to submit a replacement.
@@ -1511,6 +1628,7 @@ class FyersBroker(Broker):
 
     async def modify_order(
         self, order_id: str, limit_price: float, *, wait_for_order_record: bool = True,
+        recovery_priority: bool = False,
     ) -> Order:
         if self._async_orders:
             self._begin_existing_order_action(order_id)
@@ -1539,6 +1657,7 @@ class FyersBroker(Broker):
                     response_ns,
                     response_at,
                     wait_for_order_record=wait_for_order_record,
+                    recovery_priority=recovery_priority,
                 )
             finally:
                 self._end_existing_order_action(order_id)
@@ -1552,11 +1671,11 @@ class FyersBroker(Broker):
             raise OrderError(resp.get("message", f"Could not modify order {order_id!r}"))
         return await self._record_price(order_id, limit_price)
 
-    async def get_orders(self) -> list[Order]:
+    async def get_orders(self, *, recovery_priority: bool = False) -> list[Order]:
         if self._async_orders:
-            resp, _, _ = await self._async_api_json("GET", "/orders")
+            resp, _, _ = await self._async_api_json("GET", "/orders", recovery_priority=recovery_priority)
         else:
-            await self._acquire_account_read()
+            await self._acquire_account_read(recovery_priority=recovery_priority)
             resp = await asyncio.to_thread(self._model.orderbook)
         if resp.get("s") != "ok":
             raise OrderError(resp.get("message", "Could not fetch orderbook"))
@@ -1646,6 +1765,7 @@ class FyersBroker(Broker):
     async def _get_history_chunk(
         self, symbol: str, resolution: Resolution | Literal["5S"], start: date, end: date, *, continuous: bool
     ) -> list[Candle]:
+        await self._acquire_data_read()
         resp = await asyncio.to_thread(self._model.history, {
             "symbol": symbol, "resolution": resolution, "date_format": "1",
             "range_from": start.isoformat(), "range_to": end.isoformat(),
@@ -1671,7 +1791,7 @@ class FyersBroker(Broker):
         )
         if cached:
             return cached
-        resp = await asyncio.to_thread(self._model.depth, {"symbol": symbol, "ohlcv_flag": 1})
+        resp = await self._read_pricing(self._model.depth, {"symbol": symbol, "ohlcv_flag": 1})
         if resp.get("s") != "ok":
             raise OrderError(resp.get("message", f"Could not fetch market depth for {symbol}"))
         book = (resp.get("d") or {}).get(symbol)
@@ -1707,7 +1827,7 @@ class FyersBroker(Broker):
         return self._index_snapshots.get(symbol)
 
     async def get_quotes(self, symbols: list[str]) -> dict[str, float]:
-        resp = await asyncio.to_thread(self._model.quotes, {"symbols": ",".join(symbols)})
+        resp = await self._read_pricing(self._model.quotes, {"symbols": ",".join(symbols)})
         if resp.get("s") != "ok":
             raise OrderError(resp.get("message", "Could not fetch quotes"))
         return {d["n"]: d["v"]["lp"] for d in resp.get("d", [])
@@ -1718,6 +1838,7 @@ class FyersBroker(Broker):
         # Standard-plan quotes are limited to 50 symbols per request.
         for offset in range(0, len(symbols), 50):
             batch = set(symbols[offset:offset + 50])
+            await self._acquire_data_read()
             resp = await asyncio.to_thread(self._model.quotes, {"symbols": ",".join(sorted(batch))})
             if resp.get("s") != "ok":
                 raise OrderError(resp.get("message", "Could not fetch session opens"))

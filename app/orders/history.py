@@ -54,7 +54,7 @@ async def find_by_client_order_id(account_id: int, client_order_id: str) -> Orde
 
 
 async def recorded_states(account_id: int, order_ids: list[str]) -> dict[str, tuple]:
-    """Order id -> status/fills/limit state as recorded, for the given ids."""
+    """Order id -> recorded execution state and client tag, for the given ids."""
     if not order_ids:
         return {}
     async with db.session() as s:
@@ -66,12 +66,13 @@ async def recorded_states(account_id: int, order_ids: list[str]) -> dict[str, tu
                 OrderRecord.filled_price,
                 OrderRecord.limit_price,
                 OrderRecord.order_type,
+                OrderRecord.client_order_id,
             )
             .where(OrderRecord.account_id == account_id, OrderRecord.id.in_(order_ids))
         )
         return {
-            oid: (status, filled, price, limit_price, order_type)
-            for oid, status, filled, price, limit_price, order_type in rows
+            oid: (status, filled, price, limit_price, order_type, client_order_id)
+            for oid, status, filled, price, limit_price, order_type, client_order_id in rows
         }
 
 

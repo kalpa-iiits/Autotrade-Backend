@@ -106,12 +106,18 @@ class BrokerService:
             ),
             rolling_limits=fyers_limits if name == "fyers" else (),
         )
+        # The Standard data budget is separate. Reserve room for depth/quote pricing while an
+        # option-chain warm-up or historical query is using the account's data APIs.
+        self._fyers_data_limit = (RateLimiter(5, rolling_limits=((1.0, 5, 1), (60.0, 50, 5)))
+                                  if name == "fyers" else None)
         # Background option-chain permits are serialized per account service. Each permitted
         # physical request is committed before it is sent, so restart cannot reset the budget.
         self._api_usage_lock = asyncio.Lock()
         self._api_usage_counts: dict[tuple[date, str], int] = {}
         self._resync_lock = asyncio.Lock()
         self._resync_task: asyncio.Task | None = None
+        self._ordinary_fyers_orderbook_read: asyncio.Task[list[Order]] | None = None
+        self._priority_fyers_resyncs = 0
         self.last_resync_at: datetime | None = None
         self.last_resync_error: str | None = None
         self.resynced_orders = 0  # updates replayed because a socket never delivered them
@@ -199,7 +205,7 @@ class BrokerService:
             from app.brokers.fyers import FyersBroker
 
             if isinstance(broker, FyersBroker):
-                broker.bind_account_api_limiter(self._orders_limit)
+                broker.bind_account_api_limiter(self._orders_limit, data_limiter=self._fyers_data_limit)
                 self._managed_fyers = broker
         for listener in self._order_listeners:
             broker.on_order_update(listener)
@@ -213,15 +219,25 @@ class BrokerService:
                     symbol, price, utcnow(), monotonic_ns(), None,
                 ))
         if hasattr(broker, "on_reconnect"):
-            broker.on_reconnect(self.resync)
+            broker.on_reconnect(self._resync_after_reconnect)
         await broker.start()
         self.broker = broker
         if symbols := self.watched_symbols():
-            await broker.subscribe(sorted(symbols))
-        if resync:
-            await self.resync()
+            try:
+                async with asyncio.timeout(5):
+                    await broker.subscribe(sorted(symbols))
+            except Exception:
+                # A failed market-data subscription must not leave order recovery disabled.
+                log.warning("Could not restore subscriptions on account %s (%s)", self.account_id, self.name,
+                            exc_info=True)
         if self.settings.resync_interval > 0 and self._resync_task is None:
             self._resync_task = asyncio.create_task(self._resync_loop())
+        if resync:
+            try:
+                async with asyncio.timeout(5):
+                    await self.resync(recovery_priority=True)
+            except TimeoutError:
+                self.last_resync_error = "Initial broker orderbook reconciliation timed out"
 
     async def stop(self, reason: str = "Broker stopped") -> None:
         broker, self.broker = self.broker, None
@@ -244,7 +260,24 @@ class BrokerService:
 
     # ---------- reconciliation ----------
 
-    async def resync(self) -> int:
+    async def recovery_orderbook(self) -> list[Order]:
+        """Read a fresh snapshot for exact order verification without replaying listeners."""
+        broker = self.require()
+        fyers = self._managed_fyers
+        orders = (await fyers.get_orders(recovery_priority=True)
+                  if fyers is not None and broker is fyers else await broker.get_orders())
+        if self.broker is not broker:
+            raise BrokerNotConnected("Broker connection changed during orderbook lookup")
+        return orders
+
+    async def _resync_after_reconnect(self) -> None:
+        try:
+            async with asyncio.timeout(5):
+                await self.resync(recovery_priority=True)
+        except TimeoutError:
+            self.last_resync_error = "Broker orderbook reconciliation after reconnect timed out"
+
+    async def resync(self, *, recovery_priority: bool = False) -> int:
         """Compare the broker's order book with what we recorded and replay every order whose
         state we missed (a socket down, an update dropped) to the order listeners: ledger,
         running strategies, clients. Runs after every (re)connect and every resync_interval.
@@ -252,15 +285,53 @@ class BrokerService:
         broker = self.broker
         if broker is None:
             return 0
+        fyers = self._managed_fyers
+        priority_fyers_read = recovery_priority and fyers is not None and broker is fyers
+        if priority_fyers_read:
+            self._priority_fyers_resyncs += 1
+            # A periodic read can be parked holding the resync lock while waiting for normal
+            # account capacity. Only preempt its orderbook GET, never its ledger/listener work.
+            if self._ordinary_fyers_orderbook_read is not None:
+                self._ordinary_fyers_orderbook_read.cancel()
+        try:
+            return await self._replay_orderbook(broker, recovery_priority=recovery_priority)
+        finally:
+            if priority_fyers_read:
+                self._priority_fyers_resyncs -= 1
+
+    async def _replay_orderbook(self, broker: Broker, *, recovery_priority: bool) -> int:
         async with self._resync_lock:
             try:
-                orders = await broker.get_orders()
+                if self.broker is not broker:
+                    return 0
+                fyers = self._managed_fyers
+                if fyers is not None and broker is fyers:
+                    if recovery_priority:
+                        orders = await fyers.get_orders(recovery_priority=True)
+                    else:
+                        if self._priority_fyers_resyncs:
+                            return 0
+                        read = self._ordinary_fyers_orderbook_read = asyncio.create_task(fyers.get_orders())
+                        try:
+                            orders = await read
+                        except asyncio.CancelledError:
+                            if asyncio.current_task().cancelling():
+                                raise
+                            return 0  # an urgent resync preempted just this GET
+                        finally:
+                            self._ordinary_fyers_orderbook_read = None
+                else:
+                    orders = await broker.get_orders()
                 known = await recorded_states(self.account_id, [o.id for o in orders])
                 replayed = 0
                 for order in orders:
+                    if self.broker is not broker:
+                        return replayed
                     state = _state(order)
                     prev = known.get(order.id)
-                    if prev == state and order.client_order_id not in self._unknown_outcome:
+                    adds_tag = prev is not None and not prev[-1] and bool(order.client_order_id)
+                    if (prev is not None and prev[:-1] == state and not adds_tag
+                            and order.client_order_id not in self._unknown_outcome):
                         continue
                     if prev is not None and moves_backwards(OrderStatus(prev[0]), prev[1],
                                                             order.status, state[1]):
@@ -317,6 +388,7 @@ class BrokerService:
         dispatch_first: bool = False,
         wait_for_order_record: bool = True,
         on_cancelled_result: Callable[[asyncio.Future[Order]], None] | None = None,
+        early_ack: asyncio.Future[Order] | None = None,
     ) -> Order:
         """Place an order at most once per client order id (one is made up if missing).
         Placing again with the same id, also while the first call is still running, returns
@@ -326,6 +398,9 @@ class BrokerService:
         ``on_dispatch`` observes the boundary immediately before invoking the broker adapter.
         ``wait_for_order_record=False`` lets native FYERS strategy orders return once the
         exact broker result has reached immediate listeners, with ledger work retained.
+        ``early_ack`` may resolve the caller sooner using an exactly matched broker update.
+        The physical placement continues, with its final result delivered to the same
+        callback used for a cancelled caller.
 
         ``on_prepared`` runs synchronously for a new, generated client order id before the
         physical request starts, so StrategyRunner can register in-memory ownership for a
@@ -400,6 +475,14 @@ class BrokerService:
             self._discard_deferred_prepared(deferred_prepared)
         # Shielded: a caller that goes away (closed request) doesn't abandon a half-sent order.
         try:
+            if early_ack is not None:
+                await asyncio.wait((task, early_ack), return_when=asyncio.FIRST_COMPLETED)
+                if early_ack.done() and not early_ack.cancelled() and (
+                    not task.done() or task.cancelled() or task.exception() is not None
+                ):
+                    if on_cancelled_result is not None:
+                        task.add_done_callback(on_cancelled_result)
+                    return early_ack.result()
             return await asyncio.shield(task)
         except asyncio.CancelledError:
             if on_cancelled_result is not None:
@@ -547,8 +630,9 @@ class BrokerService:
             dispatch_started.set_result(True)
         try:
             fyers = self._managed_fyers
-            order = (await fyers.place_order(req, wait_for_order_record=False)
-                     if fyers is not None and broker is fyers and not wait_for_order_record
+            order = (await fyers.place_order(req, wait_for_order_record=wait_for_order_record,
+                                             recovery_priority=priority)
+                     if fyers is not None and broker is fyers and (not wait_for_order_record or priority)
                      else await broker.place_order(req))
         except OrderError:
             raise  # refused before anything was sent (bad symbol ...): a retry may try again
@@ -576,12 +660,16 @@ class BrokerService:
     async def modify_order(
         self, order_id: str, limit_price: float, *, priority: bool = False,
         wait_for_order_record: bool = True,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> Order:
         """Every modify goes through here (rate-limited like placements)."""
         broker = self.require()
         await self._orders_limit.acquire(priority=priority)
         self._require_same_broker(broker)
+        if on_dispatch is not None:
+            on_dispatch()
         fyers = self._managed_fyers
-        if fyers is not None and broker is fyers and not wait_for_order_record:
-            return await fyers.modify_order(order_id, limit_price, wait_for_order_record=False)
+        if fyers is not None and broker is fyers and (not wait_for_order_record or priority):
+            return await fyers.modify_order(order_id, limit_price, wait_for_order_record=wait_for_order_record,
+                                            recovery_priority=priority)
         return await broker.modify_order(order_id, limit_price)
