@@ -3260,6 +3260,110 @@ def test_stopped_recovery_retries_transient_broker_uncertainty(options, monkeypa
     assert (ACCOUNT, OPT) not in runner._recovery_submission_symbols
 
 
+@pytest.mark.parametrize("side", ("CE", "PE"))
+def test_stopped_opening_sell_keeps_its_peer_free_to_exit(deploy, side):
+    from app.core import db
+    from app.strategies.opening_option_pairs import BROKER_STOP_REASON, LEG_KEYS, TP50_LEG_KEYS
+
+    first_key, second_key = LEG_KEYS[side], TP50_LEG_KEYS[side]
+    symbol = OPT[:-2] + side
+    quiet = deploy(dep(first_key, symbol=symbol), dep(second_key, symbol=symbol))
+    runner = quiet.app.state.strategy_runner
+    broker = runtime(quiet).service.broker
+    broker.prices[symbol] = 200
+    first_id, second_id = (by_key(quiet, key)["id"] for key in (first_key, second_key))
+
+    async def exercise():
+        await runner.start(first_id)
+        await runner.start(second_id)
+        first, second = runner.running[first_id], runner.running[second_id]
+        stops = []
+        for owner in (first, second):
+            owner.config.auto_armed = True
+            buy = await runner.request(owner, Side.BUY, 1, "Entry", product=Product.DELIVERY)
+            assert buy.outcome == "placed" and owner.position == 1
+            stop = await runner.request(
+                owner, Side.SELL, 1, BROKER_STOP_REASON, product=Product.DELIVERY,
+                broker_stop=(199, 190), reduce_only=True,
+            )
+            assert stop.outcome == "placed" and broker.orders[stop.order_id].status == OrderStatus.OPEN
+            stops.append(stop)
+
+        stopped_stop, live_stop = stops
+        await runner.stop(first.id)
+        await runner._recover_stopped_unknown_submissions()
+
+        assert (ACCOUNT, symbol) not in runner._recovery_submission_symbols
+        assert not runner._stopped_recovery_retry_needed
+        async with db.session() as session:
+            stored = await session.get(StrategySignal, stopped_stop.id)
+            assert stored.outcome == "placed" and stored.timings.get("stopped_opening_exit_monitor")
+
+        assert await runner._cancel_unfilled(second, live_stop.order_id, "50-point target")
+        close = await runner.request(
+            second, Side.SELL, 1, "50-point target", product=Product.DELIVERY, reduce_only=True,
+        )
+        assert close.outcome == "placed" and second.position == 0
+        assert broker.orders[stopped_stop.order_id].status == OrderStatus.OPEN
+        assert broker.orders[live_stop.order_id].status == OrderStatus.CANCELLED
+
+        broker.prices[symbol] = 195
+        await broker._match_limit_orders()
+        assert broker.orders[stopped_stop.order_id].status == OrderStatus.FILLED
+        await runner._recover_stopped_unknown_submissions()
+        async with db.session() as session:
+            stored = await session.get(StrategySignal, stopped_stop.id)
+            assert stored.outcome == "placed" and not stored.timings.get("stopped_opening_exit_monitor")
+
+    run(quiet, exercise)
+
+
+def test_stopped_recovery_releases_resolved_symbol_while_another_retries(options):
+    from app.core import db
+
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+
+    async def recover_two_symbols():
+        await runner.stop(inst["id"])
+        async with db.session() as session, session.begin():
+            session.add(StrategySignal(
+                instance_id=inst["id"], symbol=OPT, side=Side.BUY.value, quantity=1,
+                outcome="blocked", timings={"unknown_client_order_id": "unknown1"},
+            ))
+        runner._recovery_submission_symbols.update({(ACCOUNT, OPT), (ACCOUNT, SYM)})
+        await runner._recover_stopped_unknown_submissions()
+        assert runner._stopped_recovery_retry_needed
+        assert runner._recovery_submission_symbols == {(ACCOUNT, OPT)}
+        async with db.session() as session, session.begin():
+            pending = await session.scalar(select(StrategySignal).where(StrategySignal.instance_id == inst["id"]))
+            pending.outcome = "rejected"
+        await runner._recover_stopped_unknown_submissions()
+        assert not runner._recovery_submission_symbols
+
+    run(quiet, recover_two_symbols)
+
+
+@pytest.mark.parametrize("other_product", (Product.INTRADAY, None))
+def test_stopped_opening_recovery_rejects_mixed_position_products(options, monkeypatch, other_product):
+    from app.strategies.opening_option_pairs import LEG_KEYS
+
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    broker = runtime(quiet).service.broker
+    config = runner.running[inst["id"]].config
+    monkeypatch.setattr(config, "deployment_key", LEG_KEYS["CE"])
+    order = Order(symbol=OPT, side=Side.SELL, quantity=1, order_type=OrderType.LIMIT,
+                  limit_price=199, product=Product.DELIVERY)
+    margin = Position(symbol=OPT, quantity=1, avg_price=200, product=Product.DELIVERY)
+    other = Position(symbol=OPT, quantity=3, avg_price=200, product=other_product)
+    monkeypatch.setattr(broker, "get_positions", AsyncMock(return_value=[other, margin]))
+    with pytest.raises(StrategyError, match="cannot verify a single MARGIN position"):
+        run(quiet, runner._stopped_recovery_position_quantity, broker, config, order)
+    monkeypatch.setattr(broker, "get_positions", AsyncMock(return_value=[margin]))
+    assert run(quiet, runner._stopped_recovery_position_quantity, broker, config, order) == 1
+
+
 def test_multiple_ambiguous_same_symbol_roots_fail_closed_for_manual_reconciliation(
         options, monkeypatch):
     from app.core import db

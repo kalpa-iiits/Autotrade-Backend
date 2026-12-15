@@ -1,5 +1,6 @@
 import asyncio
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -22,6 +23,7 @@ class RateLimiter:
         burst: int | None = None,
         *,
         priority_borrow: float = 0.0,
+        rolling_limits: tuple[tuple[float, int, int], ...] = (),
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
@@ -33,6 +35,11 @@ class RateLimiter:
         self._sleep = sleep
         self._updated = clock()
         self._lock = asyncio.Lock()
+        # (Seconds, maximum requests, protective slots reserved from ordinary traffic).
+        self._rolling_limits = rolling_limits
+        self._rolling_history: deque[float] = deque()
+        self._rolling_retention = max((window for window, _, _ in rolling_limits), default=0.0)
+        self._blocked_until = 0.0
 
         self._pending: dict[object, float] = {}
         self._max_pending = 0
@@ -58,6 +65,7 @@ class RateLimiter:
             "rate": self.rate,
             "burst": self.burst,
             "priority_borrow": self.priority_borrow,
+            "retry_after_seconds": max(0.0, self._blocked_until - now),
             "pending": len(self._pending),
             "max_pending": self._max_pending,
             "oldest_pending_seconds": max(0.0, oldest),
@@ -74,6 +82,22 @@ class RateLimiter:
             ),
         }
 
+    def defer_for(self, seconds: float) -> None:
+        """Respect a broker cooldown across all requests using this limiter."""
+        self._blocked_until = max(self._blocked_until, self._clock() + seconds)
+
+    def _rolling_allowed_at(self, now: float, priority: bool) -> float:
+        history = self._rolling_history
+        expired_at = now - self._rolling_retention
+        while history and history[0] <= expired_at:
+            history.popleft()
+        allowed_at = max(now, self._blocked_until)
+        for window, maximum, reserve in self._rolling_limits:
+            budget = maximum if priority else maximum - reserve
+            if len(history) >= budget:
+                allowed_at = max(allowed_at, history[-budget] + window)
+        return allowed_at
+
     async def acquire(self, priority: bool = False) -> None:
         started = self._clock()
         ticket = object()
@@ -83,7 +107,7 @@ class RateLimiter:
         throttled = False
         acquired = False
         try:
-            if self.rate <= 0:
+            if self.rate <= 0 and not self._rolling_limits and self._blocked_until <= started:
                 acquired = True
                 return  # unlimited
             while True:
@@ -96,16 +120,18 @@ class RateLimiter:
                     # A protective order may borrow a small, explicitly configured fraction
                     # of the next token. Debt is retained in `_tokens`, so this improves the
                     # immediate exit without increasing the sustained request rate.
-                    floor = -self.priority_borrow if priority else 0.0
-                    if self._tokens >= 1 or (
-                        priority and self.priority_borrow and self._tokens - 1 >= floor
-                    ):
-                        self._tokens -= 1
+                    threshold = 1 - self.priority_borrow if priority else 1
+                    token_wait = max(0.0, threshold - self._tokens) / self.rate if self.rate > 0 else 0.0
+                    allowed_at = self._rolling_allowed_at(now, priority)
+                    delay = max(token_wait, allowed_at - now)
+                    if delay <= 0:
+                        if self.rate > 0:
+                            self._tokens -= 1
+                        if self._rolling_limits:
+                            self._rolling_history.append(now)
                         acquired = True
                         return
                     throttled = True
-                    threshold = 1 - self.priority_borrow if priority else 1
-                    delay = max(0.0, threshold - self._tokens) / self.rate
                 # Never hold the lock while sleeping: a protective acquisition can use its
                 # reserved token immediately instead of queuing behind an entry's timer.
                 await self._sleep(delay)

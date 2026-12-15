@@ -16,6 +16,7 @@ import re
 from collections import OrderedDict
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from time import monotonic, monotonic_ns
 from typing import Callable, Literal
@@ -43,6 +44,7 @@ from app.brokers.base import (
     Resolution,
 )
 from app.core.market import in_market_hours
+from app.core.ratelimit import RateLimiter
 from app.orders.schemas import (
     Order,
     OrderStatus,
@@ -111,6 +113,7 @@ FYERS_STATUS = {
 }
 FYERS_ORDER_TYPE = {OrderType.LIMIT: 1, OrderType.MARKET: 2, OrderType.SL_M: 3, OrderType.SL: 4}
 FYERS_ORDER_TYPE_OF = {code: t for t, code in FYERS_ORDER_TYPE.items()}
+CANCEL_TERMINAL_STATUSES = {OrderStatus.CANCELLED, OrderStatus.FILLED}
 
 
 def parse_nse_instruments(text: str) -> list[Instrument]:
@@ -331,6 +334,8 @@ def _order_from_fyers(data: dict) -> Order:
 
 
 class FyersBroker(Broker):
+    reports_position_products = True
+
     def __init__(
         self,
         client_id: str,
@@ -381,6 +386,7 @@ class FyersBroker(Broker):
             raise ValueError("async_order_timeout must be positive")
         self._async_orders = async_orders
         self._async_order_timeout = async_order_timeout
+        self._account_api_limiter: RateLimiter | None = None
         self._owns_async_http = bool(async_orders and async_http_client is None)
         self._async_http = async_http_client
         if async_orders and self._async_http is None:
@@ -398,6 +404,7 @@ class FyersBroker(Broker):
         self._async_order_waiters: dict[
             str, tuple[asyncio.Future[Order], Callable[[Order], bool], int, datetime]
         ] = {}
+        self._async_cancel_waiters: dict[str, set[asyncio.Future[Order]]] = {}
         self._async_order_results: OrderedDict[str, Order] = OrderedDict()
         # A rejected modify/cancel describes that action, not necessarily the state of the
         # original working order. Track both the in-flight target (covers socket-before-HTTP)
@@ -792,6 +799,10 @@ class FyersBroker(Broker):
             order = incoming
         else:
             order = await self._record(incoming, wait_for_deferred=False)
+            if order.status in CANCEL_TERMINAL_STATUSES:
+                for future in self._async_cancel_waiters.get(order.id, ()):
+                    if not future.done():
+                        future.set_result(order)
         if not fyers_id:
             return
         # A single exchange order receives a new id_fyers for every modify/cancel. Cache an
@@ -963,6 +974,34 @@ class FyersBroker(Broker):
 
     # ---------- orders ----------
 
+    def bind_account_api_limiter(self, limiter: RateLimiter) -> None:
+        self._account_api_limiter = limiter
+
+    async def _acquire_account_read(self) -> None:
+        if self._account_api_limiter is not None:
+            await self._account_api_limiter.acquire()
+
+    def _apply_retry_after(self, response: httpx.Response, now: datetime) -> None:
+        limiter = self._account_api_limiter
+        if limiter is None:
+            return
+        delays = []
+        retry_after = response.headers.get("Retry-After", "")
+        try:
+            delays.append(float(retry_after))
+        except ValueError:
+            try:
+                parsed = parsedate_to_datetime(retry_after)
+                if parsed.tzinfo is not None:
+                    delays.append((parsed - now).total_seconds())
+            except (TypeError, ValueError, OverflowError):
+                pass
+        try:
+            delays.append(float(response.headers.get("X-Retry-After-Ms", "")) / 1000)
+        except ValueError:
+            pass
+        limiter.defer_for(max((delay for delay in delays if math.isfinite(delay) and delay >= 0), default=1.0))
+
     async def _async_api_json(
         self, method: str, path: str, payload: dict | None = None,
     ) -> tuple[dict, int, datetime]:
@@ -971,6 +1010,10 @@ class FyersBroker(Broker):
             raise RuntimeError("FYERS native async orders are not enabled")
         if self._stopped:
             raise ConnectionError("FYERS broker is stopped")
+        if method == "GET" and path in {"/orders", "/positions"}:
+            await self._acquire_account_read()
+            if self._stopped:
+                raise ConnectionError("FYERS broker stopped while waiting for account read capacity")
         kwargs = {"json": payload} if payload is not None else {}
         try:
             response = await self._async_http.request(method, path, **kwargs)
@@ -983,9 +1026,15 @@ class FyersBroker(Broker):
         try:
             body = response.json()
         except ValueError as error:
+            if response.status_code == 429:
+                self._apply_retry_after(response, response_at)
+                raise OrderError("FYERS rate limit exceeded") from error
             raise ConnectionError(
                 f"FYERS {method} {path} returned an invalid response",
             ) from error
+        if response.status_code == 429 or (isinstance(body, dict) and str(body.get("code")) in {"-429", "429"}):
+            self._apply_retry_after(response, response_at)
+            raise OrderError((body.get("message") if isinstance(body, dict) else None) or "FYERS rate limit exceeded")
         if not isinstance(body, dict):
             raise ConnectionError(f"FYERS {method} {path} returned an invalid response")
         if response.status_code >= 500:
@@ -1023,11 +1072,15 @@ class FyersBroker(Broker):
         accepts: Callable[[Order], bool],
         response_ns: int,
         response_at: datetime,
+        *,
+        wait_for_order_record: bool = True,
+        placement: PlaceOrder | None = None,
+        cancel_order_id: str | None = None,
     ) -> Order:
         """Wait for an exact WebSocket action id, then make one bounded orderbook fallback."""
         if self._stopped:
             raise ConnectionError("FYERS broker stopped before the async order outcome arrived")
-        cached = self._async_order_results.get(fyers_id)
+        cached = self._known_cancel_outcome(cancel_order_id) or self._async_order_results.get(fyers_id)
         if cached is not None and accepts(cached):
             cached.broker_response_ns = response_ns
             cached.broker_response_at = response_at
@@ -1038,12 +1091,15 @@ class FyersBroker(Broker):
             if canonical is not None and canonical.fyers_id == fyers_id:
                 canonical.broker_response_ns = response_ns
                 canonical.broker_response_at = response_at
-            await self._drain_order_updates()
+            if wait_for_order_record:
+                await self._drain_order_updates()
             return cached
 
         future: asyncio.Future[Order] = asyncio.get_running_loop().create_future()
         waiter = (future, accepts, response_ns, response_at)
         self._async_order_waiters[fyers_id] = waiter
+        if cancel_order_id is not None:
+            self._async_cancel_waiters.setdefault(cancel_order_id, set()).add(future)
         # No await occurs between the cache check and registration, but checking again keeps
         # this correct if a custom callback inserted a result synchronously in a test/client.
         cached = self._async_order_results.get(fyers_id)
@@ -1069,7 +1125,7 @@ class FyersBroker(Broker):
                 # The exact socket outcome can arrive while a simultaneous order-book fallback
                 # is failing. It is stronger evidence than that failed snapshot; do not discard
                 # it merely because GET /orders timed out.
-                cached = self._async_order_results.get(fyers_id)
+                cached = self._known_cancel_outcome(cancel_order_id) or self._async_order_results.get(fyers_id)
                 if cached is None or not accepts(cached):
                     raise ConnectionError(
                         f"FYERS async order {fyers_id} outcome unavailable",
@@ -1077,10 +1133,28 @@ class FyersBroker(Broker):
                 orders = []
             # The exact socket event may have landed while GET /orders was in flight. Prefer that
             # newer action snapshot over a slightly stale order-book response at the timeout edge.
-            cached = self._async_order_results.get(fyers_id)
+            cached = self._known_cancel_outcome(cancel_order_id) or self._async_order_results.get(fyers_id)
             candidate = cached if cached is not None and accepts(cached) else next(
                 (item for item in orders if item.fyers_id == fyers_id), None,
             )
+            if cancel_order_id is not None and (candidate is None or candidate.status not in CANCEL_TERMINAL_STATUSES):
+                candidate = self._cancel_outcome_from_book(cancel_order_id, orders) or candidate
+            if candidate is None and placement is not None and placement.client_order_id:
+                # A placement has a unique account-local tag. Modifies and cancels reuse it,
+                # so only placements can fall back to matching by tag and order shape.
+                tagged = [item for item in orders if item.client_order_id == placement.client_order_id]
+                if len(tagged) == 1:
+                    item = tagged[0]
+                    if (
+                        item.symbol == placement.symbol and item.side == placement.side
+                        and item.quantity == placement.quantity
+                        and (placement.product is None or item.product == placement.product)
+                        and (
+                            item.order_type == placement.order_type
+                            or (placement.order_type == OrderType.SL and item.order_type == OrderType.LIMIT)
+                        )
+                    ):
+                        candidate = item
             if candidate is None:
                 raise ConnectionError(f"FYERS async order {fyers_id} outcome unavailable")
             candidate.broker_response_ns = response_ns
@@ -1089,7 +1163,8 @@ class FyersBroker(Broker):
                 candidate.status == OrderStatus.REJECTED
                 and fyers_id in self._async_existing_action_ids
             )
-            order = candidate if action_rejection else await self._record(candidate)
+            order = (candidate if action_rejection else
+                     await self._record(candidate, wait_for_deferred=wait_for_order_record))
             if not accepts(order):
                 raise ConnectionError(
                     f"FYERS async order {fyers_id} did not confirm the requested outcome",
@@ -1100,17 +1175,23 @@ class FyersBroker(Broker):
                 self._async_order_waiters.pop(fyers_id, None)
             if not future.done():
                 future.cancel()
+            if cancel_order_id is not None:
+                cancel_waiters = self._async_cancel_waiters[cancel_order_id]
+                cancel_waiters.discard(future)
+                if not cancel_waiters:
+                    del self._async_cancel_waiters[cancel_order_id]
 
         canonical = self._orders.get(order.id)
         if canonical is not None and canonical.fyers_id == fyers_id:
             canonical.broker_response_ns = response_ns
             canonical.broker_response_at = response_at
         order = order.model_copy(update={
-            "fyers_id": fyers_id,
+            "fyers_id": order.fyers_id if cancel_order_id is not None else fyers_id,
             "broker_response_ns": response_ns,
             "broker_response_at": response_at,
         })
-        await self._drain_order_updates()
+        if wait_for_order_record:
+            await self._drain_order_updates()
         return order
 
     def _begin_existing_order_action(self, order_id: str) -> None:
@@ -1140,7 +1221,36 @@ class FyersBroker(Broker):
         ):
             self._async_uncertain_existing_action_targets.popitem(last=False)
 
-    async def place_order(self, req: PlaceOrder) -> Order:
+    def _known_cancel_outcome(self, order_id: str | None) -> Order | None:
+        order = self._orders.get(order_id) if order_id is not None else None
+        return order if order is not None and order.status in CANCEL_TERMINAL_STATUSES else None
+
+    @staticmethod
+    def _cancel_outcome_from_book(order_id: str, orders: list[Order]) -> Order | None:
+        return next((order for order in orders
+                     if order.id == order_id and order.status in CANCEL_TERMINAL_STATUSES), None)
+
+    async def _recover_async_cancel(self, order_id: str, *, wait_for_order_record: bool) -> Order:
+        """Read the original order's state once after the HTTP cancel outcome is lost."""
+        if self._stopped:
+            raise ConnectionError("FYERS broker stopped before the async order outcome arrived")
+        order = self._known_cancel_outcome(order_id)
+        if order is None:
+            try:
+                orders = await asyncio.wait_for(self.get_orders(), timeout=self._async_order_timeout)
+            except (asyncio.TimeoutError, OrderError, ConnectionError) as error:
+                order = self._known_cancel_outcome(order_id)
+                if order is None:
+                    raise ConnectionError(f"FYERS cancellation outcome for {order_id} unavailable") from error
+            else:
+                order = self._known_cancel_outcome(order_id) or self._cancel_outcome_from_book(order_id, orders)
+        if order is not None:
+            recorded = await self._record(order, wait_for_deferred=wait_for_order_record)
+            if recorded.status in CANCEL_TERMINAL_STATUSES:
+                return recorded
+        raise ConnectionError(f"FYERS cancellation outcome for {order_id} unavailable")
+
+    async def place_order(self, req: PlaceOrder, *, wait_for_order_record: bool = True) -> Order:
         payload = {
             "symbol": req.symbol,
             "qty": req.quantity,
@@ -1159,6 +1269,7 @@ class FyersBroker(Broker):
             fyers_id, response_ns, response_at = await self._queue_async_order("POST", payload)
             return await self._await_async_order(
                 fyers_id, lambda order: True, response_ns, response_at,
+                wait_for_order_record=wait_for_order_record, placement=req,
             )
         resp = await asyncio.to_thread(self._model.place_order, payload)
         response_ns = monotonic_ns()
@@ -1249,7 +1360,7 @@ class FyersBroker(Broker):
             orders.append(await self._record(order))
         return orders
 
-    async def cancel_order(self, order_id: str) -> Order:
+    async def cancel_order(self, order_id: str, *, wait_for_order_record: bool = True) -> Order:
         if self._async_orders:
             self._begin_existing_order_action(order_id)
             try:
@@ -1257,7 +1368,13 @@ class FyersBroker(Broker):
                     fyers_id, response_ns, response_at = await self._queue_async_order(
                         "DELETE", {"id": order_id},
                     )
-                except (ConnectionError, asyncio.CancelledError):
+                except ConnectionError as lost_ack:
+                    self._remember_uncertain_existing_action_target(order_id)
+                    try:
+                        return await self._recover_async_cancel(order_id, wait_for_order_record=wait_for_order_record)
+                    except ConnectionError as recovery_error:
+                        raise ConnectionError(f"{lost_ack}; {recovery_error}") from recovery_error
+                except asyncio.CancelledError:
                     self._remember_uncertain_existing_action_target(order_id)
                     raise
                 self._remember_existing_action_id(fyers_id)
@@ -1268,6 +1385,8 @@ class FyersBroker(Broker):
                     },
                     response_ns,
                     response_at,
+                    wait_for_order_record=wait_for_order_record,
+                    cancel_order_id=order_id,
                 )
             finally:
                 self._end_existing_order_action(order_id)
@@ -1285,7 +1404,9 @@ class FyersBroker(Broker):
             raise OrderError(f"Order {order_id!r} cancelled but not found in orderbook")
         return await self._record(order.model_copy(update={"status": OrderStatus.CANCELLED}))
 
-    async def modify_order(self, order_id: str, limit_price: float) -> Order:
+    async def modify_order(
+        self, order_id: str, limit_price: float, *, wait_for_order_record: bool = True,
+    ) -> Order:
         if self._async_orders:
             self._begin_existing_order_action(order_id)
             try:
@@ -1312,6 +1433,7 @@ class FyersBroker(Broker):
                     ),
                     response_ns,
                     response_at,
+                    wait_for_order_record=wait_for_order_record,
                 )
             finally:
                 self._end_existing_order_action(order_id)
@@ -1329,18 +1451,25 @@ class FyersBroker(Broker):
         if self._async_orders:
             resp, _, _ = await self._async_api_json("GET", "/orders")
         else:
+            await self._acquire_account_read()
             resp = await asyncio.to_thread(self._model.orderbook)
         if resp.get("s") != "ok":
             raise OrderError(resp.get("message", "Could not fetch orderbook"))
         return [_order_from_fyers(row) for row in resp.get("orderBook", [])]
 
     async def get_positions(self) -> list[Position]:
-        resp = await asyncio.to_thread(self._model.positions)
-        if resp.get("s") != "ok":
+        if self._async_orders:
+            resp, _, _ = await self._async_api_json("GET", "/positions")
+        else:
+            await self._acquire_account_read()
+            resp = await asyncio.to_thread(self._model.positions)
+        rows = resp.get("netPositions")
+        if resp.get("s") != "ok" or not isinstance(rows, list):
             raise OrderError(resp.get("message", "Could not fetch positions"))
         return [
-            Position(symbol=p["symbol"], quantity=p["netQty"], avg_price=p["netAvg"])
-            for p in resp.get("netPositions", [])
+            Position(symbol=p["symbol"], quantity=p["netQty"], avg_price=p["netAvg"],
+                     product=_product_from_fyers(p.get("productType")))
+            for p in rows
             if p.get("netQty")
         ]
 
@@ -1349,10 +1478,14 @@ class FyersBroker(Broker):
         if self._async_orders:
             resp, _, _ = await self._async_api_json("GET", "/positions")
         else:
+            await self._acquire_account_read()
             resp = await asyncio.to_thread(self._model.positions)
         rows = resp.get("netPositions")
         if resp.get("s") != "ok" or not isinstance(rows, list):
             raise OrderError(resp.get("message") or "Could not verify FYERS position quantity")
+        if any(row.get("symbol") == symbol and row.get("netQty")
+               and _product_from_fyers(row.get("productType")) is None for row in rows):
+            raise OrderError(f"FYERS position product is unknown for {symbol}")
         matches = [
             row.get("netQty") for row in rows
             if row.get("symbol") == symbol and _product_from_fyers(row.get("productType")) == product
@@ -1364,6 +1497,7 @@ class FyersBroker(Broker):
         return matches[0]
 
     async def get_funds(self) -> dict:
+        await self._acquire_account_read()
         resp = await asyncio.to_thread(self._model.funds)
         if resp.get("s") != "ok":
             raise OrderError(resp.get("message", "Could not fetch funds"))

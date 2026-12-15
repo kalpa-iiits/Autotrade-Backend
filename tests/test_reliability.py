@@ -493,6 +493,23 @@ def test_resync_applies_updates_the_socket_never_delivered(client, monkeypatch):
     assert health["resynced_orders"] == 1 and health["last_resync_at"] is not None
 
 
+def test_resync_replays_known_ledger_state_for_an_exact_unknown_client_id(client):
+    service = runtime(client).service
+    existing = place_limit(client)
+    order = service.broker.orders[existing["id"]]
+    resolved = []
+
+    async def resolve(update):
+        resolved.append(update.client_order_id)
+        service.confirm_client_order_id(update.client_order_id)
+
+    service._unknown_outcome.add(order.client_order_id)
+    service.on_order_update(resolve)
+    assert run(client, service.resync) == 1
+    assert resolved == [order.client_order_id]
+    assert run(client, service.resync) == 0
+
+
 def test_resync_unblocks_a_strategy_waiting_on_a_lost_fill(deploy, monkeypatch):
     c = deploy(dep("a"))
     inst = start_strategy(c, "a")
@@ -873,6 +890,36 @@ def test_second_protective_request_waits_only_until_borrow_threshold():
     stats = asyncio.run(go())
     assert stats["priority_acquisitions"] == 2
     assert stats["last_wait_seconds"] == pytest.approx(0.125)
+
+
+def test_fyers_rate_limits_bound_rolling_windows_and_reserve_protective_capacity():
+    async def go():
+        now = 0.0
+
+        async def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        limiter = RateLimiter(rate=8, priority_borrow=1,
+                              rolling_limits=((1.0, 10, 1), (60.0, 200, 12)),
+                              clock=lambda: now, sleep=advance)
+        sends = []
+        for _ in range(188):
+            await limiter.acquire()
+            sends.append(now)
+        assert now < 60
+        for _ in range(12):
+            await limiter.acquire(priority=True)
+            sends.append(now)
+        assert now < 60
+
+        await limiter.acquire(priority=True)
+        assert now == 60
+        sends.append(now)
+        assert all(sum(at <= other < at + 1 for other in sends) <= 10 for at in sends)
+        assert all(sum(at <= other < at + 60 for other in sends) <= 200 for at in sends)
+
+    asyncio.run(go())
 
 
 # ---------- ledger failures ----------

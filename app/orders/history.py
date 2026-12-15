@@ -65,12 +65,13 @@ async def recorded_states(account_id: int, order_ids: list[str]) -> dict[str, tu
                 OrderRecord.filled_quantity,
                 OrderRecord.filled_price,
                 OrderRecord.limit_price,
+                OrderRecord.order_type,
             )
             .where(OrderRecord.account_id == account_id, OrderRecord.id.in_(order_ids))
         )
         return {
-            oid: (status, filled, price, limit_price)
-            for oid, status, filled, price, limit_price in rows
+            oid: (status, filled, price, limit_price, order_type)
+            for oid, status, filled, price, limit_price, order_type in rows
         }
 
 

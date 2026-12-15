@@ -7,7 +7,7 @@ import logging
 from datetime import date, datetime
 from decimal import Decimal
 from time import monotonic_ns
-from typing import Awaitable, Callable
+from typing import TYPE_CHECKING, Awaitable, Callable
 from zoneinfo import ZoneInfo
 
 from app.accounts.models import BrokerApiUsage
@@ -26,6 +26,9 @@ log = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 OPTION_CHAIN_RESOURCE = "option_chain_warm"
 
+if TYPE_CHECKING:
+    from app.brokers.fyers import FyersBroker
+
 
 class BrokerNotConnected(OrderError):
     pass
@@ -43,7 +46,7 @@ def _money(value: float | Decimal | None) -> Decimal | None:
     return Decimal(str(value)).quantize(Decimal("0.0001")) if value is not None else None
 
 
-def _state(order: Order) -> tuple[str, int, Decimal | None, Decimal | None]:
+def _state(order: Order) -> tuple[str, int, Decimal | None, Decimal | None, str]:
     """What the ledger records about an order, normalised the way the ledger stores it."""
     filled = order.filled_quantity
     if order.status == OrderStatus.FILLED and not filled:
@@ -53,6 +56,7 @@ def _state(order: Order) -> tuple[str, int, Decimal | None, Decimal | None]:
         filled,
         _money(order.filled_price) if order.filled_price else None,
         _money(order.limit_price),
+        order.order_type.value,
     )
 
 
@@ -75,6 +79,7 @@ class BrokerService:
         # be trusted to say whether an order was already placed, so the broker is asked.
         self.records_reliable = records_reliable
         self.broker: Broker | None = None
+        self._managed_fyers: FyersBroker | None = None
         self.not_connected_reason = "Broker not started"
         self._order_listeners: list[OrderListener] = []
         self._tick_listeners: list[TickListener] = []
@@ -89,12 +94,17 @@ class BrokerService:
         self._deferred_prepared_tasks: set[asyncio.Future[None]] = set()
         # Client order ids whose placement failed without an answer: it may have gone through.
         self._unknown_outcome: set[str] = set()
+        # FYERS applies these ceilings jointly to transactions and user-info calls. Use the
+        # Standard account limits and keep capacity for protective orders in both windows.
+        reserve = int(settings.broker_exit_priority_borrow > 0)
+        fyers_limits = ((1.0, 10, reserve), (60.0, 200, 12 * reserve))
         self._orders_limit = RateLimiter(
             settings.broker_orders_per_second,
             priority_borrow=(
                 settings.broker_exit_priority_borrow
                 if settings.broker_orders_per_second < 10 else 0
             ),
+            rolling_limits=fyers_limits if name == "fyers" else (),
         )
         # Background option-chain permits are serialized per account service. Each permitted
         # physical request is committed before it is sent, so restart cannot reset the budget.
@@ -181,6 +191,12 @@ class BrokerService:
         except MissingCredentials as e:
             self.not_connected_reason = str(e)
             return
+        if self.name == "fyers":
+            from app.brokers.fyers import FyersBroker
+
+            if isinstance(broker, FyersBroker):
+                broker.bind_account_api_limiter(self._orders_limit)
+                self._managed_fyers = broker
         for listener in self._order_listeners:
             broker.on_order_update(listener)
         for listener in self._tick_listeners:
@@ -205,6 +221,7 @@ class BrokerService:
 
     async def stop(self, reason: str = "Broker stopped") -> None:
         broker, self.broker = self.broker, None
+        self._managed_fyers = None
         self.not_connected_reason = reason
         if self._resync_task is not None:
             self._resync_task.cancel()
@@ -239,7 +256,7 @@ class BrokerService:
                 for order in orders:
                     state = _state(order)
                     prev = known.get(order.id)
-                    if prev == state:
+                    if prev == state and order.client_order_id not in self._unknown_outcome:
                         continue
                     if prev is not None and moves_backwards(OrderStatus(prev[0]), prev[1],
                                                             order.status, state[1]):
@@ -294,6 +311,7 @@ class BrokerService:
         dispatch_before_ns: int | None = None,
         on_dispatch: Callable[[int], None] | None = None,
         dispatch_first: bool = False,
+        wait_for_order_record: bool = True,
         on_cancelled_result: Callable[[asyncio.Future[Order]], None] | None = None,
     ) -> Order:
         """Place an order at most once per client order id (one is made up if missing).
@@ -302,6 +320,8 @@ class BrokerService:
         If ``submit_before`` is set, reject an expired request after waiting for rate capacity.
         ``dispatch_before_ns`` also bounds that wait on the local monotonic clock.
         ``on_dispatch`` observes the boundary immediately before invoking the broker adapter.
+        ``wait_for_order_record=False`` lets native FYERS strategy orders return once the
+        exact broker result has reached immediate listeners, with ledger work retained.
 
         ``on_prepared`` runs synchronously for a new, generated client order id before the
         physical request starts, so StrategyRunner can register in-memory ownership for a
@@ -339,7 +359,7 @@ class BrokerService:
                 task = asyncio.ensure_future(self._place_once(
                     broker, req, check_history=not generated, priority=priority,
                     submit_before=submit_before, dispatch_before_ns=dispatch_before_ns,
-                    on_dispatch=on_dispatch,
+                    on_dispatch=on_dispatch, wait_for_order_record=wait_for_order_record,
                 ))
             else:
                 dispatch_started = asyncio.get_running_loop().create_future()
@@ -347,6 +367,7 @@ class BrokerService:
                     broker, req, check_history=not generated, priority=priority,
                     submit_before=submit_before, dispatch_started=dispatch_started,
                     dispatch_before_ns=dispatch_before_ns, on_dispatch=on_dispatch,
+                    wait_for_order_record=wait_for_order_record,
                 ))
                 placement.add_done_callback(
                     lambda _: (
@@ -480,6 +501,7 @@ class BrokerService:
         dispatch_started: asyncio.Future[bool] | None = None,
         dispatch_before_ns: int | None = None,
         on_dispatch: Callable[[int], None] | None = None,
+        wait_for_order_record: bool = True,
     ) -> Order:
         cid = req.client_order_id
         # Already placed: the trade ledger recorded it when the broker reported it.
@@ -518,7 +540,10 @@ class BrokerService:
             # the deferred persistence callback.
             dispatch_started.set_result(True)
         try:
-            order = await broker.place_order(req)
+            fyers = self._managed_fyers
+            order = (await fyers.place_order(req, wait_for_order_record=False)
+                     if fyers is not None and broker is fyers and not wait_for_order_record
+                     else await broker.place_order(req))
         except OrderError:
             raise  # refused before anything was sent (bad symbol ...): a retry may try again
         except Exception:
@@ -527,16 +552,28 @@ class BrokerService:
         self._unknown_outcome.discard(cid)
         return order
 
-    async def cancel_order(self, order_id: str, *, priority: bool = True) -> Order:
+    async def cancel_order(
+        self, order_id: str, *, priority: bool = True, wait_for_order_record: bool = True,
+        on_dispatch: Callable[[], None] | None = None,
+    ) -> Order:
         """Every cancel goes through here (rate-limited like placements)."""
         broker = self.require()
         await self._orders_limit.acquire(priority=priority)
+        if on_dispatch is not None:
+            on_dispatch()
+        fyers = self._managed_fyers
+        if fyers is not None and broker is fyers and not wait_for_order_record:
+            return await fyers.cancel_order(order_id, wait_for_order_record=False)
         return await broker.cancel_order(order_id)
 
     async def modify_order(
         self, order_id: str, limit_price: float, *, priority: bool = False,
+        wait_for_order_record: bool = True,
     ) -> Order:
         """Every modify goes through here (rate-limited like placements)."""
         broker = self.require()
         await self._orders_limit.acquire(priority=priority)
+        fyers = self._managed_fyers
+        if fyers is not None and broker is fyers and not wait_for_order_record:
+            return await fyers.modify_order(order_id, limit_price, wait_for_order_record=False)
         return await broker.modify_order(order_id, limit_price)

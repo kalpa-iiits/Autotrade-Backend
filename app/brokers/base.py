@@ -260,10 +260,10 @@ class Broker(ABC):
             prev.broker_event_at = order.broker_event_at or prev.broker_event_at
             if (
                 prev.status, prev.filled_quantity, prev.filled_price,
-                prev.limit_price, prev.trigger_price,
+                prev.limit_price, prev.trigger_price, prev.order_type,
             ) == (
                 order.status, order.filled_quantity, order.filled_price,
-                order.limit_price, order.trigger_price,
+                order.limit_price, order.trigger_price, order.order_type,
             ) or moves_backwards(prev.status, prev.filled_quantity, order.status, order.filled_quantity):
                 if wait_for_deferred:
                     await self._drain_order_updates()

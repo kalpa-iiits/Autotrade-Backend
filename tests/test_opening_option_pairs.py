@@ -10,7 +10,7 @@ from app.accounts.models import BrokerAccount
 from app.brokers import OrderError
 from app.brokers.base import Depth, OptionContract
 from app.core import broker_service, db
-from app.orders.schemas import OrderStatus, OrderType, Side
+from app.orders.schemas import OrderStatus, OrderType, Product, Side
 from app.strategies import runner as runner_module
 from app.strategies.builtin import nifty_open_reference_futures as opening
 from app.strategies.models import StrategyInstance, StrategySignal
@@ -102,7 +102,7 @@ def test_target_variants_execute_independently_on_the_same_contract(client, monk
                 await asyncio.sleep(0.001)
 
     async def exercise():
-        nonlocal tp100
+        nonlocal tp100, tp50
         now[0] += timedelta(minutes=1)
         await tick(120)
         await runner.drain()
@@ -172,12 +172,48 @@ def test_target_variants_execute_independently_on_the_same_contract(client, monk
         assert next_stop50 != stop50
         assert broker.orders[stop100].status == OrderStatus.OPEN
 
+        # A 130-unit position acquired in two lots can have two venue stops. Replay that
+        # exact broker state while TP100 still owns its separate stop on this same contract.
+        with monkeypatch.context() as patch:
+            patch.setattr(tp50.strategy, "_broker_stop_retry_at", now[0] + timedelta(seconds=1))
+            assert await runner._cancel_unfilled(tp50, next_stop50, "split protection across two fills")
+            for trigger in (119.55, 119.45):
+                await tp50.strategy.ctx.arm_broker_stop(65, trigger, 9, product=Product.DELIVERY)
+        old_stop_ids = set(tp50.broker_stop_limits)
+        assert len(old_stop_ids) == 2
+        monkeypatch.setattr(tp100.config, "auto_armed", False)
+        now[0] += timedelta(milliseconds=250)
+        await tick(119.40)
+        await tp50.ticks.join()
+        assert all(broker.orders[old].status == OrderStatus.OPEN for old in old_stop_ids)
+        now[0] += timedelta(milliseconds=250)
+        await tick(121)
+        await until(lambda: tp50.position == 260)
+        assert tp50.opening_reentry is not None
+        assert set(tp50.opening_reentry.exit_order_ids) == old_stop_ids
+        assert all(broker.orders[old].filled_quantity == 0 for old in old_stop_ids)
+        now[0] += timedelta(milliseconds=250)
+        await tick(121.10)
+        await until(lambda: len(tp50.broker_stop_limits) == 3 and tp50.broker_stop_action is None)
+        new_stop, = set(tp50.broker_stop_limits) - old_stop_ids
+        assert broker.orders[new_stop].quantity == 130
+
+        await runner.drain()
+        await runner.stop(tp50.id)
+        await runner.start(tp50.id)
+        tp50 = runner.running[tp50.id]
+        assert set(tp50.opening_reentry.exit_order_ids) == old_stop_ids
+        broker._triggered.update(old_stop_ids)
+        await broker._match_limit_orders()
+        await until(lambda: tp50.position == 130 and tp50.opening_reentry is None)
+        assert set(tp50.broker_stop_limits) == {new_stop}
+
         now[0] += timedelta(seconds=1)
         await tick(119)
         await broker._match_limit_orders()
         await until(lambda: tp100.position == tp50.position == 0)
         assert broker.orders[stop100].status == OrderStatus.FILLED
-        assert broker.orders[next_stop50].status == OrderStatus.FILLED
+        assert broker.orders[new_stop].status == OrderStatus.FILLED
 
     run(client, exercise)
 
@@ -473,14 +509,28 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
     run(client, tick, call, 132.10)
     assert leg.position == 100
     assert leg.opening_reentry.entry_order_id == new_buy_id
+    overlap_stop, = set(leg.broker_stop_limits) - {old_stop_id}
+    assert broker.orders[old_stop_id].status == OrderStatus.OPEN
+    assert broker.orders[overlap_stop].quantity == 50
+    assert broker.orders[overlap_stop].trigger_price == pytest.approx(131)
 
     run(client, runner.drain)
+    async def use_old_reentry_record():
+        # Simulate a signal persisted before the full old-sell list was added.
+        async with db.session() as session, session.begin():
+            signal = await session.scalar(select(StrategySignal).where(StrategySignal.order_id == new_buy_id))
+            assert signal.timings["reentry_exit_order_ids"] == [old_stop_id]
+            signal.timings = {key: value for key, value in signal.timings.items()
+                              if key != "reentry_exit_order_ids"}
+
+    run(client, use_old_reentry_record)
     run(client, runner.stop, ids["CE"])
     run(client, runner.start, ids["CE"])
     leg = runner.running[ids["CE"]]
     assert leg.position == 100
     assert leg.opening_reentry.exit_order_id == old_stop_id
     assert leg.opening_reentry.entry_order_id == new_buy_id
+    assert set(leg.broker_stop_limits) == {old_stop_id, overlap_stop}
 
     # The simulated broker missed the trigger tick because tick() only drives the
     # strategy. Activate that original stop and fill it at the recovered bid.
@@ -491,6 +541,7 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
     assert leg.position == 50 and leg.opening_reentry is None
     assert leg.symbol_entry_fills[call.symbol][0] == pytest.approx(132)
     fresh_stop_id, = leg.broker_stop_limits
+    assert fresh_stop_id == overlap_stop
     assert broker.orders[fresh_stop_id].trigger_price == pytest.approx(131)
     assert broker.orders[fresh_stop_id].limit_price == pytest.approx(122)
 

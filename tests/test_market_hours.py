@@ -5,6 +5,8 @@ import time
 from datetime import datetime
 from types import SimpleNamespace
 
+import pytest
+
 import app.core.broker_service as broker_service_mod
 import app.strategies.runner as runner_mod
 from app.core import market
@@ -92,16 +94,60 @@ def test_order_book_check_runs_exactly_once_after_close(monkeypatch):
 
 def test_strategy_check_skipped_outside_market_hours(monkeypatch):
     calls = []
+    market_open = False
+    monkeypatch.setattr(runner_mod, "in_market_hours", lambda: market_open)
 
-    async def reconcile():
-        calls.append(1)
+    async def exercise():
+        nonlocal market_open
+        reconciled = asyncio.Event()
 
-    fake = SimpleNamespace(settings=SimpleNamespace(strategy_reconcile_interval=0.01),
-                           _reconcile_running=reconcile)
-    _drive(StrategyRunner._reconciliation_loop, fake, [False, False, False], monkeypatch, runner_mod)
-    assert calls == []
-    _drive(StrategyRunner._reconciliation_loop, fake, [True], monkeypatch, runner_mod)
-    assert calls
+        async def reconcile():
+            calls.append(1)
+            reconciled.set()
+
+        fake = SimpleNamespace(settings=SimpleNamespace(strategy_reconcile_interval=0.01),
+                               _reconcile_running=reconcile, _opening_reconciliation_wakeup=asyncio.Event(),
+                               running={})
+        task = asyncio.create_task(StrategyRunner._reconciliation_loop(fake))
+        try:
+            await asyncio.sleep(0.05)
+            assert calls == []
+            market_open = True
+            await asyncio.wait_for(reconciled.wait(), 1)
+            assert calls
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(exercise())
+
+
+def test_urgent_opening_reconciliation_only_reads_the_affected_account(monkeypatch):
+    monkeypatch.setattr(runner_mod, "in_market_hours", lambda: False)
+
+    async def exercise():
+        reconciled = asyncio.get_running_loop().create_future()
+        affected = SimpleNamespace(account_id=4, opening_position_needs_audit=True)
+        unaffected = SimpleNamespace(account_id=5, opening_position_needs_audit=False)
+
+        async def reconcile(*, account_ids):
+            reconciled.set_result(account_ids)
+            affected.opening_position_needs_audit = False
+
+        fake = SimpleNamespace(settings=SimpleNamespace(strategy_reconcile_interval=60),
+                               _reconcile_running=reconcile, _opening_reconciliation_wakeup=asyncio.Event(),
+                               running={1: affected, 2: unaffected})
+        fake._opening_reconciliation_wakeup.set()
+        task = asyncio.create_task(StrategyRunner._reconciliation_loop(fake))
+        try:
+            assert await asyncio.wait_for(reconciled, 2) == {4}
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(exercise())
 
 
 def test_retry_waits_for_market_hours_unless_the_account_reconnects(deploy, monkeypatch):

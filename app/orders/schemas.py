@@ -93,6 +93,7 @@ class Position(BaseModel):
     symbol: str
     quantity: int
     avg_price: float
+    product: Product | None = Field(default=None, exclude=True)
 
 
 # ---------- Messages the client sends over /ws/orders ----------

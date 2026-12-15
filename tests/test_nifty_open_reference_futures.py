@@ -1,11 +1,13 @@
 import asyncio
 from datetime import datetime, time, timedelta
 from time import monotonic_ns
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from app.brokers import base as broker_base
+from app.brokers.base import Depth
 from app.core import broker_service
 from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Product, Side
 from app.strategies import runner as runner_module
@@ -217,6 +219,100 @@ def test_broker_stop_replacement_uses_remaining_quantity_after_a_cancel_race(mon
     ctx.close_position.assert_awaited_once_with(
         ctx.symbol, 130, "1-point stop", product=Product.DELIVERY, buffered=True,
     )
+
+
+@pytest.mark.parametrize("variant", [opening.NiftyPreopenOptionReference, NiftyPreopenOptionReferenceTP50])
+def test_partial_entry_protects_owned_quantity_while_rest_of_buy_is_open(monkeypatch, variant):
+    ctx = Context()
+    ctx.symbol = "NSE:NIFTY26DEC24500PE"
+    ctx.strategy_state = {"selection_day": DAY.date().isoformat(), "contract": ctx.symbol}
+    ctx.broker_stop_enabled = True
+    ctx.broker_stop_pending = ctx.broker_stop_triggered = ctx.broker_stop_action_pending = False
+    ctx.take_broker_stop_fill = lambda: None
+    ctx.arm_broker_stop = AsyncMock()
+    pending = []
+    ctx.start_broker_stop_action = lambda action, *args, **kwargs: pending.append(action(*args, **kwargs))
+    now = DAY.replace(hour=9, minute=15, second=1)
+    monkeypatch.setattr(opening, "utcnow", lambda: now)
+    rule = variant(variant.Params(), ctx)
+
+    async def exercise():
+        await rule.on_start()
+        ctx.position = 130
+        ctx.order_pending = True
+        ctx.opening_unreserved_sell_quantity = 65
+        ctx.fill = (150.0, 0)
+        await rule.on_clock(now)
+        await pending.pop()
+
+    asyncio.run(exercise())
+    ctx.arm_broker_stop.assert_awaited_once_with(65, 149.0, 9.0, product=Product.DELIVERY)
+
+
+@pytest.mark.parametrize("rest_bid, cancelled", [(139.95, True), (140, False), (None, False)])
+def test_stop_replacement_checks_rest_when_stream_has_no_fresh_bid(rest_bid, cancelled):
+    depth = Depth(bid=rest_bid, ask=141, source="rest") if rest_bid is not None else None
+    ctx = SimpleNamespace(
+        symbol="NSE:NIFTY26DEC24500PE",
+        opening_exit_replacement_blocked=False,
+        _inst=SimpleNamespace(account_id=1, broker_stop_limits={"old-stop": 140}),
+        _runner=SimpleNamespace(
+            settings=SimpleNamespace(option_exit_stream_bbo_max_age=0.25),
+            _stream_depth=AsyncMock(return_value=None),
+            _depth=AsyncMock(return_value=depth),
+            _cancel_unfilled=AsyncMock(return_value=True),
+        ),
+    )
+    assert asyncio.run(runner_module.StrategyContext.release_broker_stop(
+        ctx, "1-point stop", bid_below_limit=True,
+    )) is cancelled
+    ctx._runner._depth.assert_awaited_once_with(1, ctx.symbol, stream_max_age=0.25)
+    assert ctx._runner._cancel_unfilled.await_count == int(cancelled)
+
+
+def test_overlap_replaces_only_stranded_old_stop():
+    inst = SimpleNamespace(account_id=1, broker_stop_limits={"old-a": 140, "old-b": 139, "new": 142})
+    ctx = SimpleNamespace(
+        symbol="NSE:NIFTY26DEC24500PE", opening_exit_replacement_blocked=False, _inst=inst,
+        _runner=SimpleNamespace(
+            settings=SimpleNamespace(option_exit_stream_bbo_max_age=0.25),
+            _stream_depth=AsyncMock(return_value=Depth(bid=139.50, ask=140, source="stream")),
+            _cancel_unfilled=AsyncMock(return_value=True),
+        ),
+    )
+    assert asyncio.run(runner_module.StrategyContext.release_broker_stop(
+        ctx, "1-point stop", bid_below_limit=True, order_ids=("old-a", "old-b"),
+    ))
+    ctx._runner._cancel_unfilled.assert_awaited_once_with(
+        inst, "old-a", "1-point stop", require_opening_exit_clear=True,
+    )
+
+
+@pytest.mark.parametrize(("bid", "position_error", "cancelled"), [
+    (139.95, None, True), (140, None, False), (139.95, "position mismatch", False),
+])
+def test_unmodifiable_exit_is_cancelled_only_with_fresh_worse_bid_and_owned_position(
+    bid, position_error, cancelled,
+):
+    symbol = "NSE:NIFTY26DEC24500PE"
+    order = Order(id="old-exit", symbol=symbol, side=Side.SELL, order_type=OrderType.LIMIT,
+                  quantity=130, filled_quantity=65, limit_price=140)
+    inst = SimpleNamespace(id=2, account_id=1, symbol=symbol, position=65,
+                           strategy=SimpleNamespace(opening_fallback_exit_latched=True),
+                           unknown_submission_ids=set(), pending_order_ids={order.id})
+    runner = SimpleNamespace(
+        running={inst.id: inst}, _order_instances={(inst.account_id, order.id): inst},
+        settings=SimpleNamespace(option_exit_stream_bbo_max_age=0.25),
+        _opening_order_reconciliation_block=Mock(return_value=position_error),
+        _stream_depth=AsyncMock(return_value=Depth(bid=bid, ask=141, source="stream")),
+        _cancel_unfilled=AsyncMock(return_value=True),
+    )
+    service = SimpleNamespace(require=lambda: SimpleNamespace(get_orders=AsyncMock(return_value=[order])))
+    result = asyncio.run(runner_module.StrategyRunner._cancel_unmodifiable_opening_exit(
+        runner, inst, order.id, service,
+    ))
+    assert result is cancelled
+    assert runner._cancel_unfilled.await_count == int(cancelled)
 
 
 @pytest.mark.parametrize("elapsed_ms", [50, 251])
