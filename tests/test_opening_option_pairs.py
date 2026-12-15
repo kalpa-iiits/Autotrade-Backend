@@ -182,7 +182,7 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
         stop = stops[contract.symbol]
         assert (stop.side, stop.status, stop.quantity) == (Side.SELL, OrderStatus.OPEN, quantity)
         assert stop.trigger_price == pytest.approx(trigger)
-        assert stop.limit_price == pytest.approx(trigger - 5)
+        assert stop.limit_price == pytest.approx(trigger - 9)
 
     async def checkpoints():
         await runner.drain()
@@ -203,7 +203,7 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
     run(client, runner.start, ids["CE"])
     recovered = runner.running[ids["CE"]]
     assert recovered.position == 65
-    assert recovered.broker_stop_limits == {stops[call.symbol].id: 114.50}
+    assert recovered.broker_stop_limits == {stops[call.symbol].id: 110.50}
     assert recovered.strategy.opening_status(now[0]) == "Opening reference captured"
     assert snapshot.call_count == 1
 
@@ -270,14 +270,14 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
     stop_id = stops[call.symbol].id
     with monkeypatch.context() as patch:
         patch.setattr(broker, "cancel_order", AsyncMock(side_effect=OrderError("Cancel not confirmed")))
-        run(client, tick, call, 112)
+        run(client, tick, call, 108)
     assert broker.orders[stop_id].status == OrderStatus.OPEN
     assert recovered.position == 65
     assert sum(order.symbol == call.symbol and order.side == Side.SELL
                for order in broker.orders.values()) == 1
     monkeypatch.setattr(broker, "get_depth", stream_depth)
     now[0] += timedelta(milliseconds=250)
-    run(client, tick, call, 112)
+    run(client, tick, call, 108)
     assert broker.orders[stop_id].status == OrderStatus.CANCELLED
     replacement, = [order for order in broker.orders.values()
                     if order.symbol == call.symbol and order.side == Side.SELL
@@ -373,7 +373,7 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
     assert leg.symbol_entry_fills[call.symbol][0] == pytest.approx(132)
     fresh_stop_id, = leg.broker_stop_limits
     assert broker.orders[fresh_stop_id].trigger_price == pytest.approx(131)
-    assert broker.orders[fresh_stop_id].limit_price == pytest.approx(126)
+    assert broker.orders[fresh_stop_id].limit_price == pytest.approx(122)
 
     # Exercise the usual stop and TP50's own target while the old sell is still open.
     now[0] += timedelta(milliseconds=250)

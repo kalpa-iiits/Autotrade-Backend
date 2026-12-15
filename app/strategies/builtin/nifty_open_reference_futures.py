@@ -22,7 +22,7 @@ TARGET_POINTS = 100
 MAX_ENTRY_TICK_AGE_NS = 250_000_000
 MAX_OPTION_BOOK_AGE_MS = 250.0
 EXIT_RETRY = timedelta(milliseconds=250)
-BROKER_STOP_BUFFER = 5.0
+BROKER_STOP_BUFFER = 9.0
 FUTURE = re.compile(r"[A-Z0-9&-]+\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)FUT")
 PRODUCT = Product.DELIVERY  # FYERS MARGIN / Kite NRML keeps the late exit under strategy control.
 
