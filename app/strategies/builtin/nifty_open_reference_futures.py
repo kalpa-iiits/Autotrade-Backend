@@ -22,6 +22,7 @@ TARGET_POINTS = 100
 MAX_ENTRY_TICK_AGE_NS = 250_000_000
 MAX_OPTION_BOOK_AGE_MS = 250.0
 EXIT_RETRY = timedelta(milliseconds=250)
+BROKER_STOP_BUFFER = 5.0
 FUTURE = re.compile(r"[A-Z0-9&-]+\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)FUT")
 PRODUCT = Product.DELIVERY  # FYERS MARGIN / Kite NRML keeps the late exit under strategy control.
 
@@ -29,6 +30,8 @@ PRODUCT = Product.DELIVERY  # FYERS MARGIN / Kite NRML keeps the late exit under
 class NiftyOpenReferenceFutures(Strategy):
     # Retain the identifier used by existing futures deployments.
     name = "nifty_open_reference_futures"
+    target_points = TARGET_POINTS
+    reference_shift_points: int | None = None
     description = (
         "Buy a selected futures or options contract above its 09:15 open "
         f"with a one-point stop and a {TARGET_POINTS}-point target."
@@ -69,14 +72,20 @@ class NiftyOpenReferenceFutures(Strategy):
 
     @classmethod
     def rules(cls, params) -> list[dict]:
+        opening_rules = [
+            "Select a listed equity or index futures or option contract and start before 09:15 IST.",
+            "The selected contract's first eligible trade in the opening five seconds sets the reference.",
+        ]
+        if cls.reference_shift_points is not None:
+            opening_rules.append(
+                f"Once per option leg per session, if the premium falls {cls.reference_shift_points} "
+                "points from its day open, reset its reference to the first traded price at or below that level."
+            )
         return [
-            {"kind": "filter", "title": "Opening reference", "conditions": [
-                "Select a listed equity or index futures or option contract and start before 09:15 IST.",
-                "The selected contract's first eligible trade in the opening five seconds sets the reference.",
-            ]},
-            {"kind": "entry_long", "title": "Long", "conditions": ["Enter at or above the open plus 0.50 points."]},
+            {"kind": "filter", "title": "Opening reference", "conditions": opening_rules},
+            {"kind": "entry_long", "title": "Long", "conditions": ["Enter at or above the reference plus 0.50 points."]},
             {"kind": "exit", "title": "Stops, target and re-entry", "conditions": [
-                f"Stop 1.00 point or take profit {TARGET_POINTS} points from the actual entry fill.",
+                f"Stop 1.00 point or take profit {cls.target_points} points from the actual entry fill.",
                 "After an option stop above the opening reference, re-enter at or above the previous fill. "
                 "A touch of the opening reference restores the opening breakout.",
                 "After a target or a futures stop above the opening reference, wait for a reference touch.",
@@ -106,8 +115,11 @@ class NiftyOpenReferenceFutures(Strategy):
         self._wait_for_reference = False
         self._exit_reason: str | None = None
         self._exit_retry_at: datetime | None = None
+        self._broker_stop_retry_at: datetime | None = None
         self._entry_cancel_retry_at: datetime | None = None
-        self._cancel_recovered_entries = self.ctx.order_pending
+        self._cancel_recovered_entries = self.ctx.order_pending and not (
+            self._broker_stop_enabled and self.ctx.broker_stop_pending
+        )
         self._latest_tick: Tick | None = None
         self._last_trade_epoch = 0
         self._dropped_ticks = self.ctx.dropped_ticks
@@ -126,6 +138,7 @@ class NiftyOpenReferenceFutures(Strategy):
         self._opening_epoch = int(datetime.combine(self._day, MARKET_OPEN, IST).timestamp())
         self._entry_deadline = datetime.combine(self._day, ENTRY_CUTOFF, IST)
         self._capture_open = allow_open
+        self._day_open: int | None = None
         self._reference = None
         self._stop_reentry: int | None = None
         self._wait_for_reference = False
@@ -133,6 +146,11 @@ class NiftyOpenReferenceFutures(Strategy):
         self._last_trade_epoch = 0
         self._exit_reason = "Close a position carried past the previous session" if self._carried else None
         self._exit_retry_at = None
+        self._broker_stop_retry_at = None
+        self._waiting_for_stop_cancel = False
+        self._overlap_exit_reason: str | None = None
+        self._reentry_signal_tick: Tick | None = None
+        self._reentry_attempt_tick: Tick | None = None
         self._entry_cancel_retry_at = None
 
     @property
@@ -151,6 +169,20 @@ class NiftyOpenReferenceFutures(Strategy):
             self._opening_epoch <= tick.traded_epoch < self._opening_epoch + 5
         )
 
+    def _update_reference(self, tick: Tick, now: datetime, price: int) -> None:
+        if self._reference is None:
+            if self._opening_trade(tick, now):
+                self._day_open = self._reference = price
+            return
+        if (
+            self._is_option and self.reference_shift_points is not None
+            and self._reference == self._day_open
+            and price <= self._reference - self.reference_shift_points * 100
+            and (not self._require_trade_epoch or tick.traded_epoch is not None)
+            and (tick.received_ns is None or monotonic_ns() - tick.received_ns <= MAX_ENTRY_TICK_AGE_NS)
+        ):
+            self._reference = price
+
     async def on_tick(self, tick: Tick) -> None:
         if tick.symbol != self.ctx.symbol or not isfinite(tick.price) or tick.price <= 0:
             return
@@ -168,8 +200,8 @@ class NiftyOpenReferenceFutures(Strategy):
                 return
             self._last_trade_epoch = tick.traded_epoch
         price = round(tick.price * 100)
-        if self._reference is None and self._opening_trade(tick, now):
-            self._reference = price
+        self._consume_broker_stop_fill()
+        self._update_reference(tick, now, price)
         if self.ctx.dropped_ticks != self._dropped_ticks:
             self._dropped_ticks = self.ctx.dropped_ticks
             self._capture_open = False
@@ -181,13 +213,30 @@ class NiftyOpenReferenceFutures(Strategy):
             self._wait_for_reference = False
             self._stop_reentry = None
         if now.time() >= SQUARE_OFF or self.ctx.position and self._carried:
-            await self._flatten(now, "15:29:55 IST square-off" if not self._carried
-                                else "Close a position carried past the previous session")
+            await self._square_off(now)
             return
         if self._cancel_recovered_entries or now >= self._entry_deadline:
             await self._cancel_entries_if_needed(now)
+        if self._broker_stop_enabled and getattr(self.ctx, "opening_reentry", None) is not None:
+            self._manage_opening_reentry(now, tick=tick)
+            return
         position = self.ctx.position
+        if (
+            self._broker_stop_enabled and position > 0 and self._exit_reason == "1-point stop"
+            and (self.ctx.broker_stop_pending or self._waiting_for_stop_cancel)
+            and (basis := self.ctx.symbol_entry_fill(self.ctx.symbol)) is not None
+            and price - round(basis[0] * 100) >= self.target_points * 100
+        ):
+            # A rebound can hit the target while the triggered stop is still working.
+            # Upgrade the latched exit while preserving the outstanding cancellation.
+            self._latch_target()
         if self._exit_reason is not None:
+            if self._broker_stop_enabled:
+                self._reentry_signal_tick = tick if self._entry_trigger(now, tick) else None
+                if self._reentry_signal_tick is not None:
+                    self.ctx.capture_reentry_trigger(tick)
+                    if await self._submit_opening_reentry(now):
+                        return
             await self._finish_exit(now, tick)
         elif position:
             self._stop_reentry = None
@@ -199,56 +248,211 @@ class NiftyOpenReferenceFutures(Strategy):
                 return
             entry_price = round(fill[0] * 100)
             move = side * (price - entry_price)
-            if move <= -STOP:
-                above_reference = self._reference is not None and price > self._reference
-                self._stop_reentry = entry_price if above_reference and self._is_option and side > 0 else None
-                self._wait_for_reference = above_reference and self._stop_reentry is None
+            if move <= -STOP or (self._broker_stop_enabled and self.ctx.broker_stop_triggered):
+                self._set_stop_reentry(entry_price, price, long=side > 0)
                 self._exit_reason = "1-point stop"
                 await self._finish_exit(now, tick)
-            elif move >= TARGET_POINTS * 100:
-                self._wait_for_reference = True
-                self._stop_reentry = None
-                self._exit_reason = f"{TARGET_POINTS}-point target"
+            elif move >= self.target_points * 100:
+                self._latch_target()
                 await self._finish_exit(now, tick)
+            else:
+                self._arm_broker_stop(now)
         elif now < self._entry_deadline:
             await self._enter(now, tick)
 
-    async def _enter(self, now: datetime, tick: Tick, *, after_flat: bool = False) -> None:
+    def _entry_trigger(self, now: datetime, tick: Tick) -> bool:
         if (
             self._reference is None or self._wait_for_reference
             or round(tick.price * 100) < max(self._reference + ENTRY_GAP, self._stop_reentry or 0)
-            or now >= self._entry_deadline or self.ctx.position or self.ctx.order_pending
+            or now >= self._entry_deadline
+            or self._require_trade_epoch and tick.traded_epoch is None
+        ):
+            return False
+        return tick.received_ns is None or monotonic_ns() - tick.received_ns <= MAX_ENTRY_TICK_AGE_NS
+
+    async def _enter(self, now: datetime, tick: Tick, *, after_flat: bool = False,
+                     reentry_exit_order_id: str | None = None) -> None:
+        if (
+            not self._entry_trigger(now, tick)
+            or (reentry_exit_order_id is None and (self.ctx.position or self.ctx.order_pending))
+            or self._broker_stop_enabled and self.ctx.broker_stop_action_pending
             or not self.ctx.entry_orders_available
         ):
-            return
-        if self._require_trade_epoch and tick.traded_epoch is None:
-            return
-        if tick.received_ns is not None and monotonic_ns() - tick.received_ns > MAX_ENTRY_TICK_AGE_NS:
             return
         quantity = self.ctx.quantity
         if not self.ctx.lot_size or not quantity or quantity % self.ctx.lot_size:
             return
         reason = "09:15 premium breakout" if self._is_option else "09:15 reference breakout"
-        self.ctx.start_execution_trace("entry", flat_ns=monotonic_ns() if after_flat else None)
+        if not (self._broker_stop_enabled and (after_flat or reentry_exit_order_id is not None)
+                and self.ctx.use_reentry_trigger(tick)):
+            self.ctx.start_execution_trace("entry", flat_ns=monotonic_ns() if after_flat else None)
         if self._is_option and self.best_option_quote_age_ms is not None:
-            await self.ctx.buy(
-                quantity, reason, product=PRODUCT,
-                option_entry_limits=OptionEntryLimits(
-                    max_quote_age_ms=self.best_option_quote_age_ms,
-                    max_spread_pct=None, submit_before=self._entry_deadline, stream_only=True,
+            limits = OptionEntryLimits(
+                max_quote_age_ms=self.best_option_quote_age_ms,
+                max_spread_pct=None, submit_before=self._entry_deadline, stream_only=True,
+                dispatch_before_ns=(
+                    tick.received_ns + MAX_ENTRY_TICK_AGE_NS
+                    if self._broker_stop_enabled and tick.received_ns is not None else None
                 ),
             )
+            if reentry_exit_order_id is not None:
+                self.ctx.start_broker_stop_action(
+                    self.ctx.buy, quantity, reason, product=PRODUCT, option_entry_limits=limits,
+                    reentry_exit_order_id=reentry_exit_order_id,
+                )
+            else:
+                await self.ctx.buy(quantity, reason, product=PRODUCT, option_entry_limits=limits)
         else:
             await self.ctx.buy(
                 quantity, reason, product=PRODUCT, submit_before=self._entry_deadline,
             )
 
+    @property
+    def _broker_stop_enabled(self) -> bool:
+        return self._is_option and getattr(self.ctx, "broker_stop_enabled", False)
+
+    def _set_stop_reentry(self, entry_price: int, price: int, *, long: bool = True) -> None:
+        above_reference = self._reference is not None and price > self._reference
+        self._stop_reentry = entry_price if above_reference and self._is_option and long else None
+        self._wait_for_reference = above_reference and self._stop_reentry is None
+
+    def _consume_broker_stop_fill(self) -> bool:
+        if not self._broker_stop_enabled or not (fill := self.ctx.take_broker_stop_fill()):
+            return False
+        if self._exit_reason is None:
+            self._set_stop_reentry(round(fill[0] * 100), round(fill[1] * 100))
+            self._exit_reason = "1-point stop"
+        return True
+
+    def _latch_target(self) -> None:
+        self._wait_for_reference = True
+        self._stop_reentry = None
+        self._exit_reason = f"{self.target_points}-point target"
+        self._exit_retry_at = None
+
+    async def _submit_opening_reentry(self, now: datetime) -> bool:
+        tick = self._reentry_signal_tick
+        if (
+            self._exit_reason != "1-point stop" or tick is None or tick is self._reentry_attempt_tick
+            or not self._entry_trigger(now, tick) or self.ctx.broker_stop_action_pending
+            or not (exit_id := getattr(self.ctx, "working_reentry_exit", None))
+        ):
+            return False
+        self._reentry_attempt_tick = tick
+        await self._enter(now, tick, reentry_exit_order_id=exit_id)
+        return self.ctx.broker_stop_action_pending
+
+    def _manage_opening_reentry(self, now: datetime, *, tick: Tick | None = None) -> None:
+        overlap = self.ctx.opening_reentry
+        if self._overlap_exit_reason is None and tick is not None and overlap.entry_price is not None:
+            if tick.received_ns is not None and overlap.entry_received_ns is not None:
+                after_entry = tick.received_ns >= overlap.entry_received_ns
+            else:
+                after_entry = overlap.entry_at is not None and tick.at >= overlap.entry_at
+            move = round(tick.price * 100) - round(overlap.entry_price * 100) if after_entry else 0
+            if move <= -STOP:
+                self._overlap_exit_reason = "Re-entry 1-point stop"
+                self._exit_retry_at = None
+            elif move >= self.target_points * 100:
+                self._overlap_exit_reason = f"Re-entry {self.target_points}-point target"
+                self._exit_retry_at = None
+        if self.ctx.broker_stop_action_pending:
+            return
+        if self._overlap_exit_reason is not None:
+            self._exit_opening_reentry(now)
+            return
+        if self.ctx.complete_opening_reentry():
+            self._exit_reason = None
+            self._exit_retry_at = None
+            self._waiting_for_stop_cancel = False
+            self._broker_stop_retry_at = None
+            self._arm_broker_stop(now)
+            return
+        if self._exit_retry_at is not None and now < self._exit_retry_at:
+            return
+        self._exit_retry_at = now + EXIT_RETRY
+        if self.ctx.broker_stop_pending:
+            self.ctx.start_broker_stop_action(
+                self.ctx.release_broker_stop, "1-point stop", bid_below_limit=True,
+            )
+        elif not self.ctx.order_pending and (old_quantity := self.ctx.opening_reentry_old_quantity):
+            self.ctx.start_execution_trace("exit")
+            self.ctx.start_broker_stop_action(
+                self.ctx.close_position, self.ctx.symbol, old_quantity, "1-point stop",
+                product=PRODUCT, buffered=True,
+            )
+
+    def _exit_opening_reentry(self, now: datetime) -> None:
+        reason = self._overlap_exit_reason
+        if not (self.ctx.position or self.ctx.order_pending):
+            self.ctx.clear_flat_opening_reentry()
+            self._overlap_exit_reason = None
+            self._exit_reason = None
+            self._exit_retry_at = None
+            self._wait_for_reference = True
+            self._stop_reentry = None
+            return
+        if self._exit_retry_at is not None and now < self._exit_retry_at:
+            return
+        self._exit_retry_at = now + EXIT_RETRY
+        if self.ctx.order_pending:
+            self.ctx.start_broker_stop_action(self.ctx.cancel_opening_reentry_orders, reason)
+        else:
+            self.ctx.start_execution_trace("exit")
+            self.ctx.start_broker_stop_action(
+                self.ctx.close_position, self.ctx.symbol, self.ctx.position, reason,
+                product=PRODUCT, buffered=True,
+            )
+
+    async def _square_off(self, now: datetime) -> None:
+        reason = ("Close a position carried past the previous session" if self._carried
+                  else "15:29:55 IST square-off")
+        if self._broker_stop_enabled and getattr(self.ctx, "opening_reentry", None) is not None:
+            if self._overlap_exit_reason != reason:
+                self._overlap_exit_reason = reason
+                self._exit_retry_at = None
+            self._manage_opening_reentry(now)
+        else:
+            await self._flatten(now, reason)
+
+    def _arm_broker_stop(self, now: datetime) -> None:
+        if not self._broker_stop_enabled or self.ctx.position <= 0 or self.ctx.order_pending:
+            return
+        if self.ctx.broker_stop_action_pending:
+            return
+        if self._broker_stop_retry_at is not None and now < self._broker_stop_retry_at:
+            return
+        if (fill := self.ctx.symbol_entry_fill(self.ctx.symbol)) is not None:
+            self._broker_stop_retry_at = now + EXIT_RETRY
+            trigger = (round(fill[0] * 100) - STOP) / 100
+            self.ctx.start_broker_stop_action(
+                self.ctx.arm_broker_stop, self.ctx.position, trigger, BROKER_STOP_BUFFER,
+                product=PRODUCT,
+            )
+
     async def _flatten(self, now: datetime, reason: str) -> None:
         self._exit_reason = reason
+        if self._broker_stop_enabled:
+            if self.ctx.broker_stop_action_pending:
+                return
+            if self._waiting_for_stop_cancel and not self.ctx.broker_stop_pending:
+                self._waiting_for_stop_cancel = False
+                self._exit_retry_at = None
         if self._exit_retry_at is not None and now < self._exit_retry_at:
+            return
+        if self._broker_stop_enabled and self.ctx.broker_stop_pending:
+            self._waiting_for_stop_cancel = True
+            self._exit_retry_at = now + EXIT_RETRY
+            self.ctx.start_broker_stop_action(
+                self.ctx.release_broker_stop,
+                reason, bid_below_limit=reason == "1-point stop",
+            )
             return
         if self.ctx.order_pending:
             self._exit_retry_at = now + EXIT_RETRY
+            if self._broker_stop_enabled:
+                self.ctx.start_broker_stop_action(self.ctx.cancel_symbol_entry, self.ctx.symbol, reason)
+                return
             await self.ctx.cancel_symbol_entry(self.ctx.symbol, reason)
         if self.ctx.order_pending or not self.ctx.position:
             return
@@ -259,14 +463,22 @@ class NiftyOpenReferenceFutures(Strategy):
                 self._stop_reentry = round(fill[0] * 100)
         self._exit_retry_at = now + EXIT_RETRY
         self.ctx.start_execution_trace("exit")
-        await self.ctx.close_position(self.ctx.symbol, self.ctx.position, reason, product=PRODUCT)
+        if self._broker_stop_enabled:
+            self.ctx.start_broker_stop_action(
+                self.ctx.close_position, self.ctx.symbol, self.ctx.position, reason,
+                product=PRODUCT, buffered=reason == "1-point stop",
+            )
+        else:
+            await self.ctx.close_position(self.ctx.symbol, self.ctx.position, reason, product=PRODUCT)
 
     async def _finish_exit(self, now: datetime, tick: Tick | None) -> None:
         if self._exit_reason is not None and (self.ctx.position or self.ctx.order_pending):
             await self._flatten(now, self._exit_reason)
-        if not self.ctx.position and not self.ctx.order_pending:
+        if not (self.ctx.position or self.ctx.order_pending
+                or self._broker_stop_enabled and self.ctx.broker_stop_action_pending):
             self._exit_reason = None
             self._exit_retry_at = None
+            self._waiting_for_stop_cancel = False
             if tick is not None:
                 await self._enter(now, tick, after_flat=True)
 
@@ -276,9 +488,14 @@ class NiftyOpenReferenceFutures(Strategy):
             return
         if not self._cancel_recovered_entries and now < self._entry_deadline:
             return
+        if self._broker_stop_enabled and (self.ctx.broker_stop_pending or self.ctx.broker_stop_action_pending):
+            return
         if self._entry_cancel_retry_at is None or now >= self._entry_cancel_retry_at:
             self._entry_cancel_retry_at = now + EXIT_RETRY
             reason = "Cancel entry remaining from restart" if self._cancel_recovered_entries else "09:19 IST entry cutoff"
+            if self._broker_stop_enabled:
+                self.ctx.start_broker_stop_action(self.ctx.cancel_symbol_entry, self.ctx.symbol, reason)
+                return
             await self.ctx.cancel_symbol_entry(self.ctx.symbol, reason)
             if not self.ctx.order_pending:
                 self._cancel_recovered_entries = False
@@ -294,19 +511,33 @@ class NiftyOpenReferenceFutures(Strategy):
                 await self._cancel_entries_if_needed(now)
             return
         if now.time() >= SQUARE_OFF or self.ctx.position and self._carried:
-            await self._flatten(now, "15:29:55 IST square-off" if not self._carried
-                                else "Close a position carried past the previous session")
+            await self._square_off(now)
             return
         if self._cancel_recovered_entries or now >= self._entry_deadline:
             await self._cancel_entries_if_needed(now)
+        if self._broker_stop_enabled and getattr(self.ctx, "opening_reentry", None) is not None:
+            self._manage_opening_reentry(now)
+            return
+        broker_flat = self._consume_broker_stop_fill()
+        if broker_flat and self._latest_tick is not None and self._reference is not None:
+            if round(self._latest_tick.price * 100) <= self._reference:
+                self._wait_for_reference = False
+                self._stop_reentry = None
+        if self._exit_reason is None and self._broker_stop_enabled and self.ctx.broker_stop_triggered:
+            self._exit_reason = "1-point stop"
         if self._exit_reason is not None:
+            if self._broker_stop_enabled and await self._submit_opening_reentry(now):
+                return
             await self._finish_exit(now, self._latest_tick)
+        else:
+            self._arm_broker_stop(now)
 
 
 class NiftyPreopenOptionReference(NiftyOpenReferenceFutures):
     """Opening Reference on a single option bound by the shared 09:14 selector."""
 
     name = "nifty_preopen_option_reference"
+    reference_shift_points = 30
     description = "Trade this option's own 09:15 premium after the 09:14 NIFTY strike selection."
     required_execution_broker = "fyers"
     allow_recovery_with_invalid_size = True
@@ -321,6 +552,7 @@ class NiftyPreopenOptionReference(NiftyOpenReferenceFutures):
         saved_reference = state.get("opening_reference")
         if self._day == self._selection_day and type(saved_reference) is int and saved_reference > 0:
             self._reference = saved_reference
+            self._day_open = state.get("day_open", saved_reference)
             # After a restart, require a reference touch before risking another entry if a
             # previous order may have consumed this breakout. A checkpoint for the same order
             # count can supply the reclaim level of a stop whose position is already closed.
@@ -340,6 +572,7 @@ class NiftyPreopenOptionReference(NiftyOpenReferenceFutures):
         await super().on_tick(tick)
         if (self._reference, self._stop_reentry) != previous and self._day == self._selection_day:
             self.ctx.checkpoint_in_background(self.ctx.strategy_state | {
+                "day_open": self._day_open,
                 "opening_reference": self._reference,
                 "stop_reentry": self._stop_reentry,
                 "stop_reentry_order_count": self.ctx.orders_today if self._stop_reentry is not None else None,
@@ -353,9 +586,10 @@ class NiftyPreopenOptionReference(NiftyOpenReferenceFutures):
             self._reported_missed = True
             self.ctx.checkpoint_in_background(self.ctx.strategy_state | {"opening_reference": None})
 
-    async def _enter(self, now: datetime, tick: Tick, *, after_flat: bool = False) -> None:
+    async def _enter(self, now: datetime, tick: Tick, *, after_flat: bool = False,
+                     reentry_exit_order_id: str | None = None) -> None:
         if now.date() == self._selection_day and self.ctx.auto_option_entry_enabled:
-            await super()._enter(now, tick, after_flat=after_flat)
+            await super()._enter(now, tick, after_flat=after_flat, reentry_exit_order_id=reentry_exit_order_id)
 
     def opening_status(self, now: datetime) -> str:
         now = now.astimezone(IST)

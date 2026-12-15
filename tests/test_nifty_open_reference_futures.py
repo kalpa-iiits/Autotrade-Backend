@@ -1,7 +1,7 @@
 import asyncio
 from datetime import datetime, time, timedelta
 from time import monotonic_ns
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -11,6 +11,7 @@ from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Produc
 from app.strategies import runner as runner_module
 from app.strategies.base import Tick
 from app.strategies.builtin import nifty_open_reference_futures as opening
+from app.strategies.builtin.nifty_open_reference_futures_tp50 import NiftyPreopenOptionReferenceTP50
 from app.strategies.deployment import Deployment
 from tests.conftest import run, runtime
 from tests.test_strategies import AUTH, by_key, deploy, start_strategy
@@ -80,6 +81,71 @@ def strategy(monkeypatch, ctx, start=None):
     return opening.NiftyOpenReferenceFutures(opening.NiftyOpenReferenceFutures.Params(), ctx)
 
 
+@pytest.mark.parametrize(("strategy_type", "shift"), [
+    (NiftyPreopenOptionReferenceTP50, 20),
+    (opening.NiftyPreopenOptionReference, 30),
+])
+@pytest.mark.parametrize(("side", "gap"), [("CE", 0), ("PE", 1.25)])
+def test_option_reference_shifts_once_and_stays_independent_after_restart(
+    monkeypatch, strategy_type, shift, side, gap,
+):
+    now = [DAY.replace(hour=9, minute=14)]
+    monkeypatch.setattr(opening, "utcnow", lambda: now[0])
+    monkeypatch.setattr(opening, "monotonic_ns", lambda: 1_000_000_000)
+
+    def leg(kind):
+        ctx = Context()
+        ctx.symbol = f"NSE:NIFTY26DEC24500{kind}"
+        ctx.strategy_state = {"selection_day": DAY.date().isoformat(), "contract": ctx.symbol}
+        ctx.orders_today = 0
+        ctx.auto_option_entry_enabled = True
+        ctx.buy = AsyncMock()
+        ctx.checkpoint_in_background = lambda state: setattr(ctx, "strategy_state", state)
+        return ctx
+
+    async def publish(rule, price, received_ns=1_000_000_000):
+        now[0] += timedelta(milliseconds=50)
+        await rule.on_tick(Tick(rule.ctx.symbol, price, now[0], received_ns, int(now[0].timestamp())))
+
+    async def run():
+        selected, other = leg(side), leg("PE" if side == "CE" else "CE")
+        active = strategy_type(strategy_type.Params(), selected)
+        unchanged = strategy_type(strategy_type.Params(), other)
+        await active.on_start()
+        await unchanged.on_start()
+        now[0] = DAY.replace(hour=9, minute=15)
+        await publish(active, 200)
+        await publish(unchanged, 200)
+        # An existing checkpoint from before this feature held only the opening reference.
+        del selected.strategy_state["day_open"]
+        active = strategy_type(strategy_type.Params(), selected)
+        await active.on_start()
+
+        trigger = 200 - shift
+        await publish(active, trigger + 0.05)
+        await publish(active, trigger - 1, received_ns=749_000_000)
+        assert selected.strategy_state["opening_reference"] == 20_000
+
+        new_reference = trigger - gap
+        await publish(active, new_reference)
+        assert selected.strategy_state["day_open"] == 20_000
+        assert selected.strategy_state["opening_reference"] == round(new_reference * 100)
+        assert other.strategy_state["opening_reference"] == 20_000
+        selected.buy.assert_not_awaited()
+
+        restarted = strategy_type(strategy_type.Params(), selected)
+        await restarted.on_start()
+        await publish(restarted, new_reference - shift)
+        assert selected.strategy_state["opening_reference"] == round(new_reference * 100)
+        await publish(restarted, new_reference + 0.45)
+        selected.buy.assert_not_awaited()
+        await publish(restarted, new_reference + 0.50)
+        selected.buy.assert_awaited_once()
+        other.buy.assert_not_awaited()
+
+    asyncio.run(run())
+
+
 def test_actual_fill_stop_closes_long_with_no_short_entry(monkeypatch):
     ctx = Context()
     rule = strategy(monkeypatch, ctx)
@@ -100,6 +166,132 @@ def test_actual_fill_stop_closes_long_with_no_short_entry(monkeypatch):
         assert ctx.orders[-1] == ("entry", 65)
 
     asyncio.run(run())
+
+
+def test_broker_stop_replacement_uses_remaining_quantity_after_a_cancel_race(monkeypatch):
+    ctx = Context()
+    ctx.symbol = "NSE:NIFTY26DEC24500PE"
+    ctx.broker_stop_enabled = True
+    ctx.broker_stop_pending = True
+    ctx.broker_stop_triggered = True
+    ctx.broker_stop_action_pending = False
+    ctx.order_pending = True
+    ctx.position = 195
+    ctx.fill = (150.0, 0)
+    ctx.take_broker_stop_fill = lambda: None
+    ctx.close_position = AsyncMock()
+    local = DAY.replace(hour=9, minute=16)
+    rule = strategy(monkeypatch, ctx)
+
+    async def release(reason, *, bid_below_limit):
+        assert reason == "1-point stop" and bid_below_limit
+        ctx.position = 130  # One lot filled while the FYERS cancellation was in flight.
+        ctx.broker_stop_pending = ctx.order_pending = False
+        return True
+
+    ctx.release_broker_stop = AsyncMock(side_effect=release)
+    actions = []
+
+    def start_action(action, *args, **kwargs):
+        ctx.broker_stop_action_pending = True
+
+        async def complete():
+            try:
+                await action(*args, **kwargs)
+            finally:
+                ctx.broker_stop_action_pending = False
+
+        actions.append(asyncio.create_task(complete()))
+
+    ctx.start_broker_stop_action = start_action
+
+    async def run():
+        await rule.on_start()
+        await rule.on_tick(Tick(ctx.symbol, 143.0, local, traded_epoch=int(local.timestamp())))
+        ctx.close_position.assert_not_awaited()
+        await actions[0]
+        await rule.on_clock(local)
+        await actions[1]
+
+    asyncio.run(run())
+    ctx.close_position.assert_awaited_once_with(
+        ctx.symbol, 130, "1-point stop", product=Product.DELIVERY, buffered=True,
+    )
+
+
+@pytest.mark.parametrize("elapsed_ms", [50, 251])
+def test_broker_stop_rechecks_fresh_reclaim_after_protection_action_completes(monkeypatch, elapsed_ms):
+    ctx = Context()
+    ctx.symbol = "NSE:NIFTY26DEC24500PE"
+    ctx.broker_stop_enabled = True
+    ctx.broker_stop_pending = True
+    ctx.broker_stop_triggered = False
+    ctx.broker_stop_action_pending = False
+    ctx.order_pending = True
+    ctx.position = 0
+    ctx.fill = (150.0, 0)
+    ctx.take_broker_stop_fill = Mock(return_value=None)
+    ctx.capture_reentry_trigger = Mock()
+    ctx.use_reentry_trigger = Mock(return_value=True)
+    ctx.buy = AsyncMock()
+    clock_ns = [1_000_000_000]
+    monkeypatch.setattr(opening, "monotonic_ns", lambda: clock_ns[0])
+    rule = strategy(monkeypatch, ctx)
+
+    async def run():
+        await rule.on_start()
+        local = DAY.replace(hour=9, minute=15)
+        await rule.on_tick(Tick(ctx.symbol, 145.0, local, clock_ns[0], int(local.timestamp())))
+        ctx.position = 65
+        ctx.broker_stop_action_pending = True
+        stopped = local + timedelta(seconds=1)
+        await rule.on_tick(Tick(ctx.symbol, 149.0, stopped, clock_ns[0], int(stopped.timestamp())))
+        reclaimed = local + timedelta(seconds=2)
+        reclaim_tick = Tick(ctx.symbol, 151.0, reclaimed, clock_ns[0], int(reclaimed.timestamp()))
+        await rule.on_tick(reclaim_tick)
+        ctx.capture_reentry_trigger.assert_called_once_with(reclaim_tick)
+        ctx.buy.assert_not_awaited()
+        ctx.broker_stop_pending = ctx.order_pending = False
+        ctx.position = 0
+        ctx.broker_stop_action_pending = False
+        clock_ns[0] += elapsed_ms * 1_000_000
+        await rule.on_clock(reclaimed + timedelta(milliseconds=elapsed_ms))
+
+    asyncio.run(run())
+    if elapsed_ms < 250:
+        ctx.buy.assert_awaited_once()
+        assert ctx.buy.await_args.kwargs["option_entry_limits"].dispatch_before_ns == 1_250_000_000
+    else:
+        ctx.buy.assert_not_awaited()
+
+
+def test_reentry_trace_preserves_pre_flat_detection_time(monkeypatch):
+    cfg = runner_module.StrategyInstance(id=1, account_id=1, symbol=Context.symbol)
+    inst = runner_module.RunningInstance(cfg)
+    ctx = runner_module.StrategyContext(None, inst)
+    inst.position = 65
+    exit_trace = runner_module.ExecutionTrace(900_000_000, {"phase": "exit"})
+    inst.execution_trace = exit_trace
+    received = DAY.replace(hour=9, minute=16)
+    reclaim = Tick(cfg.symbol, 151.0, received, 1_000_000_000)
+    monkeypatch.setattr(runner_module, "monotonic_ns", lambda: 1_001_000_000)
+
+    ctx.capture_reentry_trigger(reclaim)
+    assert inst.execution_trace is exit_trace
+    inst.position = 0
+    monkeypatch.setattr(runner_module, "monotonic_ns", lambda: 1_150_000_000)
+    assert ctx.use_reentry_trigger(reclaim)
+    assert inst.execution_trace.values["tick_to_trigger_detected_ms"] == 1.0
+    assert inst.execution_trace.decision_ns == 1_001_000_000
+    assert inst.execution_trace.values["reentry_trigger_target_met"] is True
+    assert inst.reentry_triggers_measured == 1
+    assert inst.reentry_triggers_at_or_over_2ms == 0
+
+    exactly_at_target = Tick(cfg.symbol, 151.0, received, 1_148_000_000)
+    ctx.capture_reentry_trigger(exactly_at_target)
+    assert ctx.use_reentry_trigger(exactly_at_target)
+    assert inst.execution_trace.values["reentry_trigger_target_met"] is False
+    assert inst.reentry_triggers_at_or_over_2ms == 1
 
 
 def test_target_rearms_only_at_reference_and_cutoff_keeps_position(monkeypatch):
