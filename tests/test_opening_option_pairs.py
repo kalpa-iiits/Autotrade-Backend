@@ -13,7 +13,7 @@ from app.core import broker_service, db
 from app.orders.schemas import OrderStatus, OrderType, Side
 from app.strategies import runner as runner_module
 from app.strategies.builtin import nifty_open_reference_futures as opening
-from app.strategies.models import StrategyInstance
+from app.strategies.models import StrategyInstance, StrategySignal
 from app.strategies.opening_option_pairs import (
     LEG_KEYS, NIFTY_SPOT, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, RELEASE_AT, select_pair,
 )
@@ -61,6 +61,125 @@ def test_target_variants_share_preopen_snapshot_but_keep_separate_settings(clien
         legs = {leg["opening_option"]["side"]: leg for leg in instances}
         assert legs["CE"]["fixed_quantity"] == ce_units
         assert (legs["CE"]["symbol"], legs["PE"]["symbol"]) == (call.symbol, put.symbol)
+
+
+@pytest.mark.parametrize("side", ["CE", "PE"])
+def test_target_variants_execute_independently_on_the_same_contract(client, monkeypatch, side):
+    runner = client.app.state.strategy_runner
+    service = runtime(client).service
+    broker = service.broker
+    now = [PREOPEN]
+    for module in (db, opening, runner_module, broker_service):
+        monkeypatch.setattr(module, "utcnow", lambda: now[0])
+    monkeypatch.setattr(service, "name", "fyers")
+    monkeypatch.setattr(service._orders_limit, "acquire", AsyncMock())
+    call, put = option(24_200, "CE"), option(24_500, "PE")
+    contract = call if side == "CE" else put
+    monkeypatch.setattr(broker, "get_option_contracts", AsyncMock(return_value=[call, put]))
+    monkeypatch.setattr(broker, "get_lot_size", AsyncMock(return_value=65))
+    monkeypatch.setattr(broker, "get_tick_size", AsyncMock(return_value=0.05))
+    monkeypatch.setattr(broker, "stream_index_snapshot", Mock(return_value=(24_342, int(PREOPEN.timestamp()))))
+
+    async def depth(symbol, **kwargs):
+        price = broker.prices.get(symbol)
+        return Depth(bid=price - 0.05, ask=price, source="stream", age_ms=0) if price else None
+
+    monkeypatch.setattr(broker, "get_stream_depth", depth)
+    first = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {side: 65}, OPEN_REFERENCE_KEY)
+    second = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {side: 130}, OPEN_REFERENCE_TP50_KEY)
+    run(client, runner.opening_options.prepare, now[0])
+    tp100, tp50 = [next(runner.running[row.id] for row in group if runner.running[row.id].symbol == contract.symbol)
+                   for group in (first, second)]
+
+    async def tick(price):
+        broker.prices[contract.symbol] = price
+        await runner.on_tick(ACCOUNT, contract.symbol, price, at=now[0], received_ns=monotonic_ns(),
+                             traded_epoch=int(now[0].timestamp()))
+
+    async def until(predicate):
+        async with asyncio.timeout(2):
+            while not predicate():
+                await asyncio.sleep(0.001)
+
+    async def exercise():
+        nonlocal tp100
+        now[0] += timedelta(minutes=1)
+        await tick(120)
+        await runner.drain()
+
+        entry_started, release_entry = asyncio.Event(), asyncio.Event()
+        real_place = broker.place_order
+
+        async def delay_tp100_entry(request):
+            if request.side == Side.BUY and request.quantity == 65:
+                entry_started.set()
+                await release_entry.wait()
+            return await real_place(request)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(broker, "place_order", delay_tp100_entry)
+            now[0] += timedelta(seconds=1)
+            await tick(120.50)
+            try:
+                await asyncio.wait_for(entry_started.wait(), 1)
+                await until(lambda: tp50.position == 130)
+                assert tp100.position == 0
+                now[0] += timedelta(milliseconds=250)
+                await tick(120.60)
+                await until(lambda: tp50.broker_stop_limits and tp50.broker_stop_action is None)
+                broker.prices[contract.symbol] = 120.50
+            finally:
+                release_entry.set()
+            await until(lambda: tp100.position == 65)
+
+        now[0] += timedelta(milliseconds=250)
+        await tick(120.70)
+        await until(lambda: tp100.broker_stop_limits and tp100.broker_stop_action is None)
+        stop100, = tp100.broker_stop_limits
+        stop50, = tp50.broker_stop_limits
+        assert stop100 != stop50
+        assert broker.orders[stop100].quantity == 65
+        assert broker.orders[stop50].quantity == 130
+        await runner.drain()
+        async with db.session() as session:
+            owners = (await session.execute(select(StrategySignal.order_id, StrategySignal.instance_id)
+                                            .where(StrategySignal.order_id.in_([stop100, stop50])))).all()
+        assert dict(owners) == {stop100: tp100.id, stop50: tp50.id}
+
+        await runner.stop(tp100.id)
+        await runner.start(tp100.id)
+        tp100 = runner.running[tp100.id]
+        assert tp100.position == 65 and set(tp100.broker_stop_limits) == {stop100}
+        assert tp50.position == 130 and set(tp50.broker_stop_limits) == {stop50}
+
+        now[0] += timedelta(seconds=1)
+        await tick(171)
+        await until(lambda: tp50.position == 0)
+        assert tp100.position == 65
+        assert broker.orders[stop50].status == OrderStatus.CANCELLED
+        assert broker.orders[stop100].status == OrderStatus.OPEN
+
+        now[0] += timedelta(seconds=1)
+        await tick(120)
+        await runner.drain()
+        now[0] += timedelta(milliseconds=250)
+        await tick(120.55)
+        await until(lambda: tp50.position == 130)
+        now[0] += timedelta(milliseconds=250)
+        await tick(120.65)
+        await until(lambda: tp50.broker_stop_limits and tp50.broker_stop_action is None)
+        next_stop50, = tp50.broker_stop_limits
+        assert next_stop50 != stop50
+        assert broker.orders[stop100].status == OrderStatus.OPEN
+
+        now[0] += timedelta(seconds=1)
+        await tick(119)
+        await broker._match_limit_orders()
+        await until(lambda: tp100.position == tp50.position == 0)
+        assert broker.orders[stop100].status == OrderStatus.FILLED
+        assert broker.orders[next_stop50].status == OrderStatus.FILLED
+
+    run(client, exercise)
 
 
 @pytest.mark.parametrize(("deployment_key", "target"), [(None, 100), (OPEN_REFERENCE_TP50_KEY, 50)])

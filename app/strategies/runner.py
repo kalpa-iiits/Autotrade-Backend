@@ -27,8 +27,8 @@ through the same queue, so timed rules run even when no ticks arrive.
 import asyncio
 import logging
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, KeysView, Set
-from contextlib import AsyncExitStack
+from collections.abc import AsyncIterator, Awaitable, Callable, KeysView, Set
+from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -1130,10 +1130,11 @@ class StrategyRunner:
         }
         if legacy := settings.opening_close_recovery:
             self._opening_close_recoveries[legacy.instance_id] = legacy
-        # Two strategies on one account/symbol must not snapshot the same durable position
-        # baseline and dispatch conflicting unknown intents concurrently.
+        # Recovery and unrelated strategies take exclusive submission access per account/symbol.
         self._symbol_submission_locks: dict[tuple[int, str], asyncio.Lock] = {}
+        self._opening_submissions: dict[tuple[int, str], set[asyncio.Future[None]]] = {}
         self._order_symbols: dict[tuple[int, str], str] = {}
+        self._preloaded_opening_orders: set[tuple[int, str]] = set()
         self._recovery_submission_symbols: set[tuple[int, str]] = set()
         self._active_recovery_symbols: set[tuple[int, str]] = set()
         self._active_recovery_locks: list[asyncio.Lock] = []
@@ -1164,9 +1165,8 @@ class StrategyRunner:
         self._signal_record_tasks: set[asyncio.Task] = set()
         self._intent_persistence_by_signal: dict[int, asyncio.Future[None]] = {}
         self._durability_by_signal: dict[int, asyncio.Future[None]] = {}
-        # Baseline snapshots for the same account/symbol must follow submission order even
-        # though every broker request dispatches immediately. The tail resolves only after the
-        # previous signal row is linked to its broker order/fills.
+        # Serialized strategies take baselines in submission order. Opening option legs
+        # instead rebase across all unlinked intents so peer orders can remain open.
         self._intent_persistence_tails: dict[
             tuple[int, str], asyncio.Future[None]
         ] = {}
@@ -1657,6 +1657,8 @@ class StrategyRunner:
                     StrategyInstance.id,
                     StrategyInstance.status,
                     StrategyInstance.last_error,
+                    StrategyInstance.deployment_key,
+                    StrategyInstance.symbol,
                     StrategySignal.order_id,
                     StrategySignal.symbol,
                 )
@@ -1668,13 +1670,15 @@ class StrategyRunner:
                 )
                 .where(~OrderRecord.status.in_(terminal_values))
             )).all()
-        for account_id, instance_id, status, error, order_id, symbol in rows:
+        for account_id, instance_id, status, error, deployment, primary_symbol, order_id, symbol in rows:
             if status == "running" or (
                 status == "error" and (error or "").endswith(RETRY_NOTE)
             ):
                 key = (account_id, order_id)
                 self._order_owner[key] = instance_id
                 self._order_symbols[key] = symbol
+                if deployment in SIDES and symbol == primary_symbol:
+                    self._preloaded_opening_orders.add(key)
 
     async def _recover_stopped_unknown_submissions(self) -> None:
         try:
@@ -1923,6 +1927,7 @@ class StrategyRunner:
             lock = self._symbol_submission_locks.setdefault(key, asyncio.Lock())
             await lock.acquire()
             self._active_recovery_locks.append(lock)
+            await self._drain_opening_submissions(key)
 
         # Now no same-symbol strategy request can cross this recovery snapshot. A request that
         # was already inside its lock has completed before acquisition, so its open order is
@@ -3012,7 +3017,9 @@ class StrategyRunner:
                 await runtime.ledger.prepare_fast_flat_reversal()
         self.running[instance_id] = inst
         for order_id in inst.pending_order_ids:
-            self._order_instances[(config.account_id, order_id)] = inst
+            key = (config.account_id, order_id)
+            self._order_instances[key] = inst
+            self._preloaded_opening_orders.discard(key)
         inst.worker = asyncio.create_task(self._work(inst))
         inst.clock = asyncio.create_task(self._clock(inst))
         # A broker callback can arrive while on_start() is cancelling a recovered entry, before
@@ -3067,9 +3074,7 @@ class StrategyRunner:
                 raise
             async with AsyncExitStack() as locks:
                 for symbol in sorted(mismatch.quantities):
-                    await locks.enter_async_context(self._symbol_submission_locks.setdefault(
-                        (config.account_id, symbol), asyncio.Lock(),
-                    ))
+                    await locks.enter_async_context(self._submission_scope((config.account_id, symbol)))
                 external_longs = await self._reconcile_broker_state(
                     config, service, exit_recovery_symbols=mismatch.quantities.keys(),
                 )
@@ -3363,6 +3368,7 @@ class StrategyRunner:
         self.running.clear()
         self._order_instances.clear()
         self._order_symbols.clear()
+        self._preloaded_opening_orders.clear()
         self._order_closing.clear()
         self._stop_fill_baseline.clear()
         self._containment_tasks.clear()
@@ -3811,6 +3817,7 @@ class StrategyRunner:
                 # _load_position will then observe the same terminal ledger state.
                 self._order_symbols.pop(key, None)
                 self._order_closing.pop(key, None)
+                self._preloaded_opening_orders.discard(key)
         if late_unknown is not None:
             inst, pending, submission_key = late_unknown
             self._finalize_unknown_submission(inst, pending, order)
@@ -4270,6 +4277,36 @@ class StrategyRunner:
 
     # ---------- trade requests ----------
 
+    @staticmethod
+    def _opening_leg(inst: RunningInstance | None, symbol: str) -> bool:
+        return inst is not None and inst.symbol == symbol and inst.config.deployment_key in SIDES
+
+    async def _drain_opening_submissions(self, key: tuple[int, str]) -> None:
+        if active := self._opening_submissions.get(key):
+            await asyncio.wait(tuple(active))
+
+    @asynccontextmanager
+    async def _submission_scope(
+        self, key: tuple[int, str], *, opening: bool = False,
+    ) -> AsyncIterator[None]:
+        """Opening legs share admission. Recovery and other strategies take it exclusively."""
+        lock = self._symbol_submission_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            if not opening:
+                await self._drain_opening_submissions(key)
+                yield
+                return
+            done = asyncio.get_running_loop().create_future()
+            active = self._opening_submissions.setdefault(key, set())
+            active.add(done)
+        try:
+            yield
+        finally:
+            active.remove(done)
+            if not active:
+                self._opening_submissions.pop(key, None)
+            done.set_result(None)
+
     def _pending_orders_for(self, inst: RunningInstance, symbol: str) -> set[str]:
         return {
             order_id for order_id in inst.pending_order_ids
@@ -4308,6 +4345,7 @@ class StrategyRunner:
     ) -> str | None:
         """The reason a trade is blocked, or None if it may go ahead."""
         trade_during_reconciliation = inst.strategy is not None and inst.strategy.trade_during_reconciliation
+        opening = self._opening_leg(inst, symbol) and not force_closing
         if inst.reconciliation_error and not trade_during_reconciliation:
             return "Broker reconciliation is pending; strategy orders are paused"
         cfg = inst.config
@@ -4360,9 +4398,17 @@ class StrategyRunner:
             return f"Stopped-order recovery owns {symbol} on this account"
         if (inst.account_id, symbol) in self._manual_reconciliation_symbols:
             return f"Manual reconciliation is required for {symbol} on this account"
+
+        def is_peer_opening_order(key: tuple[int, str]) -> bool:
+            return opening and self._order_owner.get(key) != inst.id and (
+                key in self._preloaded_opening_orders
+                or self._opening_leg(self._order_instances.get(key), symbol)
+            )
+
         if any(
             account_id == inst.account_id and open_symbol == symbol
             and order_id != reentry_exit_order_id
+            and not is_peer_opening_order((account_id, order_id))
             for (account_id, order_id), open_symbol in self._order_symbols.items()
         ):
             return f"Another {symbol} strategy order on this account is still open"
@@ -4389,19 +4435,29 @@ class StrategyRunner:
             return None  # persistence/risk limits must never stop a protective exit
         durability_key = (inst.account_id, symbol)
         unbound = self._unbound_submission_ids.get(durability_key, {})
+
+        def allowed_owner(owner: RunningInstance | None) -> bool:
+            return (trade_during_reconciliation and owner is inst
+                    or opening and self._opening_leg(owner, symbol))
+
         durable_unknown = durability_key in self._durable_unknown_symbols
         if durable_unknown and trade_during_reconciliation:
-            # A still-pending DB intent can already have an exact terminal broker update.
+            # A still-pending DB intent can already have an exact in-memory owner.
             client_ids = self._durable_unknown_client_ids.get(durability_key)
-            if client_ids and all(unbound.get(client_id) is inst for client_id in client_ids):
+            if client_ids and all(allowed_owner(unbound.get(client_id)) for client_id in client_ids):
                 durable_unknown = False
         if (
             durable_unknown
-            or any(not trade_during_reconciliation or owner is not inst for owner in unbound.values())
+            or any(not allowed_owner(owner) for owner in unbound.values())
             or any(
                 account_id == inst.account_id
                 and pending.symbol == symbol
                 and pending.submission_unknown
+                and not (
+                    opening and pending.instance is not inst
+                    and self.running.get(pending.instance_id) is pending.instance
+                    and self._opening_leg(pending.instance, symbol)
+                )
                 for (account_id, _), pending in self._pending_submissions.items()
             )
         ):
@@ -4440,10 +4496,9 @@ class StrategyRunner:
         if quantity <= 0:
             return None
         symbol = symbol or inst.symbol
-        submission_lock = self._symbol_submission_locks.setdefault(
-            (inst.account_id, symbol), asyncio.Lock(),
-        )
-        async with submission_lock:
+        async with self._submission_scope(
+            (inst.account_id, symbol), opening=self._opening_leg(inst, symbol) and not force_closing,
+        ):
             async with inst.lock:
                 inst.execution_revision += 1
                 preselected = symbol in inst.preselected_option_symbols
@@ -4507,13 +4562,17 @@ class StrategyRunner:
                     # Broker handling and the strategy worker must not wait for PostgreSQL after
                     # a latency-first send. Serialize the final row behind its intent insert in a
                     # background retry task instead.
-                    self._schedule_signal_record(
+                    record = self._schedule_signal_record(
                         signal,
                         inst.account_id,
                         intent_persisted,
                         durability_complete,
                         (inst.account_id, signal.symbol),
                     )
+                    if broker_stop is not None or reentry_exit_order_id is not None:
+                        # These flows already persist before dispatch. Preserve their restart
+                        # boundary by binding the acknowledgement before the action completes.
+                        await asyncio.shield(record)
                 elif inst.strategy is not None and inst.strategy.trade_during_reconciliation:
                     # A reversal can be rejected before dispatch. Record that decision in the
                     # background so the strategy can immediately send its protective close.
@@ -4982,7 +5041,7 @@ class StrategyRunner:
         signal: StrategySignal,
         prepared_key: tuple[int, str],
     ) -> None:
-        """Remove a dispatch-first reservation proven not to have reached the broker."""
+        """Remove a submission reservation proven not to have reached the broker."""
         intent = self._intent_persistence_by_signal.pop(id(signal), None)
         if intent is None:
             intent = pending.intent_persisted
@@ -5268,6 +5327,7 @@ class StrategyRunner:
                 return
 
         prepared_key: tuple[int, str] | None = None
+        opening = self._opening_leg(inst, signal.symbol) and not force_closing
         dispatch_first = bool(
             inst.strategy is not None
             and inst.strategy.low_latency_order_submission
@@ -5347,22 +5407,22 @@ class StrategyRunner:
                 self._pending_submissions[prepared_key] = pending
                 self._pending_submissions.move_to_end(prepared_key)
                 pending.durability_key = (inst.account_id, prepared.symbol)
-                pending.prior_durability = self._intent_persistence_tails.get(
-                    pending.durability_key
-                )
-                if dispatch_first:
+                if not opening:
+                    pending.prior_durability = self._intent_persistence_tails.get(
+                        pending.durability_key,
+                    )
+                if dispatch_first or opening:
                     pending.intent_persisted = (
                         asyncio.get_running_loop().create_future()
                     )
                     pending.durability_complete = (
                         asyncio.get_running_loop().create_future()
                     )
-                    self._intent_persistence_tails[pending.durability_key] = (
-                        pending.durability_complete
-                    )
+                    if not opening:
+                        self._intent_persistence_tails[pending.durability_key] = pending.durability_complete
                     self._unbound_submission_ids.setdefault(
                         pending.durability_key, OrderedDict(),
-                    )[prepared.client_order_id] = None
+                    )[prepared.client_order_id] = inst if opening else None
                     self._intent_persistence_by_signal[id(signal)] = (
                         pending.intent_persisted
                     )
@@ -5419,6 +5479,8 @@ class StrategyRunner:
                                 ),
                             )
                         except asyncio.CancelledError:
+                            if opening and not dispatch_first:
+                                self._release_no_send_submission(inst, pending, signal, prepared_key)
                             if (
                                 pending.intent_persisted is not None
                                 and not pending.intent_persisted.done()
@@ -5429,6 +5491,8 @@ class StrategyRunner:
                             if not dispatch_first:
                                 # Durability-first strategies have not dispatched yet, so failure
                                 # is a definite no-send and the reservation can be released.
+                                if opening:
+                                    self._release_no_send_submission(inst, pending, signal, prepared_key)
                                 self._pending_submissions.pop(prepared_key, None)
                                 if inst.recoverable_strategy_state is prepared_recovery:
                                     inst.recoverable_strategy_state = None
@@ -5914,9 +5978,9 @@ class StrategyRunner:
     ) -> None:
         """Insert an immutable blocked intent without mutating the live signal outcome.
 
-        A latency-first write can race its fill and later same-symbol orders. Its account baseline
-        is reconstructed by subtracting every not-yet-linked submission fill from the same database
-        snapshot. This retains containment proof without putting PostgreSQL ahead of dispatch.
+        A write can race its own fill and other orders on the same symbol. Use one snapshot for
+        the account position and strategy fill marker, subtracting only pending fills that the
+        marker does not already include.
         """
         intent_timings = dict(signal.timings or {})
         if trace is not None:
@@ -6009,15 +6073,19 @@ class StrategyRunner:
                     )
                     .scalar_subquery()
                 )
+                linked = select(StrategySignal.id).join(
+                    StrategyInstance, StrategyInstance.id == StrategySignal.instance_id,
+                ).where(
+                    StrategyInstance.account_id == account_id,
+                    StrategySignal.order_id == Fill.order_id,
+                ).correlate(Fill).exists()
+                rebase = after_dispatch or bool(unbound_client_order_ids)
                 while True:
                     # A later same-symbol order can dispatch while the query yields. Repeat if
                     # the unlinked set changed, so every fill visible to the account-position
                     # snapshot is either subtracted here or already linked in the fill marker.
-                    snapshot_ids = (
-                        tuple(self._unbound_submission_ids.get(
-                            (account_id, signal.symbol), {}
-                        )) or unbound_client_order_ids or (client_order_id,)
-                    )
+                    active_ids = tuple(self._unbound_submission_ids.get((account_id, signal.symbol), {}))
+                    snapshot_ids = active_ids or unbound_client_order_ids or (client_order_id,)
                     this_submission_fills = (
                         select(func.coalesce(func.sum(case(
                             (Fill.side == Side.BUY.value, Fill.quantity),
@@ -6033,22 +6101,23 @@ class StrategyRunner:
                             Fill.account_id == account_id,
                             Fill.symbol == signal.symbol,
                             OrderRecord.client_order_id.in_(snapshot_ids),
+                            ~linked,
                         )
                         .scalar_subquery()
-                        if after_dispatch else literal(0)
+                        if rebase else literal(0)
                     )
                     baseline, fill_marker, submission_fills = (await s.execute(select(
                         func.coalesce(signed_position, 0),
                         signed_strategy_fills,
                         this_submission_fills,
                     ))).one()
-                    if not after_dispatch or snapshot_ids == tuple(
+                    if not rebase or active_ids == tuple(
                         self._unbound_submission_ids.get(
                             (account_id, signal.symbol), {}
                         )
                     ):
                         break
-                if after_dispatch:
+                if rebase:
                     baseline = int(baseline) - int(submission_fills)
                 intent_timings["submission_account_position_before"] = int(baseline)
                 intent_timings[
@@ -6389,7 +6458,7 @@ class StrategyRunner:
         intent_persisted: asyncio.Future[None] | None,
         durability_complete: asyncio.Future[None] | None,
         durability_key: tuple[int, str],
-    ) -> None:
+    ) -> asyncio.Task[None]:
         """Record a decision without blocking its strategy worker."""
 
         async def persist() -> None:
@@ -6482,6 +6551,7 @@ class StrategyRunner:
                     )
 
         task.add_done_callback(finished)
+        return task
 
     async def _record(self, signal: StrategySignal, account_id: int) -> None:
         pre_persisted = signal.id is not None
@@ -6678,6 +6748,10 @@ class StrategyRunner:
             .correlate(OrderRecord)
             .scalar_subquery()
         )
+        # An opening entry can reach the broker before its database row is inserted.
+        # Rebuild positions in submission order even if a later stop or buy persisted first.
+        order_by = ((StrategySignal.at, StrategySignal.id) if config.deployment_key in SIDES
+                    else (StrategySignal.id,))
         async with db.session() as s:
             rows = (await s.execute(
                 select(OrderRecord.id, OrderRecord.symbol, OrderRecord.side, OrderRecord.filled_quantity,
@@ -6685,7 +6759,7 @@ class StrategyRunner:
                 .join(StrategySignal, (StrategySignal.order_id == OrderRecord.id)
                       & (OrderRecord.account_id == config.account_id))
                 .where(StrategySignal.instance_id == config.id, StrategySignal.outcome == "placed")
-                .order_by(StrategySignal.id)
+                .order_by(*order_by)
             )).all()
         position, positions, filled, pending = 0, {}, {}, set()
         auxiliary_entry_order_ids: dict[str, list[str]] = {}
@@ -6798,7 +6872,7 @@ class StrategyRunner:
                     OrderRecord.side == Side.BUY.value, StrategySignal.instance_id == inst.id,
                     StrategySignal.outcome == "placed",
                     or_(OrderRecord.filled_quantity > 0, OrderRecord.id.in_(inst.pending_order_ids)),
-                ).order_by(StrategySignal.id.desc()).limit(1)
+                ).order_by(StrategySignal.at.desc(), StrategySignal.id.desc()).limit(1)
             )).first()
             if latest is None:
                 return
