@@ -185,6 +185,10 @@ class BrokerService:
             raise BrokerNotConnected(self.not_connected_reason)
         return self.broker
 
+    def _require_same_broker(self, broker: Broker) -> None:
+        if self.broker is not broker:
+            raise BrokerNotConnected("Broker connection changed before order dispatch")
+
     async def start(self, resync: bool = True) -> None:
         try:
             broker = await self._broker_factory()
@@ -477,6 +481,7 @@ class BrokerService:
             return [await self.place_order(request) for request in prepared]
         for _ in prepared:
             await self._orders_limit.acquire()
+        self._require_same_broker(broker)
         try:
             orders = await broker.place_orders(prepared)
         except OrderError:
@@ -528,6 +533,7 @@ class BrokerService:
             if dispatch_started is not None and not dispatch_started.done():
                 dispatch_started.set_result(False)
             raise OrderError("Order submission cutoff reached")
+        self._require_same_broker(broker)
         if dispatch_before_ns is not None or on_dispatch is not None:
             dispatched_ns = monotonic_ns()
             if dispatch_before_ns is not None and dispatched_ns >= dispatch_before_ns:
@@ -559,6 +565,7 @@ class BrokerService:
         """Every cancel goes through here (rate-limited like placements)."""
         broker = self.require()
         await self._orders_limit.acquire(priority=priority)
+        self._require_same_broker(broker)
         if on_dispatch is not None:
             on_dispatch()
         fyers = self._managed_fyers
@@ -573,6 +580,7 @@ class BrokerService:
         """Every modify goes through here (rate-limited like placements)."""
         broker = self.require()
         await self._orders_limit.acquire(priority=priority)
+        self._require_same_broker(broker)
         fyers = self._managed_fyers
         if fyers is not None and broker is fyers and not wait_for_order_record:
             return await fyers.modify_order(order_id, limit_price, wait_for_order_record=False)

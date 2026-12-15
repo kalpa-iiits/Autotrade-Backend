@@ -12,7 +12,7 @@ from sqlalchemy import select
 from app.brokers.base import Depth, OptionContract
 from app.core.config import settings
 from app.main import app
-from app.orders.schemas import Order, OrderStatus, OrderType, Position, Product, Side
+from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Position, Product, Side
 from app.strategies import deployments
 from app.strategies.base import Bar, BarBuilder, Strategy, Tick
 from app.strategies.builtin.nifty_previous_candle_reversal_atm_options import IST, NiftyPreviousCandleReversalATMOptions
@@ -3281,15 +3281,21 @@ def test_stopped_opening_sell_keeps_its_peer_free_to_exit(deploy, side):
         for owner in (first, second):
             owner.config.auto_armed = True
             buy = await runner.request(owner, Side.BUY, 1, "Entry", product=Product.DELIVERY)
-            assert buy.outcome == "placed" and owner.position == 1
+            assert buy.outcome == "placed", buy.message
+            assert owner.position == 1
             stop = await runner.request(
                 owner, Side.SELL, 1, BROKER_STOP_REASON, product=Product.DELIVERY,
                 broker_stop=(199, 190), reduce_only=True,
             )
             assert stop.outcome == "placed" and broker.orders[stop.order_id].status == OrderStatus.OPEN
             stops.append(stop)
+            await runner.drain()
 
         stopped_stop, live_stop = stops
+        intraday = await broker.place_order(PlaceOrder(
+            action="place_order", symbol=symbol, side=Side.BUY, quantity=1,
+            order_type=OrderType.LIMIT, limit_price=180, product=Product.INTRADAY,
+        ))
         await runner.stop(first.id)
         await runner._recover_stopped_unknown_submissions()
 
@@ -3306,6 +3312,7 @@ def test_stopped_opening_sell_keeps_its_peer_free_to_exit(deploy, side):
         assert close.outcome == "placed" and second.position == 0
         assert broker.orders[stopped_stop.order_id].status == OrderStatus.OPEN
         assert broker.orders[live_stop.order_id].status == OrderStatus.CANCELLED
+        assert broker.orders[intraday.id].status == OrderStatus.OPEN
 
         broker.prices[symbol] = 195
         await broker._match_limit_orders()

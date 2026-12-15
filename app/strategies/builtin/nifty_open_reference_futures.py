@@ -440,7 +440,7 @@ class NiftyOpenReferenceFutures(Strategy):
                          basis: float | None = None) -> bool:
         if not self._broker_stop_enabled or self.ctx.position <= 0:
             return False
-        if self.ctx.broker_stop_action_pending:
+        if self.ctx.broker_stop_action_pending or getattr(self.ctx, "opening_exit_replacement_blocked", False):
             return False
         if self._broker_stop_retry_at is not None and now < self._broker_stop_retry_at:
             return False

@@ -12,6 +12,7 @@ import pytest
 from app.brokers import MissingCredentials, OrderError, create_broker
 from app.brokers.base import Depth, immediate_order_listener
 from app.brokers.fyers import FyersBroker, parse_option_greeks
+from app.core.broker_service import BrokerNotConnected, BrokerService
 from app.core.config import Settings
 from app.core.ratelimit import RateLimiter
 from tests.conftest import AUTH, TOKEN
@@ -389,6 +390,90 @@ def test_native_async_place_waits_for_matching_socket_outcome():
     asyncio.run(run())
 
 
+def test_fyers_reconnect_rejects_two_queued_sends_without_marking_either_unknown():
+    async def run():
+        queued, release = asyncio.Event(), asyncio.Event()
+        preparing, persisted, dispatched, requests = [], [], [], []
+        waiting = 0
+
+        async def acquire(priority=False):
+            nonlocal waiting
+            waiting += 1
+            if waiting == 2:
+                queued.set()
+            await release.wait()
+
+        async def handler(request):
+            payload = json.loads(request.content)
+            requests.append(payload)
+            if len(requests) > 1:
+                raise httpx.ReadTimeout("HTTP acknowledgement lost after request was sent", request=request)
+            await new._apply_order_update({
+                "id": "new-order", "id_fyers": "new-action", "symbol": payload["symbol"],
+                "qty": payload["qty"], "side": payload["side"], "type": payload["type"],
+                "status": 6, "orderTag": payload["orderTag"], "limitPrice": payload["limitPrice"],
+            })
+            return httpx.Response(200, json={"s": "ok", "id_fyers": "new-action"})
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://api-t1.fyers.in/api/v3",
+        ) as http:
+            old, _ = make_async_broker(http)
+            new, _ = make_async_broker(http)
+            brokers = iter((old, new))
+
+            async def factory():
+                return next(brokers)
+
+            service = BrokerService(Settings(_env_file=None, resync_interval=0), factory, "fyers")
+            service._orders_limit.acquire = acquire
+            entry = PlaceOrder(action="place_order", symbol="NSE:SBIN-EQ", side=Side.BUY, quantity=10,
+                               order_type=OrderType.LIMIT, limit_price=800)
+            stop = PlaceOrder(action="place_order", symbol="NSE:SBIN-EQ", side=Side.SELL, quantity=10,
+                              order_type=OrderType.SL, limit_price=790, trigger_price=795)
+            await service.start(resync=False)
+            try:
+                def prepare(request):
+                    preparing.append(request)
+
+                    async def persist():
+                        persisted.append(request.client_order_id)
+
+                    return persist()
+
+                async def place(request):
+                    return await service.place_order(request, priority=request.side == Side.SELL,
+                                                     dispatch_first=True, on_prepared=prepare,
+                                                     on_dispatch=dispatched.append)
+
+                pending = [asyncio.create_task(place(request)) for request in (entry, stop)]
+                await asyncio.wait_for(queued.wait(), timeout=1)
+                await service.stop()
+                await service.start(resync=False)
+                release.set()
+                outcomes = await asyncio.gather(*pending, return_exceptions=True)
+                assert all(isinstance(error, BrokerNotConnected) for error in outcomes)
+                assert len(preparing) == 2 and len({req.client_order_id for req in preparing}) == 2
+                assert not service._unknown_outcome and not persisted and not dispatched and not requests
+
+                assert (await place(entry)).id == "new-order"
+                assert len(requests) == len(dispatched) == 1
+                assert requests[0]["orderTag"] == preparing[-1].client_order_id
+                assert persisted == [preparing[-1].client_order_id]
+                assert service.broker is new and not service._unknown_outcome
+
+                with pytest.raises(ConnectionError, match="acknowledgement lost"):
+                    await place(stop)
+                assert len(requests) == len(dispatched) == 2
+                assert service._unknown_outcome == {requests[1]["orderTag"]}
+                assert persisted[-1] == requests[1]["orderTag"]
+            finally:
+                release.set()
+                await service.stop()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("matching", [True, False])
 def test_native_async_placement_fallback_requires_exact_tag_and_order_shape(matching):
     async def run():
@@ -679,6 +764,39 @@ def test_native_async_cancel_uses_exact_terminal_orderbook_state_without_resendi
                 order = await broker.cancel_order("own")
                 assert (order.id, order.status, order.fyers_id) == ("own", expected, "placed")
                 assert broker._orders["own"].status == expected
+            assert methods == ["DELETE", "GET"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("already_filled", [True, False])
+def test_native_async_cancel_already_completed_refusal_requires_exact_terminal_proof(already_filled):
+    async def run():
+        methods = []
+        original = {"id": "own", "symbol": "NSE:SBIN-EQ", "qty": 10, "type": 1,
+                    "side": 1, "limitPrice": 800, "orderTag": "owntag"}
+
+        async def handler(request):
+            methods.append(request.method)
+            if request.method == "DELETE":
+                return httpx.Response(400, json={"s": "error", "message": "Order already completed"})
+            return httpx.Response(200, json={"s": "ok", "orderBook": [
+                original | {"id": "peer", "status": 2, "filledQty": 10, "tradedPrice": 800},
+                original | {"status": 2, "filledQty": 10, "tradedPrice": 800}
+                if already_filled else original | {"status": 6, "filledQty": 0},
+            ]})
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://api-t1.fyers.in/api/v3",
+        ) as http:
+            broker, _ = make_async_broker(http)
+            if already_filled:
+                order = await broker.cancel_order("own")
+                assert (order.id, order.status, order.filled_quantity) == ("own", OrderStatus.FILLED, 10)
+            else:
+                with pytest.raises(OrderError, match="already completed"):
+                    await broker.cancel_order("own")
+                assert "own" not in broker._orders
             assert methods == ["DELETE", "GET"]
 
     asyncio.run(run())
@@ -1281,6 +1399,102 @@ def test_ticks_subscriptions_and_account_data():
         positions = await broker.get_positions()
         assert [(p.symbol, p.quantity) for p in positions] == [("NSE:SBIN-EQ", 10)]
         assert (await broker.get_funds())["cash"] == 42000.0
+
+    asyncio.run(run())
+
+
+def test_failed_fyers_subscription_is_retried_by_a_concurrent_watcher():
+    async def run():
+        broker, _ = make_broker()
+        await broker.start()
+        started, release = threading.Event(), threading.Event()
+        calls = []
+        data_sock = FakeSocket.instances[0]
+
+        def subscribe(**kwargs):
+            calls.append(kwargs["symbols"])
+            if len(calls) == 1:
+                started.set()
+                assert release.wait(2)
+                raise OSError("conversion unavailable")
+
+        data_sock.subscribe = subscribe
+        symbol = "NSE:NIFTY50-INDEX"
+        try:
+            first = asyncio.create_task(broker.subscribe([symbol]))
+            assert await asyncio.to_thread(started.wait, 1)
+            second = asyncio.create_task(broker.subscribe([symbol]))
+            await asyncio.sleep(0)
+            assert not second.done()
+            release.set()
+            with pytest.raises(OSError, match="conversion unavailable"):
+                await first
+            await second
+            await broker.subscribe([symbol])
+            assert calls == [[symbol], [symbol]]
+        finally:
+            release.set()
+            await broker.stop()
+
+    asyncio.run(run())
+
+
+def test_fyers_subscription_callback_failure_does_not_claim_upstream_subscription():
+    async def run():
+        broker, _ = make_broker()
+        await broker.start()
+        socket = FakeSocket.instances[0]
+        calls = []
+
+        def subscribe(**kwargs):
+            calls.append(kwargs["symbols"])
+            if len(calls) == 1:
+                socket.kwargs["on_error"]({"message": "Symbol conversion unavailable", "s": "error"})
+
+        socket.subscribe = subscribe
+        symbol = "NSE:NIFTY50-INDEX"
+        try:
+            with pytest.raises(OrderError, match="Symbol conversion unavailable"):
+                await broker.subscribe([symbol])
+            await broker.subscribe([symbol])
+            assert calls == [[symbol], [symbol]]
+        finally:
+            await broker.stop()
+
+    asyncio.run(run())
+
+
+def test_fyers_unsubscribe_waits_for_cancelled_callers_sdk_subscription():
+    async def run():
+        broker, _ = make_broker()
+        await broker.start()
+        socket = FakeSocket.instances[0]
+        started, release = threading.Event(), threading.Event()
+        original_subscribe = socket.subscribe
+
+        def subscribe(**kwargs):
+            started.set()
+            assert release.wait(2)
+            original_subscribe(**kwargs)
+
+        socket.subscribe = subscribe
+        symbol = "NSE:NIFTY50-INDEX"
+        try:
+            adding = asyncio.create_task(broker.subscribe([symbol]))
+            assert await asyncio.to_thread(started.wait, 1)
+            adding.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await adding
+            removing = asyncio.create_task(broker.unsubscribe([symbol]))
+            await asyncio.sleep(0)
+            assert not removing.done() and not socket.unsubscribed
+            release.set()
+            await removing
+            await broker.subscribe([symbol])
+            assert len(socket.subscribed) == 2 and len(socket.unsubscribed) == 1
+        finally:
+            release.set()
+            await broker.stop()
 
     asyncio.run(run())
 

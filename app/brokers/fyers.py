@@ -14,10 +14,12 @@ import logging
 import math
 import re
 from collections import OrderedDict
+from collections.abc import Coroutine
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from threading import local
 from time import monotonic, monotonic_ns
 from typing import Callable, Literal
 from zoneinfo import ZoneInfo
@@ -114,6 +116,11 @@ FYERS_STATUS = {
 FYERS_ORDER_TYPE = {OrderType.LIMIT: 1, OrderType.MARKET: 2, OrderType.SL_M: 3, OrderType.SL: 4}
 FYERS_ORDER_TYPE_OF = {code: t for t, code in FYERS_ORDER_TYPE.items()}
 CANCEL_TERMINAL_STATUSES = {OrderStatus.CANCELLED, OrderStatus.FILLED}
+CANCEL_ALREADY_TERMINAL = re.compile(
+    r"\balready\b.{0,25}\b(?:filled|cancelled|canceled|traded|executed|completed)\b"
+    r"|\border (?:is )?not (?:open|pending)\b|\btoo late to cancel\b",
+    re.IGNORECASE,
+)
 
 
 def parse_nse_instruments(text: str) -> list[Instrument]:
@@ -426,6 +433,10 @@ class FyersBroker(Broker):
         self._data_socket = None
         self._order_socket = None
         self._symbols: set[str] = set()
+        self._subscribed: set[str] = set()
+        self._subscription_generation = 0
+        self._subscription_lock = asyncio.Lock()
+        self._subscription_thread = local()
         self._live_depth: dict[str, tuple[float, Depth]] = {}
         self._index_snapshots: dict[str, tuple[float, int]] = {}
         self._data_generation = 0
@@ -600,8 +611,12 @@ class FyersBroker(Broker):
         self._data_generation += 1
         self._live_depth.clear()
         self._index_snapshots.clear()
-        if self._symbols:
-            self._data_socket.subscribe(symbols=sorted(self._symbols), data_type="SymbolUpdate")
+        loop = self._loop
+        if self._symbols and loop is not None:
+            try:
+                loop.call_soon_threadsafe(self._schedule_resubscribe, self._data_generation)
+            except RuntimeError:  # shutdown closed the loop during the SDK callback
+                pass
         # The SDK calls this ~2s into every attempt, even a failing one: only a live socket counts.
         if _socket_alive(self._data_socket):
             self._socket_up("data")
@@ -624,6 +639,10 @@ class FyersBroker(Broker):
             self._schedule(self._emit_reconnect())
 
     def _on_socket_error(self, which: str, message) -> None:
+        if which == "data" and hasattr(self._subscription_thread, "error"):
+            # The SDK reports symbol-conversion failures through this callback on the
+            # subscribing thread, and otherwise returns the same value as a successful call.
+            self._subscription_thread.error = str(message)
         if _AUTH_REJECTED.search(str(message)):
             # An expired or revoked token: every retry would be refused the same way.
             sock = self._data_socket if which == "data" else self._order_socket
@@ -853,26 +872,101 @@ class FyersBroker(Broker):
 
     # ---------- market data ----------
 
-    async def subscribe(self, symbols: list[str]) -> None:
-        new = set(symbols) - self._symbols
+    @staticmethod
+    def _observe_subscription_task(task: asyncio.Task) -> None:
+        if not task.cancelled() and (error := task.exception()) is not None:
+            log.warning("FYERS data subscription change did not complete: %s", error)
+
+    async def _wait_subscription_change(self, operation: Coroutine[object, object, None]) -> None:
+        # Cancelling the caller does not stop the SDK thread. Let the operation account for
+        # its outcome before a queued retry or unsubscribe acquires the subscription lock.
+        task = asyncio.create_task(operation)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(self._observe_subscription_task)
+            raise
+
+    def _schedule_resubscribe(self, generation: int) -> None:
+        if self._stopped or generation != self._data_generation:
+            return
+
+        async def restore() -> None:
+            async with self._subscription_lock:
+                if not self._stopped and generation == self._data_generation:
+                    await self._subscribe_current(set(self._symbols))
+
+        task = asyncio.create_task(restore())
+        task.add_done_callback(self._observe_subscription_task)
+
+    def _reset_subscription_generation(self) -> None:
+        if self._subscription_generation != self._data_generation:
+            self._subscribed.clear()
+            self._subscription_generation = self._data_generation
+
+    def _change_sdk_subscription(self, socket, symbols: set[str], *, subscribe: bool) -> None:
+        self._subscription_thread.error = None
+        try:
+            operation = socket.subscribe if subscribe else socket.unsubscribe
+            operation(symbols=sorted(symbols), data_type="SymbolUpdate")
+            if error := self._subscription_thread.error:
+                raise OrderError(error)
+            # The SDK can also catch a conversion exception without invoking on_error.
+            # A missing token still tells us that it did not convert that symbol.
+            tokens = getattr(socket, "symbol_token", None)
+            if subscribe and isinstance(tokens, dict) and (missing := symbols.difference(tokens.values())):
+                raise OrderError(f"FYERS did not register market data symbols: {sorted(missing)}")
+        finally:
+            del self._subscription_thread.error
+
+    async def _subscribe_current(self, symbols: set[str]) -> None:
+        self._reset_subscription_generation()
+        new = symbols - self._subscribed
         if not new:
             return
-        self._symbols |= new
-        await asyncio.to_thread(
-            self._data_socket.subscribe, symbols=sorted(new), data_type="SymbolUpdate"
-        )
+        socket, generation = self._data_socket, self._subscription_generation
+        if socket is None or self._stopped:
+            raise ConnectionError("FYERS data socket is not available for subscription")
+        await asyncio.to_thread(self._change_sdk_subscription, socket, new, subscribe=True)
+        if self._stopped or generation != self._data_generation or socket is not self._data_socket:
+            raise ConnectionError("FYERS data socket changed during subscription")
+        self._subscribed.update(new)
+
+    async def subscribe(self, symbols: list[str]) -> None:
+        async def change() -> None:
+            async with self._subscription_lock:
+                wanted = set(symbols)
+                # Re-submit if an earlier unsubscribe was uncertain, even if it left the
+                # symbol in the old generation's locally accepted set.
+                self._subscribed.difference_update(wanted - self._symbols)
+                self._symbols.update(wanted)
+                await self._subscribe_current(wanted)
+
+        await self._wait_subscription_change(change())
+
+    def unconfirmed_subscriptions(self, symbols: set[str]) -> set[str]:
+        if self._subscription_generation != self._data_generation:
+            return set(symbols)
+        return symbols - (self._symbols & self._subscribed)
 
     async def unsubscribe(self, symbols: list[str]) -> None:
-        gone = set(symbols) & self._symbols
-        if not gone:
-            return
-        self._symbols -= gone
-        for symbol in gone:
-            self._live_depth.pop(symbol, None)
-            self._index_snapshots.pop(symbol, None)
-        await asyncio.to_thread(
-            self._data_socket.unsubscribe, symbols=sorted(gone), data_type="SymbolUpdate"
-        )
+        async def change() -> None:
+            async with self._subscription_lock:
+                self._reset_subscription_generation()
+                gone = set(symbols) & (self._symbols | self._subscribed)
+                if not gone:
+                    return
+                self._symbols.difference_update(gone)
+                for symbol in gone:
+                    self._live_depth.pop(symbol, None)
+                    self._index_snapshots.pop(symbol, None)
+                socket = self._data_socket
+                if socket is None or self._stopped:
+                    return  # releasing an old watcher after the socket closed needs no SDK work
+                await asyncio.to_thread(self._change_sdk_subscription, socket, gone, subscribe=False)
+                self._subscribed.difference_update(gone)
+
+        await self._wait_subscription_change(change())
 
     async def get_instruments(self, exchange: str = "NSE") -> list[Instrument]:
         if exchange.upper() != "NSE":
@@ -1009,6 +1103,8 @@ class FyersBroker(Broker):
         if self._async_http is None:
             raise RuntimeError("FYERS native async orders are not enabled")
         if self._stopped:
+            if method != "GET":
+                raise OrderError("FYERS broker stopped before the order request was sent")
             raise ConnectionError("FYERS broker is stopped")
         if method == "GET" and path in {"/orders", "/positions"}:
             await self._acquire_account_read()
@@ -1388,11 +1484,20 @@ class FyersBroker(Broker):
                     wait_for_order_record=wait_for_order_record,
                     cancel_order_id=order_id,
                 )
+                if order.status == OrderStatus.REJECTED:
+                    raise OrderError(order.reason or f"Could not cancel order {order_id!r}")
+                return order
+            except OrderError as refusal:
+                if self._known_cancel_outcome(order_id) is None and not CANCEL_ALREADY_TERMINAL.search(str(refusal)):
+                    raise
+                # A refusal can race a fill or cancellation. Only the terminal snapshot of
+                # the original order can tell its owner it is safe to submit a replacement.
+                try:
+                    return await self._recover_async_cancel(order_id, wait_for_order_record=wait_for_order_record)
+                except ConnectionError as recovery_error:
+                    raise refusal from recovery_error
             finally:
                 self._end_existing_order_action(order_id)
-            if order.status == OrderStatus.REJECTED:
-                raise OrderError(order.reason or f"Could not cancel order {order_id!r}")
-            return order
         resp = await asyncio.to_thread(self._action_model.cancel_order, {"id": order_id})
         if resp.get("s") != "ok":
             raise OrderError(resp.get("message", f"Could not cancel order {order_id!r}"))

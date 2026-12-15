@@ -7,7 +7,7 @@ from app.core import db
 from app.orders.schemas import OrderStatus, OrderType, PlaceOrder, Position, Product, Side
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.strategies.opening_option_pairs import BROKER_STOP_REASON, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY
-from app.strategies.runner import OpeningPositionMismatch, RunningInstance
+from app.strategies.runner import BrokerStateMismatch, OpeningPositionMismatch, RunningInstance
 from tests.conftest import ACCOUNT, run, runtime
 
 
@@ -53,6 +53,20 @@ def test_opening_stops_reconcile_margin_separately_from_intraday(client, monkeyp
         assert all(broker.orders[stop.id].status == OrderStatus.OPEN for stop in stops)
 
         external = await place(Side.SELL, OrderType.SL, Product.INTRADAY)
+        for config in instances:
+            await runner._reconcile_startup(config, service, attribute_exits=False)
+        assert all(broker.orders[stop.id].status == OrderStatus.OPEN for stop in stops)
+        assert broker.orders[external.id].status == OrderStatus.OPEN
+
+        for product in (Product.DELIVERY, None):
+            unmatched = await place(Side.SELL, OrderType.SL, product)
+            for config in instances:
+                with pytest.raises(BrokerStateMismatch, match="unmatched broker open orders") as failure:
+                    await runner._reconcile_startup(config, service, attribute_exits=False)
+                assert unmatched.id in str(failure.value)
+                assert external.id not in str(failure.value)
+            await broker.cancel_order(unmatched.id)
+
         # The old symbol-only audit equaled the 130 strategy units here. MARGIN is short 65.
         shortfall = [margin.model_copy(update={"quantity": 65}), intraday]
         positions.side_effect = [shortfall, [margin, intraday]]
@@ -102,5 +116,67 @@ def test_new_reconciliation_fence_preserves_stop_while_cancel_waits_for_capacity
             release.set()
         assert not await cancellation
         assert service.broker.orders[stop.id].status == OrderStatus.OPEN
+
+    run(client, exercise)
+
+
+@pytest.mark.parametrize("fill_seen", ["initial_book", "confirmation_book", "cancel_capacity"])
+def test_reconciliation_keeps_peers_backed_stop_after_owned_fill(client, monkeypatch, fill_seen):
+    runner = client.app.state.strategy_runner
+    service = runtime(client).service
+    broker = service.broker
+    symbol = "NSE:NIFTY26DEC24200CE"
+    broker.prices[symbol] = 150
+    monkeypatch.setattr(service, "name", "fyers")
+    monkeypatch.setattr(broker, "reports_position_products", True, raising=False)
+
+    async def exercise():
+        configs = []
+        stops = []
+        for deployment in (OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY):
+            call, _ = await runner.opening_options.arm_pair(ACCOUNT, {}, {"CE": 65}, deployment)
+            entry = await broker.place_order(PlaceOrder(
+                action="place_order", symbol=symbol, side=Side.BUY, quantity=65,
+                product=Product.DELIVERY, order_type=OrderType.MARKET,
+            ))
+            stop = await broker.place_order(PlaceOrder(
+                action="place_order", symbol=symbol, side=Side.SELL, quantity=65, product=Product.DELIVERY,
+                order_type=OrderType.SL, trigger_price=149, limit_price=140,
+            ))
+            stops.append(stop)
+            async with db.session() as session, session.begin():
+                config = await session.get(StrategyInstance, call.id)
+                config.symbol = symbol
+                configs.append(config)
+                for order, reason in ((entry, "entry"), (stop, BROKER_STOP_REASON)):
+                    session.add(StrategySignal(instance_id=config.id, symbol=symbol, side=order.side.value,
+                                               quantity=65, outcome="placed", order_id=order.id, reason=reason))
+
+        positions = [Position(symbol=symbol, quantity=65, avg_price=150, product=Product.DELIVERY)]
+        open_book = await broker.get_orders()
+        settled = stops[1].model_copy(update={"status": OrderStatus.FILLED, "filled_quantity": 65,
+                                             "filled_price": 140})
+        settled_book = [settled if order.id == settled.id else order for order in open_book]
+        initial_book = settled_book if fill_seen == "initial_book" else open_book
+        with pytest.raises(OpeningPositionMismatch, match="strategy ledger 130, broker 65") as failure:
+            await runner._reconcile_broker_state(configs[0], service, (positions, initial_book))
+
+        final_book = open_book if fill_seen == "cancel_capacity" else settled_book
+        physical_cancel = AsyncMock(wraps=broker.cancel_order)
+
+        async def acquire(*, priority=False):
+            if fill_seen == "cancel_capacity":
+                await runner.on_order(ACCOUNT, settled)
+
+        with monkeypatch.context() as replay:
+            replay.setattr(broker, "get_orders", AsyncMock(side_effect=[initial_book, final_book]))
+            replay.setattr(broker, "get_positions", AsyncMock(return_value=positions))
+            replay.setattr(broker, "cancel_order", physical_cancel)
+            replay.setattr(service._orders_limit, "acquire", acquire)
+            await runner._cancel_uncovered_opening_sells(service, failure.value)
+        physical_cancel.assert_not_awaited()
+        assert broker.orders[stops[0].id].status == OrderStatus.OPEN
+        for stop in stops:
+            await broker.cancel_order(stop.id)
 
     run(client, exercise)

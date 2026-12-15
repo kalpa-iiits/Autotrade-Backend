@@ -289,11 +289,24 @@ class BrokerStateMismatch(StrategyError):
 
 
 class OpeningPositionMismatch(BrokerStateMismatch):
-    def __init__(self, symbol: str, expected: int, actual: int | None, open_sell_ids: set[str]) -> None:
+    def __init__(
+        self, symbol: str, expected: int, actual: int | None, open_sell_ids: set[str],
+        ledger_fills: dict[str, int], orders: list[Order],
+    ) -> None:
         super().__init__(f"Broker MARGIN position for {symbol}: strategy ledger {expected}, broker {actual}")
         self.symbol = symbol
         self.actual = actual
         self.open_sell_ids = open_sell_ids if actual is not None and actual < expected else set()
+        self.ledger_fills = ledger_fills
+        self.owned_order_states = self.order_states(orders)
+
+    def order_states(self, orders: list[Order]) -> dict[str, tuple[OrderStatus, int]]:
+        return {order.id: (order.status, self.filled(order)) for order in orders
+                if order.id in self.ledger_fills}
+
+    @staticmethod
+    def filled(order: Order) -> int:
+        return order.filled_quantity or (order.quantity if order.status == OrderStatus.FILLED else 0)
 
 
 class ReconciliationDeferred(BrokerUnavailable):
@@ -2208,8 +2221,11 @@ class StrategyRunner:
                         if (peer := by_order_id.get(item.order_id)) is not None
                         and self._is_known_opening_sell(owner, item, peer)
                     }
-                    open_orders = [peer for peer in orders
-                                   if peer.symbol == signal.symbol and peer.status not in TERMINAL]
+                    open_orders = [
+                        peer for peer in orders
+                        if peer.symbol == signal.symbol and peer.status not in TERMINAL
+                        and not (order.product == Product.DELIVERY and peer.product == Product.INTRADAY)
+                    ]
                     if order.status == OrderStatus.FILLED or (
                         all(peer.id == order.id or peer.id in verified_peer_ids for peer in open_orders)
                         and await self._stopped_opening_sells_covered(broker, order, open_orders)
@@ -3770,31 +3786,63 @@ class StrategyRunner:
         return sum(p.quantity for p in contract_positions if p.product == Product.DELIVERY)
 
     async def _cancel_uncovered_opening_sells(self, service: BrokerService, mismatch: OpeningPositionMismatch) -> None:
-        if not mismatch.open_sell_ids:
+        if not mismatch.open_sell_ids or mismatch.actual is None:
             return
-        # The order and position feeds can report the same fill at different times. Preserve
-        # the existing stops until a second product snapshot confirms the shortage.
-        await asyncio.sleep(0.5)
-        try:
-            async with asyncio.timeout(3.0):
-                positions = await service.require().get_positions()
-        except Exception:
-            log.warning("Could not confirm MARGIN shortfall for %s", mismatch.symbol, exc_info=True)
-            return
-        if self._opening_margin_quantity(positions, mismatch.symbol) != mismatch.actual:
+
+        def request_reaudit() -> None:
             for inst in self.running.values():
                 if inst.account_id == service.account_id and self._opening_leg(inst, mismatch.symbol):
                     inst.opening_position_needs_audit = True
                     self._opening_reconciliation_wakeup.set()
+
+        # The positions feed may be first to reflect one leg's sell. Check the owned order book
+        # on both sides of the position response before using the apparent shortage.
+        await asyncio.sleep(0.5)
+        try:
+            async with asyncio.timeout(3.0):
+                broker = service.require()
+                before = mismatch.order_states(await broker.get_orders())
+                positions = await broker.get_positions()
+                position_sampled_at = monotonic()
+                orders = await broker.get_orders()
+        except Exception:
+            log.warning("Could not confirm MARGIN shortfall for %s", mismatch.symbol, exc_info=True)
+            request_reaudit()
             return
+
+        if (before != mismatch.owned_order_states or mismatch.order_states(orders) != before
+                or any(filled != mismatch.ledger_fills[order_id] for order_id, (_, filled) in before.items())
+                or self._opening_margin_quantity(positions, mismatch.symbol) != mismatch.actual):
+            request_reaudit()
+            return
+        pending_sells = sum(order.quantity - mismatch.filled(order) for order in orders
+                            if order.id in mismatch.open_sell_ids and order.status not in TERMINAL)
+        if pending_sells <= mismatch.actual:
+            # Even if the old owner quantities disagree, the remaining protective sells fit.
+            return
+
+        def before_cancel() -> None:
+            if monotonic() - position_sampled_at > 1.0:
+                raise BrokerStateMismatch("MARGIN position confirmation expired before cancellation")
+            for order_id, ledger_filled in mismatch.ledger_fills.items():
+                cached = self._recent_orders.get((service.account_id, order_id))
+                if cached is not None and mismatch.filled(cached) > ledger_filled:
+                    raise BrokerStateMismatch("An owned opening order filled while cancellation waited")
+
         for order_id in sorted(mismatch.open_sell_ids):
-            cached = self._recent_orders.get((service.account_id, order_id))
-            if cached is not None and cached.status in TERMINAL:
-                continue
             try:
+                before_cancel()
+                cached = self._recent_orders.get((service.account_id, order_id))
+                if cached is not None and cached.status in TERMINAL:
+                    continue
                 log.warning("Cancelling opening-reference sell %s after verified MARGIN shortfall", order_id)
-                order = await service.cancel_order(order_id, priority=True, wait_for_order_record=False)
+                order = await service.cancel_order(
+                    order_id, priority=True, on_dispatch=before_cancel, wait_for_order_record=False,
+                )
                 await self.on_order(service.account_id, order)
+            except BrokerStateMismatch:
+                request_reaudit()
+                return
             except Exception:
                 log.exception("Unable to cancel opening-reference sell %s after position reconciliation", order_id)
 
@@ -4838,7 +4886,10 @@ class StrategyRunner:
             (inst.account_id, symbol), opening=opening,
         ):
             async with inst.lock:
-                inst.execution_revision += 1
+                # Opening orders mark the revision at broker dispatch. A stop retry that
+                # the local reconciliation gate blocks changes no broker state.
+                if not opening:
+                    inst.execution_revision += 1
                 preselected = symbol in inst.preselected_option_symbols
                 # Do not fetch an option LTP up front: pricing checks executable depth first and
                 # requests LTP only as its fallback.
@@ -5938,7 +5989,7 @@ class StrategyRunner:
                 submit_before=submit_before,
                 dispatch_before_ns=deadline_ns,
                 on_dispatch=mark_dispatch if (
-                    reduce_only or trade_during_reconciliation
+                    opening or reduce_only or trade_during_reconciliation
                     or best_age_ms is not None or dispatch_target_ms is not None
                     or (inst.strategy is not None and inst.strategy.keep_running_on_reconciliation_error)
                 ) else None,
@@ -6642,6 +6693,7 @@ class StrategyRunner:
         positions_by_owner: dict[int, dict[str, int]] = {}
         owned_open_symbols: set[str] = set()
         opening_positions: dict[int, int] = {}
+        opening_ledger_fills: dict[str, int] = {}
         opening_sell_ids: set[str] = set()
         terminal = {status.value for status in TERMINAL}
         for owner, symbol, order_id, side, filled, order_status, deployment_key in rows:
@@ -6653,6 +6705,7 @@ class StrategyRunner:
             owner_positions[symbol] = owner_positions.get(symbol, 0) + delta
             if deployment_key in SIDES and symbol == config.symbol:
                 opening_positions[owner] = opening_positions.get(owner, 0) + delta
+                opening_ledger_fills[order_id] = quantity
                 if side == Side.SELL.value and order_status not in terminal:
                     opening_sell_ids.add(order_id)
             if order_status not in terminal:
@@ -6693,7 +6746,10 @@ class StrategyRunner:
         actual: dict[str, int] = {}
         for position in positions:
             actual[position.symbol] = actual.get(position.symbol, 0) + position.quantity
-        if config.deployment_key in SIDES and getattr(broker, "reports_position_products", False) is True:
+        reconcile_opening_margin = (
+            config.deployment_key in SIDES and getattr(broker, "reports_position_products", False) is True
+        )
+        if reconcile_opening_margin:
             if broker.order_updates_pending or self._opening_signal_records.get((config.account_id, config.symbol)):
                 raise BrokerUnavailable("Opening-reference order updates are still reaching the ledger")
             # A broker fill can be known to the running leg before the asynchronous ledger
@@ -6712,7 +6768,9 @@ class StrategyRunner:
                     and order.symbol == config.symbol and order.side == Side.SELL
                     and order.product in (None, Product.DELIVERY)
                 }
-                raise OpeningPositionMismatch(config.symbol, opening_quantity, margin, open_sell_ids)
+                raise OpeningPositionMismatch(
+                    config.symbol, opening_quantity, margin, open_sell_ids, opening_ledger_fills, orders,
+                )
             # The opening pair owns the MARGIN bucket. An intraday position in the same
             # contract neither covers its exits nor makes its own MARGIN exposure mismatched.
             actual[config.symbol] = expected.get(config.symbol, 0)
@@ -6800,6 +6858,9 @@ class StrategyRunner:
                  (options_strategy and OPTION_SYMBOL.search(order.symbol)))
             and order.id not in all_owned_ids
             and order.id not in external_orders
+            # A confirmed INTRADAY order cannot change the opening leg's MARGIN bucket.
+            and not (reconcile_opening_margin and order.symbol == config.symbol
+                     and order.product == Product.INTRADAY)
         )
         if unmatched_open:
             mismatches.append(f"unmatched broker open orders: {unmatched_open}")

@@ -81,7 +81,8 @@ class OpeningOptionPairs:
         self.paused_legs: set[int] = set()
         self._chains: dict[int, tuple[Broker, list[OptionContract]]] = {}
         self._prepared: dict[int, Broker] = {}
-        self._attempted: set[int] = set()
+        self._selections: dict[int, tuple[dict[str, OptionContract], tuple[float, int]]] = {}
+        self._started_accounts: set[int] = set()
         self._day: date | None = None
         self._task: asyncio.Task | None = None
 
@@ -97,6 +98,7 @@ class OpeningOptionPairs:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
+        await self._release_spot_watches()
 
     async def arm_pair(self, account_id: int, lots: dict[str, int],
                        quantities: dict[str, int | None],
@@ -137,7 +139,7 @@ class OpeningOptionPairs:
             for key, inst in live.items():
                 for field, value in sizes[key].items():
                     setattr(inst.config, field, value)
-            self._attempted.discard(account_id)
+            self._started_accounts.discard(account_id)
             return list(rows.values())
 
     async def set_armed(self, row: StrategyInstance, armed: bool) -> None:
@@ -153,7 +155,7 @@ class OpeningOptionPairs:
                 if not armed:
                     await self.runner.stop(row.id)
                 else:
-                    self._attempted.discard(row.account_id)
+                    self._started_accounts.discard(row.account_id)
         finally:
             if not armed:
                 self.paused_legs.discard(row.id)
@@ -196,6 +198,8 @@ class OpeningOptionPairs:
                     log.exception("09:14 option selector failed")
                 await asyncio.sleep(0.5)
                 continue
+            if self._prepared:
+                await self._release_spot_watches()
             if now.weekday() < 5 and MARKET_OPEN <= clock < RELEASE_AT:
                 wake_at = datetime.combine(now.date(), RELEASE_AT, IST)
             else:
@@ -262,18 +266,20 @@ class OpeningOptionPairs:
 
     async def prepare(self, now: datetime) -> None:
         now = now.astimezone(IST)
+        if now.time() >= MARKET_OPEN:
+            await self._release_spot_watches()
+            return
         if self._day != now.date():
-            for account_id, broker in self._prepared.items():
-                await self._release(account_id, broker, {NIFTY_SPOT})
+            await self._release_spot_watches()
             self._chains.clear()
-            self._prepared.clear()
-            self._attempted.clear()
+            self._selections.clear()
+            self._started_accounts.clear()
             self._day = now.date()
         async with db.session() as session:
             accounts = set(await session.scalars(select(StrategyInstance.account_id).where(
                 StrategyInstance.deployment_key.in_(SIDES), StrategyInstance.auto_armed.is_(True),
             )))
-        ids = (accounts - self._attempted) | set(self._prepared)
+        ids = (accounts - self._started_accounts) | set(self._prepared)
         await asyncio.gather(*(self._prepare_account(i, now) for i in ids))
 
     async def _prepare_account(self, account_id: int, now: datetime) -> None:
@@ -282,77 +288,115 @@ class OpeningOptionPairs:
                 rows = list(await session.scalars(select(StrategyInstance).where(
                     StrategyInstance.account_id == account_id, StrategyInstance.deployment_key.in_(SIDES),
                 )))
-            groups: dict[str, list[StrategyInstance]] = defaultdict(list)
-            for row in rows:
-                groups[PAIR_BY_LEG[row.deployment_key]].append(row)
-            armed = [row for row in rows if row.auto_armed and row.status not in ("archived", "removed")]
+            armed = [row for row in rows if self.entry_enabled(row) and row.status not in ("archived", "removed")]
             selected = now.time() >= SELECT_AT
+            day = now.date().isoformat()
+            bound = [row for row in armed if row.strategy_state.get("selection_day") == day]
+            pending = [row for row in armed if row.strategy_state.get("selection_day") != day]
+            ready = [row for row in bound if row.id not in self.runner.running]
             try:
                 if not armed:
                     return
-                if selected:
-                    self._attempted.add(account_id)
                 service = self.runner.service(account_id)
                 if service is None or not service.connected or service.name != "fyers" or service.broker is None:
                     raise OrderError("FYERS is disconnected")
                 broker = service.broker
-                day = now.date().isoformat()
-                pending = {PAIR_BY_LEG[row.deployment_key] for row in armed
-                           if row.strategy_state.get("selection_day") != day}
-                if not pending:
-                    if selected:
-                        await self._start_legs(armed, broker)
-                    return
-                if self._prepared.get(account_id) is not broker:
-                    self.watches[account_id].add(NIFTY_SPOT)
-                    try:
-                        async with asyncio.timeout(5):
-                            await broker.subscribe([NIFTY_SPOT])
-                    except Exception:
-                        await self._release(account_id, broker, {NIFTY_SPOT})
-                        raise
-                    self._prepared[account_id] = broker
                 if not selected:
-                    await self._chain(account_id, broker)
+                    if pending:
+                        await self._warm_spot(account_id, broker)
+                        await self._chain(account_id, broker)
                     return
-                ready = [row for row in armed if PAIR_BY_LEG[row.deployment_key] not in pending]
-                try:
-                    snapshot = await self._snapshot(broker, now.date())
-                    self._prepared.pop(account_id, None)
-                    await self._release(account_id, broker, {NIFTY_SPOT})
-                    pair = select_pair(await self._chain(account_id, broker), snapshot[0], now.date())
-                except Exception as exc:
-                    await self._selection_failed(
-                        [row for row in armed if PAIR_BY_LEG[row.deployment_key] in pending],
-                        str(exc) or type(exc).__name__,
-                    )
-                else:
-                    for key, group in groups.items():
-                        if key not in pending:
-                            continue
-                        legs = [row for row in armed if PAIR_BY_LEG[row.deployment_key] == key]
-                        try:
-                            await self._bind(group, pair, day, snapshot)
-                        except Exception as exc:
-                            await self._selection_failed(legs, str(exc) or type(exc).__name__)
-                        else:
-                            ready.extend(legs)
+                if pending:
+                    ready.extend(await self._select_unbound(account_id, broker, pending, bound, now.date()))
                 if ready:
                     await self._start_legs(ready, broker)
+                if all(row.strategy_state.get("selection_day") == day and row.id in self.runner.running
+                       for row in armed):
+                    self._started_accounts.add(account_id)
             except Exception as exc:
                 if selected:
-                    await self._selection_failed(armed, str(exc) or type(exc).__name__)
+                    await self._selection_failed(
+                        [row for row in armed if row.id not in self.runner.running], str(exc) or type(exc).__name__,
+                    )
                 else:
                     log.debug("Prewarming NIFTY options for %s: %s", account_id, exc)
             finally:
-                if selected or not armed:
+                if not armed or account_id in self._selections or not pending:
                     if prepared := self._prepared.pop(account_id, None):
                         await self._release(account_id, prepared, {NIFTY_SPOT})
+
+    @staticmethod
+    def _seconds_before_open() -> float:
+        now = db.utcnow().astimezone(IST)
+        remaining = (datetime.combine(now.date(), MARKET_OPEN, IST) - now).total_seconds()
+        if remaining <= 0:
+            raise OrderError("The 09:14 selection window closed")
+        return remaining
+
+    async def _warm_spot(self, account_id: int, broker: Broker) -> None:
+        prepared = self._prepared.get(account_id)
+        if prepared is broker:
+            return
+        if prepared is not None:
+            self._prepared.pop(account_id)
+            await self._release(account_id, prepared, {NIFTY_SPOT})
+        self.watches[account_id].add(NIFTY_SPOT)
+        try:
+            async with asyncio.timeout(min(5.0, self._seconds_before_open())):
+                await broker.subscribe([NIFTY_SPOT])
+        except (Exception, asyncio.CancelledError):
+            await self._release(account_id, broker, {NIFTY_SPOT})
+            raise
+        self._prepared[account_id] = broker
+
+    async def _release_spot_watches(self) -> None:
+        prepared = tuple(self._prepared.items())
+        self._prepared.clear()
+        await asyncio.gather(*(self._release(account_id, broker, {NIFTY_SPOT})
+                               for account_id, broker in prepared))
+
+    async def _select_unbound(self, account_id: int, broker: Broker, rows: list[StrategyInstance],
+                              bound: list[StrategyInstance], day: date) -> list[StrategyInstance]:
+        try:
+            selection = self._selections.get(account_id)
+            if selection is None:
+                # If the app restarted mid-selection, finish from the snapshot already saved by
+                # an eligible peer so a later tick cannot change the counterpart's contract.
+                for row in bound:
+                    spot = row.strategy_state.get("spot")
+                    epoch = row.strategy_state.get("spot_epoch")
+                    if type(spot) in (int, float) and isfinite(spot) and spot > 0 and type(epoch) is int:
+                        snapshot = (spot, epoch)
+                        break
+                else:
+                    await self._warm_spot(account_id, broker)
+                    snapshot = await self._snapshot(broker, day)
+                contracts = await self._chain(account_id, broker)
+                try:
+                    pair = select_pair(contracts, snapshot[0], day)
+                except OrderError:
+                    self._chains.pop(account_id, None)
+                    raise
+                selection = self._selections[account_id] = (pair, snapshot)
+        except Exception as exc:
+            await self._selection_failed(rows, str(exc) or type(exc).__name__)
+            return []
+
+        pair, snapshot = selection
+        ready = []
+        for row in rows:
+            try:
+                await self._bind(row, pair[SIDES[row.deployment_key]], day.isoformat(), snapshot)
+            except Exception as exc:
+                await self._selection_failed([row], str(exc) or type(exc).__name__)
+            else:
+                ready.append(row)
+        return ready
 
     async def _chain(self, account_id: int, broker: Broker) -> list[OptionContract]:
         cached = self._chains.get(account_id)
         if cached is None or cached[0] is not broker:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(min(5.0, self._seconds_before_open())):
                 chain = await broker.get_option_contracts(NIFTY_SPOT)
             if not chain:
                 raise OrderError("NIFTY option catalogue is empty")
@@ -363,7 +407,7 @@ class OpeningOptionPairs:
     async def _snapshot(broker: Broker, day: date) -> tuple[float, int]:
         first = datetime.combine(day, PREOPEN_START, IST).timestamp()
         try:
-            async with asyncio.timeout(4):
+            async with asyncio.timeout(min(4.0, OpeningOptionPairs._seconds_before_open())):
                 while (now := db.utcnow().astimezone(IST)).date() == day and now.time() < MARKET_OPEN:
                     snapshot = broker.stream_index_snapshot(NIFTY_SPOT)
                     if (snapshot is not None and first <= snapshot[1] <= now.timestamp()
@@ -374,41 +418,42 @@ class OpeningOptionPairs:
             pass
         raise OrderError("No current-session NIFTY pre-open snapshot")
 
-    async def _bind(self, rows: list[StrategyInstance], pair: dict[str, OptionContract],
+    async def _bind(self, row: StrategyInstance, contract: OptionContract,
                     day: str, snapshot: tuple[float, int]) -> None:
-        for row in rows:
-            if await self.runner.has_unsettled_execution(row):
-                raise OrderError(f"{SIDES[row.deployment_key]} has unresolved orders or exposure on its old contract")
-        for row in rows:
-            if self.runner.strategy_active(row):
-                await self.runner.stop(row.id)
+        self._seconds_before_open()
+        if await self.runner.has_unsettled_execution(row):
+            raise OrderError(f"{SIDES[row.deployment_key]} has unresolved orders or exposure on its old contract")
+        if self.runner.strategy_active(row):
+            await self.runner.stop(row.id)
             if await self.runner.has_unsettled_execution(row):
                 raise OrderError(f"{SIDES[row.deployment_key]} still has unsettled execution")
-        if db.utcnow().astimezone(IST).time() >= MARKET_OPEN:
-            raise OrderError("The 09:14 selection window closed")
+        self._seconds_before_open()
         async with db.session() as session, session.begin():
-            for row in rows:
-                current = await session.get(StrategyInstance, row.id)
-                contract = pair[SIDES[row.deployment_key]]
-                current.symbol = row.symbol = contract.symbol
-                current.strategy_state = {
-                    "selection_day": day, "contract": contract.symbol, "strike": contract.strike,
-                    "expiry": contract.expiry.isoformat(), "spot": snapshot[0], "spot_epoch": snapshot[1],
-                    "lot": contract.lot,
-                }
-                current.last_error = None
+            current = await session.get(StrategyInstance, row.id)
+            current.symbol = contract.symbol
+            current.strategy_state = {
+                "selection_day": day, "contract": contract.symbol, "strike": contract.strike,
+                "expiry": contract.expiry.isoformat(), "spot": snapshot[0], "spot_epoch": snapshot[1],
+                "lot": contract.lot,
+            }
+            current.last_error = None
+        row.symbol = contract.symbol
+        row.strategy_state = current.strategy_state
 
     async def _start_legs(self, rows: list[StrategyInstance], broker: Broker) -> None:
-        if db.utcnow().astimezone(IST).time() >= MARKET_OPEN:
-            raise OrderError("The 09:14 subscription window closed")
-        if not rows:
-            return
         account_id = rows[0].account_id
         symbols = {row.symbol for row in rows}
+        service = self.runner.service(account_id)
+        if unconfirmed := getattr(broker, "unconfirmed_subscriptions", None):
+            unwatched = unconfirmed(symbols)
+        else:
+            unwatched = symbols - service.watched_symbols() if service is not None else symbols
         self.watches[account_id].update(symbols)
         try:
-            async with asyncio.timeout(5):
-                await broker.subscribe(sorted(symbols))
+            if unwatched:
+                async with asyncio.timeout(min(5.0, self._seconds_before_open())):
+                    await broker.subscribe(sorted(unwatched))
+            self._seconds_before_open()
             results = await asyncio.gather(*(self.runner.start(row.id) for row in rows), return_exceptions=True)
             for row, result in zip(rows, results):
                 if isinstance(result, Exception):
@@ -433,8 +478,9 @@ class OpeningOptionPairs:
             note = f"09:14 selection unavailable: {error}"[:1024]
             async with db.session() as session, session.begin():
                 current = await session.get(StrategyInstance, row.id)
-                if not (current.last_error and self.runner.strategy_active(current)):
-                    current.last_error = note
+                if current.last_error == note or (current.last_error and self.runner.strategy_active(current)):
+                    continue
+                current.last_error = note
             await self.runner.accounts.publish(row.account_id, {
                 "type": "strategy_status", "instance_id": row.id, "status": current.status, "error": note,
             })

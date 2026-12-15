@@ -1,7 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta
 from time import monotonic_ns
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call as mock_call
 
 import pytest
 from sqlalchemy import select
@@ -61,6 +61,151 @@ def test_target_variants_share_preopen_snapshot_but_keep_separate_settings(clien
         legs = {leg["opening_option"]["side"]: leg for leg in instances}
         assert legs["CE"]["fixed_quantity"] == ce_units
         assert (legs["CE"]["symbol"], legs["PE"]["symbol"]) == (call.symbol, put.symbol)
+
+
+@pytest.mark.parametrize("failure", ["connection", "spot subscription", "snapshot", "chain", "option subscription"])
+def test_transient_preopen_selection_failure_retries_both_variants(client, monkeypatch, failure):
+    runner = client.app.state.strategy_runner
+    service = runtime(client).service
+    broker = service.broker
+    now = [PREOPEN]
+    call, put = option(24_200, "CE"), option(24_500, "PE")
+    chain = AsyncMock(return_value=[call, put])
+    snapshot = Mock(return_value=(24_342, int(PREOPEN.timestamp())))
+    rejected = False
+
+    async def subscribe(symbols):
+        nonlocal rejected
+        route = "spot subscription" if symbols == [NIFTY_SPOT] else "option subscription"
+        if failure == route and not rejected:
+            rejected = True
+            raise OrderError("temporary subscription failure")
+
+    monkeypatch.setattr(db, "utcnow", lambda: now[0])
+    monkeypatch.setattr(service, "name", "paper" if failure == "connection" else "fyers")
+    monkeypatch.setattr(broker, "subscribe", AsyncMock(side_effect=subscribe))
+    monkeypatch.setattr(broker, "unsubscribe", AsyncMock())
+    monkeypatch.setattr(broker, "get_option_contracts", chain)
+    monkeypatch.setattr(broker, "stream_index_snapshot", snapshot)
+    monkeypatch.setattr(runner, "start", AsyncMock())
+    if failure == "snapshot":
+        snapshot.side_effect = [OrderError("temporary snapshot failure"), snapshot.return_value]
+    elif failure == "chain":
+        chain.side_effect = [OrderError("temporary chain failure"), chain.return_value]
+
+    original = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 65})
+    copy = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 130}, OPEN_REFERENCE_TP50_KEY)
+    run(client, runner.opening_options.prepare, now[0])
+    runner.start.assert_not_awaited()
+    monkeypatch.setattr(service, "name", "fyers")
+    now[0] += timedelta(seconds=5)
+    run(client, runner.opening_options.prepare, now[0])
+    assert {request.args[0] for request in runner.start.await_args_list} == {row.id for row in original + copy}
+    assert broker.subscribe.await_args_list.count(mock_call([NIFTY_SPOT])) == (
+        2 if failure == "spot subscription" else 1
+    )
+    if failure == "option subscription":
+        snapshot.assert_called_once_with(NIFTY_SPOT)
+        chain.assert_awaited_once_with(NIFTY_SPOT)
+
+
+def test_preopen_retries_one_unsettled_leg_without_restarting_ready_legs(client, monkeypatch):
+    runner = client.app.state.strategy_runner
+    service = runtime(client).service
+    broker = service.broker
+    now = [PREOPEN]
+    for module in (db, opening, runner_module):
+        monkeypatch.setattr(module, "utcnow", lambda: now[0])
+    monkeypatch.setattr(service, "name", "fyers")
+    call, put = option(24_200, "CE"), option(24_500, "PE")
+    snapshot = Mock(return_value=(24_342, int(PREOPEN.timestamp())))
+    subscribe = AsyncMock()
+    monkeypatch.setattr(broker, "stream_index_snapshot", snapshot)
+    monkeypatch.setattr(broker, "get_option_contracts", AsyncMock(return_value=[call, put]))
+    monkeypatch.setattr(broker, "get_lot_size", AsyncMock(return_value=65))
+    monkeypatch.setattr(broker, "get_tick_size", AsyncMock(return_value=0.05))
+    monkeypatch.setattr(broker, "subscribe", subscribe)
+    monkeypatch.setattr(broker, "unsubscribe", AsyncMock())
+    start = AsyncMock(wraps=runner.start)
+    monkeypatch.setattr(runner, "start", start)
+
+    original = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 65})
+    copy = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 130}, OPEN_REFERENCE_TP50_KEY)
+    stranded_leg = next(row for row in copy if row.deployment_key.endswith("ce-tp50"))
+    unsettled = {stranded_leg.id}
+
+    async def has_unsettled(row):
+        return row.id in unsettled
+
+    monkeypatch.setattr(runner, "has_unsettled_execution", has_unsettled)
+    run(client, runner.opening_options.prepare, now[0])
+    ready_ids = {row.id for row in original + copy} - unsettled
+    already_running = {instance_id: runner.running[instance_id] for instance_id in ready_ids}
+    assert set(runner.running) == ready_ids
+    assert stranded_leg.id not in runner.running
+
+    # Simulate loss of the in-memory selection cache. The successful sibling's persisted
+    # snapshot supplies the same strike for the previously blocked leg.
+    runner.opening_options._selections.clear()
+    unsettled.clear()
+    start.reset_mock()
+    subscribe.reset_mock()
+    now[0] += timedelta(seconds=5)
+    run(client, runner.opening_options.prepare, now[0])
+    snapshot.assert_called_once_with(NIFTY_SPOT)
+    start.assert_awaited_once_with(stranded_leg.id)
+    # The runner makes its normal per-instance call. The selector does not re-subscribe CE.
+    subscribe.assert_awaited_once_with([call.symbol])
+    assert runner.running[stranded_leg.id].symbol == call.symbol
+    assert all(runner.running[instance_id] is inst for instance_id, inst in already_running.items())
+
+
+def test_selector_does_not_launch_workers_after_option_subscription_crosses_open(client, monkeypatch):
+    runner = client.app.state.strategy_runner
+    service = runtime(client).service
+    broker = service.broker
+    now = [PREOPEN]
+    call, put = option(24_200, "CE"), option(24_500, "PE")
+    monkeypatch.setattr(db, "utcnow", lambda: now[0])
+    monkeypatch.setattr(service, "name", "fyers")
+    monkeypatch.setattr(broker, "get_option_contracts", AsyncMock(return_value=[call, put]))
+    monkeypatch.setattr(broker, "stream_index_snapshot", Mock(return_value=(24_342, int(PREOPEN.timestamp()))))
+    monkeypatch.setattr(runner, "start", AsyncMock())
+
+    async def subscribe(symbols):
+        if symbols != [NIFTY_SPOT]:
+            now[0] = PREOPEN + timedelta(minutes=1)
+
+    monkeypatch.setattr(broker, "subscribe", AsyncMock(side_effect=subscribe))
+    monkeypatch.setattr(broker, "unsubscribe", AsyncMock())
+    run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 65})
+    run(client, runner.opening_options.prepare, now[0])
+    run(client, runner.opening_options.prepare, now[0])
+    runner.start.assert_not_awaited()
+    assert runner.opening_options.watches[ACCOUNT] == set()
+
+
+def test_selector_retries_unconfirmed_subscription_even_with_another_watcher(client, monkeypatch):
+    runner = client.app.state.strategy_runner
+    service = runtime(client).service
+    broker = service.broker
+    call, put = option(24_200, "CE"), option(24_500, "PE")
+    monkeypatch.setattr(db, "utcnow", lambda: PREOPEN)
+    monkeypatch.setattr(service, "name", "fyers")
+    service.add_watcher(lambda: {call.symbol, put.symbol})
+    monkeypatch.setattr(broker, "get_option_contracts", AsyncMock(return_value=[call, put]))
+    monkeypatch.setattr(broker, "stream_index_snapshot", Mock(return_value=(24_342, int(PREOPEN.timestamp()))))
+    monkeypatch.setattr(broker, "unconfirmed_subscriptions", Mock(return_value={call.symbol}), raising=False)
+    monkeypatch.setattr(broker, "subscribe", AsyncMock())
+    monkeypatch.setattr(broker, "unsubscribe", AsyncMock())
+    monkeypatch.setattr(runner, "start", AsyncMock())
+
+    run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 65})
+    run(client, runner.opening_options.prepare, PREOPEN)
+
+    assert mock_call([call.symbol]) in broker.subscribe.await_args_list
+    assert mock_call([put.symbol]) not in broker.subscribe.await_args_list
+    assert runner.start.await_count == 2
 
 
 @pytest.mark.parametrize("side", ["CE", "PE"])
