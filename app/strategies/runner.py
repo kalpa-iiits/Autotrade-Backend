@@ -1018,8 +1018,9 @@ class StrategyContext:
         if depth is None or below_limit is not None and depth.bid >= below_limit:
             return None
         tick = _option_tick_kwargs(self._inst, self.symbol).get("tick", OPTION_TICK)
-        limit = option_limit_price(depth.bid, Side.SELL, self._runner.settings.option_exit_limit_buffer_pct,
-                                   tick=tick)
+        limit = option_limit_price(
+            depth.bid, Side.SELL, self._runner.settings.opening_option_exit_limit_buffer_pct, tick=tick,
+        )
         quote_observed = monotonic() - (depth.age_ms or 0) / 1000
         if not await self.persist_opening_exit_intent(
             reason, overlap=overlap, fallback_limit=limit, replacement_order_id=replacement_order_id,
@@ -6055,6 +6056,10 @@ class StrategyRunner:
             signal.message = f"Stop at {trigger_price:.2f}, limit {limit_price:.2f}"
         elif option:
             tick_kwargs = _option_tick_kwargs(inst, signal.symbol)
+            exit_buffer_pct = (
+                self.settings.opening_option_exit_limit_buffer_pct if opening
+                else self.settings.option_exit_limit_buffer_pct
+            )
             self._mark_execution_stage(inst, "pricing_started")
             priced = None
             if best_age_ms is not None and not buffered_exit:
@@ -6076,7 +6081,7 @@ class StrategyRunner:
             if (opening_exit_fallback_limit is not None and opening and closing and reduce_only
                     and side == Side.SELL and isfinite(opening_exit_fallback_limit) and opening_exit_fallback_limit > 0
                     and (priced is None or priced.bid is None)):
-                buffer_pct = self.settings.option_exit_limit_buffer_pct
+                buffer_pct = exit_buffer_pct
                 depth = await self._stream_depth(
                     inst.account_id, signal.symbol, max_age=self.settings.option_exit_stream_bbo_max_age,
                 )
@@ -6096,8 +6101,7 @@ class StrategyRunner:
                         "validated_pre_cancel_bid", buffer_pct,
                     )
             if priced is None and (best_age_ms is None or closing):
-                buffer_pct = (self.settings.option_exit_limit_buffer_pct if closing
-                              else self.settings.option_limit_buffer_pct)
+                buffer_pct = exit_buffer_pct if closing else self.settings.option_limit_buffer_pct
                 priced = await self._option_price(
                     inst.account_id, signal.symbol, side, buffer_pct,
                     use_cache=bool(
@@ -6602,6 +6606,7 @@ class StrategyRunner:
         cfg = self.settings
         trade_during_reconciliation = inst.strategy is not None and inst.strategy.trade_during_reconciliation
         opening_close = closing and self._opening_leg(inst, symbol)
+        exit_buffer_pct = cfg.opening_option_exit_limit_buffer_pct if opening_close else cfg.option_exit_limit_buffer_pct
 
         def before_opening_modify() -> None:
             if order_id not in inst.pending_order_ids:
@@ -6658,8 +6663,7 @@ class StrategyRunner:
                 continue
             checks += 1
             try:
-                buffer_pct = (cfg.option_exit_limit_buffer_pct if closing
-                              else cfg.option_limit_buffer_pct)
+                buffer_pct = exit_buffer_pct if closing else cfg.option_limit_buffer_pct
                 priced = await self._option_price(
                     inst.account_id, symbol, side, buffer_pct=buffer_pct,
                     use_cache=True, prefer_depth=True, closing=closing,

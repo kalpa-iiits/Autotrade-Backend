@@ -259,7 +259,7 @@ def opening_execution_context(*, stream_depth=None, rest_depth=None, limits=None
         opening_pending_buy_ids=set(), unknown_submission_ids=set(), position=65 * len(limits),
     )
     runner = SimpleNamespace(
-        settings=SimpleNamespace(option_exit_stream_bbo_max_age=0.25, option_exit_limit_buffer_pct=1),
+        settings=SimpleNamespace(option_exit_stream_bbo_max_age=0.25, opening_option_exit_limit_buffer_pct=2),
         _stream_depth=AsyncMock(return_value=stream_depth),
         _depth=AsyncMock(return_value=rest_depth),
         _cancel_unfilled=AsyncMock(return_value=True),
@@ -284,13 +284,16 @@ def opening_execution_context(*, stream_depth=None, rest_depth=None, limits=None
     return runner_module.StrategyContext(runner, inst)
 
 
-@pytest.mark.parametrize("rest_bid, cancelled", [(139.95, True), (140, False), (None, False)])
-def test_stop_replacement_checks_rest_when_stream_has_no_fresh_bid(rest_bid, cancelled):
+@pytest.mark.parametrize("rest_bid, fallback_limit", [(139, 136.20), (139.95, 137.15), (140, None), (None, None)])
+def test_stop_replacement_checks_rest_when_stream_has_no_fresh_bid(rest_bid, fallback_limit):
     depth = Depth(bid=rest_bid, ask=141, source="rest") if rest_bid is not None else None
     ctx = opening_execution_context(rest_depth=depth)
+    cancelled = fallback_limit is not None
     assert asyncio.run(ctx.release_broker_stop("1-point stop", bid_below_limit=True)) is cancelled
     ctx._runner._depth.assert_awaited_once_with(1, ctx.symbol, stream_max_age=0.25)
     assert ctx._runner._cancel_unfilled.await_count == int(cancelled)
+    if cancelled:
+        assert ctx.opening_exit_intent["fallback_limit"] == fallback_limit
 
 
 def test_overlap_replaces_only_stranded_old_stop():
@@ -326,7 +329,7 @@ def test_native_stop_release_needs_a_fresh_bid_and_durable_replacement_limit(rea
         ctx._runner.save_strategy_state.side_effect = original_save
 
         async def cancel(*args, **kwargs):
-            assert ctx.opening_exit_intent["fallback_limit"] == 198.0
+            assert ctx.opening_exit_intent["fallback_limit"] == 196.0
             assert ctx.opening_exit_intent["reason"] == reason
             ctx._inst.broker_stop_limits.clear()
             return True
@@ -338,7 +341,7 @@ def test_native_stop_release_needs_a_fresh_bid_and_durable_replacement_limit(rea
         assert ctx.opening_exit_intent["entry_order_id"] == "our-buy"
         assert ctx.strategy_state["opening_reference"] == 15_000
         await ctx.close_position(ctx.symbol, 65, reason)
-        assert ctx._runner.request.await_args.kwargs["opening_exit_fallback_limit"] == 198.0
+        assert ctx._runner.request.await_args.kwargs["opening_exit_fallback_limit"] == 196.0
         ctx._inst.entry_order_id = "later-buy"
         assert ctx.opening_exit_intent is None
         await ctx.close_position(ctx.symbol, 65, reason)
@@ -397,7 +400,7 @@ def test_only_terminal_cancelled_stop_slice_is_replaced_when_another_stop_keeps_
         assert runner.request.await_args.args[:3] == (inst, Side.SELL, 65)
         kwargs = runner.request.await_args.kwargs
         assert kwargs["opening_protection"] and kwargs["reduce_only"]
-        assert kwargs["opening_exit_fallback_limit"] == 198
+        assert kwargs["opening_exit_fallback_limit"] == 196
         assert kwargs["opening_exit_release_check"]()
         recovered = runner_module.StrategyContext(runner, inst)
         assert recovered.opening_released_exit_quantity(overlap=overlap) == 65
@@ -568,7 +571,7 @@ def test_unmodifiable_exit_is_cancelled_only_with_fresh_worse_bid_and_owned_posi
                            opening_reentry=None, strategy_state={})
     runner = SimpleNamespace(
         running={inst.id: inst}, _order_instances={(inst.account_id, order.id): inst},
-        settings=SimpleNamespace(option_exit_stream_bbo_max_age=0.25, option_exit_limit_buffer_pct=1.5),
+        settings=SimpleNamespace(option_exit_stream_bbo_max_age=0.25, opening_option_exit_limit_buffer_pct=2),
         _opening_order_reconciliation_block=Mock(return_value=position_error),
         _stream_depth=AsyncMock(return_value=Depth(bid=bid, ask=141, source="stream")),
         _depth=AsyncMock(return_value=None),

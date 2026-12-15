@@ -125,6 +125,7 @@ class Settings(BaseSettings):
     # three times the current spread (up to the cap) so a fast-moving quote is less likely to
     # turn into a resting order while the broker acknowledges it.
     option_exit_limit_buffer_pct: float = Field(1.0, ge=0)
+    opening_option_exit_limit_buffer_pct: float = Field(2.0, ge=0)
     option_exit_spread_multiplier: float = Field(3.0, ge=0)
     option_exit_max_buffer_pct: float = Field(2.0, ge=0)
     # A held option is already subscribed. Only use its streamed BBO this recently; older

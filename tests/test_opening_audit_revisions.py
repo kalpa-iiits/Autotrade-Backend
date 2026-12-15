@@ -93,6 +93,7 @@ def test_opening_exit_reprice_rechecks_coverage_after_waiting_for_capacity(clien
             release.set()
             await asyncio.wait_for(acquired.wait(), 1)
             modify.assert_not_awaited()
+            assert runner._option_price.await_args.kwargs["buffer_pct"] == 2
         finally:
             chase.cancel()
             await asyncio.gather(chase, return_exceptions=True)
