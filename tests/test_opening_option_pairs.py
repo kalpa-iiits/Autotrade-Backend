@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta
 from time import monotonic_ns
 from unittest.mock import AsyncMock, Mock
@@ -6,11 +7,12 @@ import pytest
 from sqlalchemy import select
 
 from app.accounts.models import BrokerAccount
+from app.brokers import OrderError
 from app.brokers.base import Depth, OptionContract
 from app.core import broker_service, db
+from app.orders.schemas import OrderStatus, OrderType, Side
 from app.strategies import runner as runner_module
 from app.strategies.builtin import nifty_open_reference_futures as opening
-from app.strategies.builtin import nifty_open_reference_futures_tp50 as opening_tp50
 from app.strategies.models import StrategyInstance
 from app.strategies.opening_option_pairs import (
     LEG_KEYS, NIFTY_SPOT, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, RELEASE_AT, select_pair,
@@ -67,8 +69,10 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
     service = runtime(client).service
     broker = service.broker
     monkeypatch.setattr(service, "name", "fyers")
+    # This replay compresses an opening session into a few wall-clock ticks.
+    monkeypatch.setattr(service._orders_limit, "acquire", AsyncMock())
     now = [PREOPEN - timedelta(minutes=1)]
-    for module in (db, opening, opening_tp50, runner_module, broker_service):
+    for module in (db, opening, runner_module, broker_service):
         monkeypatch.setattr(module, "utcnow", lambda: now[0])
     payload = {"account_id": ACCOUNT}
     if deployment_key is not None:
@@ -138,11 +142,23 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
     assert runner.running[ids["CE"]].symbol == call.symbol
     assert runner.running[ids["PE"]].symbol == put.symbol
 
-    async def tick(contract, price):
+    async def settle_actions(inst):
+        while True:
+            await inst.ticks.join()
+            if inst.broker_stop_action is None:
+                return
+            await asyncio.wait_for(asyncio.shield(inst.broker_stop_action), 1)
+
+    async def tick(contract, price, received_ns=None, *, settle=True):
         broker.prices[contract.symbol] = price
-        await runner.on_tick(ACCOUNT, contract.symbol, price, at=now[0], received_ns=monotonic_ns(),
+        await runner.on_tick(ACCOUNT, contract.symbol, price, at=now[0],
+                             received_ns=received_ns if received_ns is not None else monotonic_ns(),
                              traded_epoch=int(now[0].timestamp()))
-        await runner.running[ids[contract.kind]].ticks.join()
+        inst = runner.running[ids[contract.kind]]
+        if settle:
+            await settle_actions(inst)
+        else:
+            await inst.ticks.join()
 
     now[0] = PREOPEN + timedelta(minutes=1)
     run(client, tick, call, 120)
@@ -156,6 +172,17 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
     run(client, tick, put, 105.55)
     assert runner.running[ids["PE"]].position == 195
     rest_depth.assert_not_called()
+    now[0] += timedelta(milliseconds=250)
+    run(client, tick, call, 120.60)
+    run(client, tick, put, 105.65)
+    stops = {order.symbol: order for order in broker.orders.values()
+             if order.order_type == OrderType.SL}
+    assert set(stops) == {call.symbol, put.symbol}
+    for contract, quantity, trigger in ((call, 65, 119.50), (put, 195, 104.55)):
+        stop = stops[contract.symbol]
+        assert (stop.side, stop.status, stop.quantity) == (Side.SELL, OrderStatus.OPEN, quantity)
+        assert stop.trigger_price == pytest.approx(trigger)
+        assert stop.limit_price == pytest.approx(trigger - 9)
 
     async def checkpoints():
         await runner.drain()
@@ -166,6 +193,8 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
     saved = run(client, checkpoints)
     assert saved[ids["CE"]]["opening_reference"] == 12_000
     assert saved[ids["PE"]]["opening_reference"] == 10_500
+    assert saved[ids["CE"]]["day_open"] == 12_000
+    assert saved[ids["PE"]]["day_open"] == 10_500
     timing = client.get(f"/api/strategies/{ids['CE']}/latency", headers=AUTH).json()["tick_to_dispatch"]
     assert timing["samples"] == 1
     assert timing["p50_ms"] == timing["p95_ms"] == timing["p99_ms"]
@@ -174,6 +203,7 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
     run(client, runner.start, ids["CE"])
     recovered = runner.running[ids["CE"]]
     assert recovered.position == 65
+    assert recovered.broker_stop_limits == {stops[call.symbol].id: 110.50}
     assert recovered.strategy.opening_status(now[0]) == "Opening reference captured"
     assert snapshot.call_count == 1
 
@@ -191,9 +221,37 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
     now[0] += timedelta(seconds=1)
     run(client, tick, put, 105.50 + target)
     assert runner.running[ids["PE"]].position == 195
-    run(client, tick, put, 105.60 + target)
+    async def target_during_delayed_cancel():
+        requested, confirmed = asyncio.Event(), asyncio.Event()
+        real_cancel = broker.cancel_order
+        original = stops[put.symbol]
+        inst = runner.running[ids["PE"]]
+
+        async def delayed_cancel(order_id):
+            assert order_id == original.id
+            requested.set()
+            await confirmed.wait()
+            return await real_cancel(order_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(broker, "cancel_order", delayed_cancel)
+            try:
+                await asyncio.wait_for(tick(put, 105.60 + target, settle=False), 1)
+                await asyncio.wait_for(requested.wait(), 1)
+                now[0] += timedelta(milliseconds=25)
+                await asyncio.wait_for(tick(put, 105.45 + target, settle=False), 1)
+                assert inst.last_price == 105.45 + target
+                assert inst.position == 195
+                assert sum(order.symbol == put.symbol and order.side == Side.SELL
+                           for order in broker.orders.values()) == 1
+            finally:
+                confirmed.set()
+            await asyncio.wait_for(settle_actions(inst), 1)
+
+    run(client, target_during_delayed_cancel)
     run(client, runner.drain)
     assert runner.running[ids["PE"]].position == 0
+    assert broker.orders[stops[put.symbol].id].status == OrderStatus.CANCELLED
     release_at = datetime.combine(PREOPEN.date(), RELEASE_AT, opening.IST)
     unsubscribe.reset_mock()
     assert not run(client, runner.opening_options.release_flat_legs, release_at - timedelta(seconds=1))
@@ -207,7 +265,26 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
     assert pe["symbol"] == NIFTY_SPOT and pe["opening_option"]["selected_on"] is None
     assert ce["symbol"] == call.symbol and ce["opening_option"]["selected_on"] == PREOPEN.date().isoformat()
 
-    run(client, tick, call, 120.55 + target)
+    # A gap through the first limit can only send a replacement after FYERS
+    # confirms the old stop is terminal.
+    stop_id = stops[call.symbol].id
+    with monkeypatch.context() as patch:
+        patch.setattr(broker, "cancel_order", AsyncMock(side_effect=OrderError("Cancel not confirmed")))
+        run(client, tick, call, 108)
+    assert broker.orders[stop_id].status == OrderStatus.OPEN
+    assert recovered.position == 65
+    assert sum(order.symbol == call.symbol and order.side == Side.SELL
+               for order in broker.orders.values()) == 1
+    monkeypatch.setattr(broker, "get_depth", stream_depth)
+    now[0] += timedelta(milliseconds=250)
+    run(client, tick, call, 108)
+    assert broker.orders[stop_id].status == OrderStatus.CANCELLED
+    replacement, = [order for order in broker.orders.values()
+                    if order.symbol == call.symbol and order.side == Side.SELL
+                    and order.id != stop_id]
+    assert replacement.status == OrderStatus.FILLED
+    assert replacement.quantity == 65
+    assert replacement.limit_price < stops[call.symbol].limit_price
     run(client, runner.drain)
     run(client, runner.stop, ids["CE"])  # Also clear a settled leg whose worker already stopped.
     assert not run(client, runner.opening_options.release_flat_legs, release_at + timedelta(seconds=2))
@@ -229,13 +306,133 @@ def test_one_snapshot_starts_independent_stream_only_legs(client, monkeypatch, d
     assert set(runner.running) == set(ids.values())
     assert runner.running[ids["CE"]].strategy.ctx.quantity == 50
     assert runner.running[ids["PE"]].strategy.ctx.quantity == 650
-    assert all("opening_reference" not in state for state in run(client, checkpoints).values())
+    assert all(
+        not {"opening_reference", "day_open"} & state.keys()
+        for state in run(client, checkpoints).values()
+    )
     now[0] += timedelta(minutes=1)
     run(client, tick, call, 123)
     run(client, tick, put, 108)
     fresh = run(client, checkpoints)
     assert fresh[ids["CE"]]["opening_reference"] == 12_300
     assert fresh[ids["PE"]]["opening_reference"] == 10_800
+
+    now[0] += timedelta(seconds=1)
+    run(client, tick, call, 130)
+    now[0] += timedelta(milliseconds=250)
+    run(client, tick, call, 130.10)
+    leg = runner.running[ids["CE"]]
+    assert leg.position == 50
+    old_stop_id, = leg.broker_stop_limits
+    now[0] += timedelta(milliseconds=250)
+    run(client, tick, call, 128.50)
+    assert broker.orders[old_stop_id].status == OrderStatus.OPEN
+    assert broker.orders[old_stop_id].filled_quantity == 0
+
+    # The overlap uses the existing position cap, even when the old sell is working.
+    with monkeypatch.context() as patch:
+        patch.setattr(leg.config, "max_position", 75)
+        now[0] += timedelta(milliseconds=250)
+        run(client, tick, call, 131)
+        assert leg.position == 50 and leg.opening_reentry is None
+    now[0] += timedelta(milliseconds=250)
+    run(client, tick, call, 132)
+    async def wait_for_overlap():
+        while leg.position != 100:
+            await asyncio.sleep(0.01)
+
+    async def wait_for_confirmed_overlap():
+        await asyncio.wait_for(wait_for_overlap(), 1)
+        await settle_actions(leg)
+
+    run(client, wait_for_confirmed_overlap)
+    assert leg.opening_reentry.exit_order_id == old_stop_id
+    assert leg.opening_reentry.entry_price == pytest.approx(132)
+    assert broker.orders[old_stop_id].filled_quantity == 0
+    new_buy_id = leg.opening_reentry.entry_order_id
+    now[0] += timedelta(milliseconds=250)
+    run(client, tick, call, 132.10)
+    assert leg.position == 100
+    assert leg.opening_reentry.entry_order_id == new_buy_id
+
+    run(client, runner.drain)
+    run(client, runner.stop, ids["CE"])
+    run(client, runner.start, ids["CE"])
+    leg = runner.running[ids["CE"]]
+    assert leg.position == 100
+    assert leg.opening_reentry.exit_order_id == old_stop_id
+    assert leg.opening_reentry.entry_order_id == new_buy_id
+
+    # The simulated broker missed the trigger tick because tick() only drives the
+    # strategy. Activate that original stop and fill it at the recovered bid.
+    broker._triggered.add(old_stop_id)
+    run(client, broker._match_limit_orders)
+    run(client, settle_actions, leg)
+    assert broker.orders[old_stop_id].status == OrderStatus.FILLED
+    assert leg.position == 50 and leg.opening_reentry is None
+    assert leg.symbol_entry_fills[call.symbol][0] == pytest.approx(132)
+    fresh_stop_id, = leg.broker_stop_limits
+    assert broker.orders[fresh_stop_id].trigger_price == pytest.approx(131)
+    assert broker.orders[fresh_stop_id].limit_price == pytest.approx(122)
+
+    # Exercise the usual stop and TP50's own target while the old sell is still open.
+    now[0] += timedelta(milliseconds=250)
+    run(client, tick, call, 130.50)
+    now[0] += timedelta(milliseconds=250)
+    run(client, tick, call, 134)
+    assert leg.position == 100 and broker.orders[fresh_stop_id].filled_quantity == 0
+    now[0] += timedelta(milliseconds=250)
+    exit_price = 134 + target if target == 50 else 132.90
+    run(client, tick, call, exit_price, leg.opening_reentry.entry_received_ns - 1)
+    assert leg.position == 100 and broker.orders[fresh_stop_id].status == OrderStatus.OPEN
+    if target == 50:
+        run(client, tick, call, exit_price - 0.05)
+        assert leg.position == 100 and broker.orders[fresh_stop_id].status == OrderStatus.OPEN
+    run(client, tick, call, exit_price)
+    now[0] += timedelta(milliseconds=250)
+    run(client, tick, call, exit_price)
+    assert broker.orders[fresh_stop_id].status == OrderStatus.CANCELLED
+    assert leg.position == 0
+    exits = [order for order in broker.orders.values()
+             if order.symbol == call.symbol and order.side == Side.SELL
+             and order.quantity == 100]
+    assert len(exits) == 1 and exits[0].status == OrderStatus.FILLED
+
+    now[0] += timedelta(milliseconds=250)
+    run(client, tick, call, 123)
+    now[0] += timedelta(milliseconds=250)
+    run(client, tick, call, 136)
+    now[0] += timedelta(milliseconds=250)
+    run(client, tick, call, 136.10)
+    preceding_stop, = leg.broker_stop_limits
+    now[0] += timedelta(milliseconds=250)
+    run(client, tick, call, 134.50)
+    async def fill_previous_sell_first():
+        real_place = broker.place_order
+        dispatched = asyncio.Event()
+
+        async def previous_sell_fills_before_the_new_buy(request):
+            if request.side == Side.BUY and request.symbol == call.symbol:
+                assert broker.orders[preceding_stop].status == OrderStatus.OPEN
+                assert leg.opening_reentry.exit_order_id == preceding_stop
+                broker._triggered.add(preceding_stop)
+                await broker._match_limit_orders()
+                assert leg.position == 0
+                dispatched.set()
+            return await real_place(request)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(broker, "place_order", previous_sell_fills_before_the_new_buy)
+            now[0] += timedelta(milliseconds=250)
+            await tick(call, 138, settle=False)
+            await asyncio.wait_for(dispatched.wait(), 1)
+            await settle_actions(leg)
+
+    run(client, fill_previous_sell_first)
+    assert leg.position == 50 and leg.opening_reentry is None
+    assert leg.symbol_entry_fills[call.symbol][0] == pytest.approx(138)
+    successor_stop, = leg.broker_stop_limits
+    assert broker.orders[successor_stop].trigger_price == pytest.approx(137)
 
     reset = client.patch(f"/api/strategies/{ids['PE']}", headers=AUTH, json={"fixed_quantity": None})
     assert reset.status_code == 200 and reset.json()["fixed_quantity"] is None

@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 OPEN_REFERENCE_KEY = "nifty-open-reference-futures-1pt"
+BROKER_STOP_REASON = "Opening reference broker stop"
 OPEN_REFERENCE_TP50_KEY = "nifty-open-reference-futures-1pt-tp50"
 LEG_KEYS = {side: f"nifty-open-reference-auto-{side.lower()}" for side in ("CE", "PE")}
 TP50_LEG_KEYS = {side: f"{key}-tp50" for side, key in LEG_KEYS.items()}
