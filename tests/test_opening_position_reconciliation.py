@@ -11,7 +11,7 @@ from app.strategies.runner import BrokerStateMismatch, OpeningPositionMismatch, 
 from tests.conftest import ACCOUNT, run, runtime
 
 
-def test_opening_stops_reconcile_margin_separately_from_intraday(client, monkeypatch):
+def test_opening_startup_cancels_owned_stops_and_reconciles_margin_separately_from_intraday(client, monkeypatch):
     runner = client.app.state.strategy_runner
     service = runtime(client).service
     broker = service.broker
@@ -50,12 +50,11 @@ def test_opening_stops_reconcile_margin_separately_from_intraday(client, monkeyp
         monkeypatch.setattr(broker, "get_positions", positions)
         for config in instances:
             await runner._reconcile_startup(config, service, attribute_exits=False)
-        assert all(broker.orders[stop.id].status == OrderStatus.OPEN for stop in stops)
+        assert all(broker.orders[stop.id].status == OrderStatus.CANCELLED for stop in stops)
 
         external = await place(Side.SELL, OrderType.SL, Product.INTRADAY)
         for config in instances:
             await runner._reconcile_startup(config, service, attribute_exits=False)
-        assert all(broker.orders[stop.id].status == OrderStatus.OPEN for stop in stops)
         assert broker.orders[external.id].status == OrderStatus.OPEN
 
         for product in (Product.DELIVERY, None):
@@ -72,13 +71,11 @@ def test_opening_stops_reconcile_margin_separately_from_intraday(client, monkeyp
         positions.side_effect = [shortfall, [margin, intraday]]
         with pytest.raises(OpeningPositionMismatch):
             await runner._reconcile_startup(instances[0], service, attribute_exits=False)
-        assert all(broker.orders[stop.id].status == OrderStatus.OPEN for stop in stops)
 
         positions.side_effect = None
         positions.return_value = shortfall
         with pytest.raises(OpeningPositionMismatch, match="strategy ledger 130, broker 65"):
             await runner._reconcile_startup(instances[0], service, attribute_exits=False)
-        assert all(broker.orders[stop.id].status == OrderStatus.CANCELLED for stop in stops)
         assert broker.orders[external.id].status == OrderStatus.OPEN
 
     run(client, exercise)

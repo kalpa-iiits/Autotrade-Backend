@@ -314,6 +314,10 @@ class Broker(ABC):
         self, symbol: str, *, max_age: float | None = None,
     ) -> Depth | None:
         """Return only a fresh streamed BBO, without making a REST request."""
+        return self.stream_depth_snapshot(symbol, max_age=max_age)
+
+    def stream_depth_snapshot(self, symbol: str, *, max_age: float | None = None) -> Depth | None:
+        """Read the broker's local streaming book without I/O."""
         return None
 
     def stream_index_snapshot(self, symbol: str) -> tuple[float, int] | None:

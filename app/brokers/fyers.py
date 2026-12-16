@@ -1806,7 +1806,7 @@ class FyersBroker(Broker):
             bid_quantity=quantity(bid), ask_quantity=quantity(ask),
         )
 
-    async def get_stream_depth(
+    def stream_depth_snapshot(
         self, symbol: str, *, max_age: float | None = None,
     ) -> Depth | None:
         """Fresh full-mode WebSocket BBO only; never falls back to REST."""
