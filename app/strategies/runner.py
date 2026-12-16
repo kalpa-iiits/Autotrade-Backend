@@ -57,7 +57,10 @@ from app.strategies.broker_exit_reconciliation import EXIT_RECONCILIATION_SOURCE
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import NIFTY_OPTION_SYMBOL, OPTION_SYMBOL
 from app.strategies.models import StrategyInstance, StrategySignal
-from app.strategies.opening_option_pairs import BROKER_STOP_REASON, SIDES, OpeningOptionPairs
+from app.strategies.opening_option_pairs import (
+    BROKER_STOP_REASON, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, PAIR_BY_LEG, SIDES, OpeningOptionPairs,
+)
+from app.strategies.opening_reference_hedges import HEDGE_KEY, NIFTY_FUTURE
 from app.trades.models import Fill, Position as TradePosition
 
 if TYPE_CHECKING:
@@ -66,6 +69,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 TERMINAL = {OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED}
+OPEN_REFERENCE_DEPLOYMENTS = {OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, *SIDES}
 OPTION_TICK = Decimal("0.05")
 # An option-chain response was just observed by CloudTrader and already contains executable
 # bid/ask fields. Reusing that very recent book avoids a redundant depth REST round trip on
@@ -482,6 +486,10 @@ class StrategyContext:
     def lot_size(self) -> int:
         return self._inst.lot_size
 
+    @property
+    def max_order_quantity(self) -> int:
+        return self._inst.config.max_order_qty
+
     def option_quantity(self, lot: int) -> int:
         """Use one current exchange lot by default, or the configured whole-lot quantity."""
         config = self._inst.config
@@ -698,14 +706,15 @@ class StrategyContext:
 
     async def close_position(
         self, symbol: str, quantity: int, reason: str, *, product: Product = Product.INTRADAY,
-        buffered: bool = False,
+        buffered: bool = False, submit_before: datetime | None = None,
     ) -> None:
         """Close a signed strategy position, rechecking that the order reduces exposure."""
         side = Side.SELL if quantity > 0 else Side.BUY
-        fallback = self._opening_exit_fallback() if side == Side.SELL and symbol == self.symbol else {}
+        intent = self.opening_exit_intent if side == Side.SELL and symbol == self.symbol else None
+        fallback = self._opening_exit_fallback() if intent and intent.get("reason") == reason else {}
         await self._runner.request(
             self._inst, side, abs(quantity), reason, symbol, product, reduce_only=True,
-            buffered_exit=buffered, **fallback,
+            buffered_exit=buffered, **fallback, **({"submit_before": submit_before} if submit_before else {}),
         )
 
     async def close_unprotected_opening_position(self, quantity: int, reason: str, *, product: Product) -> None:
@@ -738,8 +747,17 @@ class StrategyContext:
             )
 
     @property
-    def broker_stop_enabled(self) -> bool:
+    def async_opening_option_orders(self) -> bool:
         return self._inst.config.deployment_key in SIDES and self.broker_name == "fyers"
+
+    @property
+    def legacy_opening_stop_pending(self) -> bool:
+        return bool(self._inst.broker_stop_limits or self._inst.legacy_opening_stop_exit_ids)
+
+    async def cancel_legacy_opening_stops(self) -> None:
+        inst = self._inst
+        for order_id in tuple(inst.broker_stop_limits.keys() | inst.legacy_opening_stop_exit_ids):
+            await self._runner._cancel_unfilled(inst, order_id, "Opening-reference stop removed")
 
     @property
     def opening_exit_replacement_blocked(self) -> bool:
@@ -793,7 +811,7 @@ class StrategyContext:
         current = self.opening_exit_intent
         client_id = reentry.client_order_id if reentry is not None else None
         replacements = {}
-        if current and current.get("reentry_client_order_id") == client_id:
+        if current and current.get("reason") == reason and current.get("reentry_client_order_id") == client_id:
             if current.get("entry_order_id") in (None, entry_id):
                 if fallback_limit is None:
                     fallback_limit = current.get("fallback_limit")
@@ -901,8 +919,9 @@ class StrategyContext:
         return bool(self._inst.opening_pending_buy_ids)
 
     @property
-    def broker_stop_action_pending(self) -> bool:
-        return self._inst.broker_stop_action is not None or self.opening_overlap_stop_action_pending
+    def opening_ema_entry_pending(self) -> bool:
+        return any(self._runner._order_closing.get((self._inst.account_id, order_id)) is False
+                   for order_id in self._inst.pending_order_ids)
 
     @property
     def opening_entry_action(self) -> asyncio.Task | None:
@@ -913,20 +932,21 @@ class StrategyContext:
         return self.opening_entry_action is not None
 
     @property
-    def opening_overlap_stop_action_pending(self) -> bool:
-        return "overlap stop" in self._opening_actions
+    def opening_exit_action(self) -> asyncio.Task | None:
+        return self._opening_actions.get("exit")
+
+    @property
+    def opening_exit_action_pending(self) -> bool:
+        return self.opening_exit_action is not None
+
+    def start_opening_exit_action(self, action: Callable[..., Awaitable[object]], *args) -> None:
+        self._start_opening_action("exit", action, *args)
 
     def start_opening_entry_action(
         self, action: Callable[..., Awaitable[object]], *args, **kwargs,
     ) -> None:
         """Let exact fills and protective work run while a BUY's acknowledgement is pending."""
         self._start_opening_action("entry", action, *args, **kwargs)
-
-    def start_opening_overlap_stop_action(
-        self, action: Callable[..., Awaitable[object]], *args, **kwargs,
-    ) -> None:
-        """Protect newly owned re-entry units while an old sell action settles."""
-        self._start_opening_action("overlap stop", action, *args, **kwargs)
 
     def _start_opening_action(
         self, name: str, action: Callable[..., Awaitable[object]], *args, **kwargs,
@@ -954,26 +974,6 @@ class StrategyContext:
         await asyncio.gather(*tasks, return_exceptions=True)
         self._opening_actions.clear()
 
-    def start_broker_stop_action(
-        self, action: Callable[..., Awaitable[object]], *args, **kwargs,
-    ) -> None:
-        """Keep this leg's tick worker free while its single protective action awaits FYERS."""
-        inst = self._inst
-        if inst.broker_stop_action is not None:
-            return
-
-        async def run_action() -> None:
-            try:
-                await action(*args, **kwargs)
-            except Exception:
-                log.exception("Strategy %s: broker stop action failed", inst.id)
-            finally:
-                inst.broker_stop_action = None
-                if self._runner.running.get(inst.id) is inst and inst.ticks.empty():
-                    inst.enqueue(Clock(utcnow()))
-
-        inst.broker_stop_action = asyncio.create_task(run_action())
-
     @property
     def broker_stop_triggered(self) -> bool:
         return bool(self._inst.broker_stop_triggered_ids)
@@ -982,17 +982,6 @@ class StrategyContext:
         fill = self._inst.broker_stop_fill
         self._inst.broker_stop_fill = None
         return fill
-
-    async def arm_broker_stop(self, quantity: int, trigger: float, buffer: float, *,
-                              product: Product) -> None:
-        tick = _option_tick_kwargs(self._inst, self.symbol).get("tick", OPTION_TICK)
-        stop = option_limit_price(trigger, Side.SELL, 0, tick=tick)
-        limit = option_guard_price(float(Decimal(str(stop)) - Decimal(str(buffer))),
-                                   Side.SELL, tick=tick)
-        await self._runner.request(
-            self._inst, Side.SELL, quantity, BROKER_STOP_REASON, self.symbol, product,
-            reduce_only=True, broker_stop=(stop, limit), opening_protection=True,
-        )
 
     async def _fresh_opening_exit_depth(self) -> Depth | None:
         max_age = self._runner.settings.option_exit_stream_bbo_max_age
@@ -1160,6 +1149,75 @@ class StrategyContext:
         """Last traded price for an auxiliary instrument such as the held option."""
         return await self._runner._quote(self._inst.account_id, symbol)
 
+    def opening_reference_hedge_targets(self) -> dict[str, int]:
+        return self._runner.opening_reference_hedge_targets(self._inst.account_id)
+
+    def live_ema_basket(self, day: date):
+        from app.strategies.builtin.nifty_opening_ema_auto import LiveEmaBasket
+
+        key = (self._inst.account_id, PAIR_BY_LEG[self._inst.config.deployment_key], day)
+        baskets = self._runner.opening_options.ema_baskets
+        if key not in baskets:
+            baskets[key] = LiveEmaBasket()
+        return baskets[key]
+
+    async def opening_ema_fills(self, day: date) -> dict:
+        from app.strategies.builtin.nifty_opening_ema_auto import FillSummary
+
+        start = datetime.combine(day, time.min, IST)
+        async with db.session() as session:
+            rows = (await session.execute(
+                select(OrderRecord.id, OrderRecord.side, OrderRecord.filled_quantity,
+                       OrderRecord.filled_price, StrategySignal.reason)
+                .join(StrategySignal, StrategySignal.order_id == OrderRecord.id)
+                .where(StrategySignal.instance_id == self._inst.id, StrategySignal.outcome == "placed",
+                       OrderRecord.account_id == self._inst.account_id, OrderRecord.symbol == self.symbol,
+                       StrategySignal.at >= start, StrategySignal.at < start + timedelta(days=1))
+                .order_by(StrategySignal.at, StrategySignal.id)
+            )).all()
+            fills = (await session.execute(
+                select(Fill.order_id, Fill.quantity, Fill.price)
+                .where(Fill.account_id == self._inst.account_id, Fill.order_id.in_([row[0] for row in rows]))
+                .order_by(Fill.filled_at, func.length(Fill.id), Fill.id)
+            )).all() if rows else []
+        parts: dict[str, list[tuple[int, float]]] = {}
+        for order_id, units, price in fills:
+            parts.setdefault(order_id, []).append((units, float(price)))
+        return {
+            order_id: FillSummary(
+                Side(side), units or 0, float(price) if price is not None else None, reason,
+                tuple(parts.get(order_id, ())) if sum(qty for qty, _ in parts.get(order_id, ())) == units else (),
+            )
+            for order_id, side, units, price, reason in rows
+        }
+
+    def opening_hedge_spot(self, now: datetime) -> float | None:
+        service = self._runner.service(self._inst.account_id)
+        if service is None or not service.connected or service.broker is None:
+            return None
+        snapshot = service.broker.stream_index_snapshot(self.symbol)
+        if snapshot is None:
+            return None
+        spot, traded_epoch = snapshot
+        return spot if 0 <= now.timestamp() - traded_epoch <= 15 else None
+
+    async def opening_hedge_broker_book(self) -> tuple[dict[str, int], set[str]]:
+        service = self._runner.service(self._inst.account_id)
+        if service is None:
+            raise OrderError("Broker account not available")
+        broker = service.require()
+        async with asyncio.timeout(5):
+            positions, orders = await asyncio.gather(broker.get_positions(), broker.get_orders())
+        delivery: dict[str, int] = {}
+        for position in positions:
+            if position.product == Product.DELIVERY:
+                delivery[position.symbol] = delivery.get(position.symbol, 0) + position.quantity
+        open_symbols = {
+            order.symbol for order in orders
+            if order.status not in TERMINAL and order.product in (None, Product.DELIVERY)
+        }
+        return delivery, open_symbols
+
     async def executable_quote(self, symbol: str, side: str):
         """Fresh executable option price, timestamped when the broker response is observed."""
         depth = await self._runner._depth(self._inst.account_id, symbol)
@@ -1186,6 +1244,13 @@ class StrategyContext:
             float(price), utcnow(), depth.source or "stream",
             bid=float(depth.bid), ask=float(depth.ask),
         )
+
+    def has_fresh_stream_bbo(self, max_age_ms: float) -> bool:
+        service = self._runner.service(self._inst.account_id)
+        if service is None or not service.connected or service.broker is None:
+            return False
+        depth = service.broker.stream_depth_snapshot(self.symbol, max_age=max_age_ms / 1_000)
+        return bool(depth and depth.source == "stream" and self._runner._fresh_option_bbo(depth, max_age_ms))
 
     async def latest_option_fill(self, symbol: str, after: datetime) -> float | None:
         """Most recent completed sell fill for this instance's option audit trail."""
@@ -1313,10 +1378,10 @@ class RunningInstance:
         self.pending_order_ids: set[str] = set()
         self.broker_stop_limits: dict[str, float] = {}
         self.broker_stop_triggered_ids: set[str] = set()
+        self.legacy_opening_stop_exit_ids: set[str] = set()
         self.opening_pending_buy_ids: set[str] = set()
         self.opening_pending_sell_remaining: dict[str, int] = {}
         self.broker_stop_fill: tuple[float, float] | None = None
-        self.broker_stop_action: asyncio.Task[None] | None = None
         self.opening_reentry: OpeningOptionReentry | None = None
         # A transport failure after sending is not a rejection. Block another strategy request
         # until the same client id is found/retried, so an exit can never be duplicated.
@@ -1912,7 +1977,11 @@ class StrategyRunner:
             for dep in deployments:
                 wanted = dep.settings()
                 for row in by_key.get(dep.key, []):
-                    changed = any(getattr(row, k) != v for k, v in wanted.items())
+                    # An auto option leg's display name does not affect its trading settings.
+                    changed = any(
+                        getattr(row, k) != v for k, v in wanted.items()
+                        if k != "label" or dep.key not in SIDES
+                    )
                     for k, v in wanted.items():
                         setattr(row, k, v)
                     if changed and row.auto_armed:
@@ -2171,6 +2240,7 @@ class StrategyRunner:
                     & (OrderRecord.id == StrategySignal.order_id),
                 )
                 .where(
+                    StrategyInstance.deployment_key != HEDGE_KEY,
                     or_(
                         StrategyInstance.status.in_(("stopped", "archived", "removed")),
                         (
@@ -3482,24 +3552,19 @@ class StrategyRunner:
         )
         if dep.strategy.track_primary_entry_fill:
             await self._restore_primary_entry_fill(inst)
-        if config.deployment_key in SIDES and inst.pending_order_ids:
-            async with db.session() as s:
-                stops = (await s.execute(
-                    select(OrderRecord.id, OrderRecord.limit_price, OrderRecord.order_type,
-                           OrderRecord.filled_quantity, StrategySignal.timings)
-                    .join(StrategySignal, StrategySignal.order_id == OrderRecord.id)
-                    .where(OrderRecord.account_id == inst.account_id,
-                           OrderRecord.id.in_(inst.pending_order_ids),
-                           StrategySignal.instance_id == inst.id,
-                           StrategySignal.reason == BROKER_STOP_REASON)
-                )).all()
-            for order_id, limit, order_type, filled, timings in stops:
+        if config.deployment_key in OPEN_REFERENCE_DEPLOYMENTS and inst.pending_order_ids:
+            for order_id, limit, order_type, filled, timings, reason in await self._legacy_opening_stop_orders(config):
+                if order_id not in inst.pending_order_ids:
+                    continue
+                self._order_closing[(inst.account_id, order_id)] = True
+                if reason != BROKER_STOP_REASON:
+                    inst.legacy_opening_stop_exit_ids.add(order_id)
+                    continue
                 inst.broker_stop_limits[order_id] = float(
                     limit or (timings or {}).get("broker_stop_limit_price") or 0
                 )
                 if order_type == OrderType.LIMIT.value or filled:
                     inst.broker_stop_triggered_ids.add(order_id)
-                self._order_closing[(inst.account_id, order_id)] = True
         if config.deployment_key in SIDES and (inst.position or inst.pending_order_ids):
             await self._restore_opening_reentry(inst)
         inst.orders_today = await self._orders_today(instance_id)
@@ -3571,6 +3636,18 @@ class StrategyRunner:
                 # Stays running; the broker re-subscribes watched symbols when it (re)connects.
                 log.warning("Strategy %s: could not subscribe %s: %s", instance_id, watched, e)
 
+    async def _legacy_opening_stop_orders(self, config: StrategyInstance) -> list:
+        async with db.session() as session:
+            return list((await session.execute(
+                select(OrderRecord.id, OrderRecord.limit_price, OrderRecord.order_type,
+                       OrderRecord.filled_quantity, StrategySignal.timings, StrategySignal.reason)
+                .join(StrategySignal, StrategySignal.order_id == OrderRecord.id)
+                .where(OrderRecord.account_id == config.account_id, OrderRecord.symbol == config.symbol,
+                       OrderRecord.status.not_in([status.value for status in TERMINAL]),
+                       StrategySignal.instance_id == config.id, StrategySignal.outcome == "placed",
+                       StrategySignal.reason.in_((BROKER_STOP_REASON, "1-point stop", "Re-entry 1-point stop")))
+            )).all())
+
     async def _reconcile_startup(
         self, config: StrategyInstance, service: BrokerService, *, attribute_exits: bool,
     ) -> None:
@@ -3593,6 +3670,13 @@ class StrategyRunner:
             raise BrokerUnavailable(f"Broker order reconciliation failed: {service.last_resync_error}")
         if not service.records_reliable():
             raise BrokerUnavailable("Trade ledger has unsaved broker updates")
+        if config.deployment_key in OPEN_REFERENCE_DEPLOYMENTS:
+            stops = await self._legacy_opening_stop_orders(config)
+            for order_id in dict.fromkeys(row[0] for row in stops):
+                try:
+                    await service.cancel_order(order_id)
+                except Exception as error:
+                    log.info("Strategy %s: legacy stop %s remains pending cancellation: %s", config.id, order_id, error)
         try:
             external_longs = await self._reconcile_broker_state(config, service)
         except OpeningPositionMismatch as mismatch:
@@ -3682,6 +3766,29 @@ class StrategyRunner:
             key for key, dep in self.deployments.items()
             if dep.strategy.keep_running_on_reconciliation_error
         }
+
+    def opening_reference_hedge_targets(self, account_id: int) -> dict[str, int]:
+        if account_id in self.opening_options.paused_accounts:
+            return {}
+        totals = {"CE": 0, "PE": 0} | self.opening_options.hedge_armed_units.get(account_id, {})
+        for inst in self.running.values():
+            if inst.account_id != account_id or inst.config.deployment_key not in OPEN_REFERENCE_DEPLOYMENTS:
+                continue
+            if inst.config.deployment_key in SIDES and not self.opening_options.entry_enabled(inst.config):
+                continue
+            if NIFTY_OPTION_SYMBOL.fullmatch(inst.symbol):
+                sides = (inst.symbol[-2:],)
+            elif NIFTY_FUTURE.fullmatch(inst.symbol):
+                sides = ("CE", "PE")
+            else:
+                continue
+            quantity = inst.strategy.ctx.quantity
+            if inst.lot_size and quantity > 0 and quantity % inst.lot_size == 0:
+                for side in sides:
+                    totals[side] += quantity
+        if not any(totals.values()):
+            return {}
+        return {side: quantity or max(totals.values()) for side, quantity in totals.items()}
 
     def strategy_active(self, row: StrategyInstance) -> bool:
         return row.id in self.running or row.status == "running" or (
@@ -4315,13 +4422,6 @@ class StrategyRunner:
                 await worker
             except asyncio.CancelledError:
                 pass
-        if action := inst.broker_stop_action:
-            action.cancel()
-            try:
-                await action
-            except asyncio.CancelledError:
-                pass
-            inst.broker_stop_action = None
         while not inst.ticks.empty():  # unblock anyone waiting in drain()
             inst.ticks.get_nowait()
             inst.ticks.task_done()
@@ -4670,6 +4770,9 @@ class StrategyRunner:
                     inst.entry_order_id = order.id
             if order.filled_price is not None and (tracks_primary or order.symbol == inst.symbol):
                 inst.last_fill_price = float(order.filled_price)
+        if filled and (observe := getattr(inst.strategy, "on_opening_ema_order", None)) is not None:
+            pending = self._pending_submissions.get((inst.account_id, order.client_order_id))
+            observe(order, pending.signal.reason if pending is not None else None)
         if (new > 0 or basis_recovered) and inst.worker is not None and not inst.worker.done():
             # A partial fill or its later pricing can make more units eligible for protection.
             inst.enqueue(Clock(utcnow()))
@@ -4695,6 +4798,7 @@ class StrategyRunner:
         if order.status in TERMINAL:
             inst.broker_stop_limits.pop(order.id, None)
             inst.broker_stop_triggered_ids.discard(order.id)
+            inst.legacy_opening_stop_exit_ids.discard(order.id)
             inst.pending_primary_fill_averages.pop(order.id, None)
             unbound = self._unbound_submission_ids.get((inst.account_id, order.symbol))
             if unbound is not None and order.client_order_id in unbound:
@@ -4823,6 +4927,10 @@ class StrategyRunner:
 
     def _start_stopped_entry_containment(self, inst: RunningInstance, order: Order) -> None:
         """Undo fills that arrived only after a risk-increasing entry's strategy was stopped."""
+        if inst.config.deployment_key == HEDGE_KEY:
+            # A filled overnight hedge is retained for its expiry-day exit even if the buy
+            # races the cancellation of its unfilled remainder.
+            return
         key = (inst.account_id, order.id)
         # Claim synchronously, with no await between the check and assignment. Recovery uses the
         # same key, so whichever path observes the original order first is the sole close owner.
@@ -5800,7 +5908,7 @@ class StrategyRunner:
         return None
 
     @staticmethod
-    def _fresh_option_bbo(priced: OptionPrice, max_age_ms: float) -> bool:
+    def _fresh_option_bbo(priced: OptionPrice | Depth, max_age_ms: float) -> bool:
         return (
             priced.age_ms is not None and 0 <= priced.age_ms <= max_age_ms
             and priced.bid is not None and priced.ask is not None
@@ -6019,10 +6127,11 @@ class StrategyRunner:
                 inst, signal.symbol, side, quantity,
             )
         trade_during_reconciliation = inst.strategy is not None and inst.strategy.trade_during_reconciliation
+        basket_entry = getattr(inst.strategy, "opening_ema_entry_allowed", None)
         reversal_from = 0
         signed_quantity = quantity if side == Side.BUY else -quantity
         if (
-            trade_during_reconciliation and signal.symbol == inst.symbol
+            (trade_during_reconciliation or basket_entry is not None) and signal.symbol == inst.symbol
             and inst.position * (inst.position + signed_quantity) < 0
         ):
             reversal_from = inst.position
@@ -6375,6 +6484,9 @@ class StrategyRunner:
             if (opening and not closing and
                     (self._shutting_down or self.running.get(inst.id) is not inst)):
                 raise OrderError("The opening strategy stopped before entry dispatch")
+            if not closing and basket_entry is not None:
+                if not basket_entry(side, quantity):
+                    raise OrderError("The EMA basket stopped or its exposure changed before entry dispatch")
             if reversal_from and inst.position != reversal_from:
                 raise OrderError("Position changed before reversal dispatch")
             if reduce_only and not self._is_closing_order(inst, signal.symbol, side, quantity):
@@ -6388,7 +6500,8 @@ class StrategyRunner:
             if opening and side == Side.BUY and not closing:
                 if inst.opening_pending_buy_ids or inst.unknown_submission_ids or inst.opening_reentry is not None:
                     raise OrderError("An opening entry is already being tracked")
-                if not reentry_exit_order_ids and (inst.position or inst.pending_order_ids):
+                if (not reentry_exit_order_ids
+                        and (inst.pending_order_ids or inst.position and not (basket_entry is not None and reversal_from))):
                     raise OrderError("Owned exposure changed before opening entry dispatch")
             if reentry_exit_order_ids:
                 if (
@@ -6882,7 +6995,8 @@ class StrategyRunner:
                 OrderRecord.id.in_(inst.pending_order_ids),
             )))
         for row in rows:
-            if (row.id in inst.broker_stop_limits or row.order_type != OrderType.LIMIT.value
+            if (row.id in inst.broker_stop_limits or row.id in inst.legacy_opening_stop_exit_ids
+                    or row.order_type != OrderType.LIMIT.value
                     or not OPTION_SYMBOL.search(row.symbol) or row.limit_price is None):
                 continue
             side = Side(row.side)

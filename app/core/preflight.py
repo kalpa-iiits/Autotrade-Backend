@@ -11,7 +11,7 @@ from app.core.market import IST
 from app.orders.models import OrderRecord
 from app.orders.schemas import OrderStatus
 from app.strategies.models import StrategyInstance, StrategySignal
-from app.strategies.opening_option_pairs import SIDES, WARM_UP
+from app.strategies.opening_option_pairs import SIDES
 from app.trades.models import Position
 
 
@@ -51,7 +51,7 @@ async def _check_managed_database() -> None:
 async def check_opening_strategy_restart(now: datetime | None = None) -> None:
     """Keep armed opening strategies online from pre-open selection through the last close."""
     now = (now or datetime.now(IST)).astimezone(IST)
-    if now.weekday() >= 5 or not WARM_UP <= now.time() < time(15, 45):
+    if now.weekday() >= 5 or not time(9, 13) <= now.time() < time(15, 45):
         return
     engine = create_database_engine(hide_parameters=True)
     try:

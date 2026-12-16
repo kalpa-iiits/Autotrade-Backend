@@ -33,6 +33,7 @@ from app.strategies.opening_option_pairs import (
     OPEN_REFERENCE_KEY, PAIR_BY_LEG, PAIR_KEYS, SIDES,
     opening_lot_settings, opening_lot_size, opening_quantity_settings,
 )
+from app.strategies.opening_reference_hedges import HEDGE_KEY
 from app.strategies.runner import RETRY_NOTE, StrategyError, StrategyRunner, signal_dict, sized_quantity
 
 router = APIRouter(prefix="/strategies", tags=["strategies"])
@@ -360,7 +361,7 @@ async def list_strategies(request: Request, include_hidden: bool = False, accoun
             {"key": d.key, "strategy": d.strategy.name, "description": d.strategy.description,
              "default_symbol": d.symbol, "default_timeframe": d.timeframe,
              "timeframes": list(d.strategy.timeframes)}
-            for d in runner.deployments.values() if d.key not in SIDES
+            for d in runner.deployments.values() if d.key not in SIDES and d.key != HEDGE_KEY
         ],
         "strategies": [_instance_dict(r, runner) for r in rows],
         "pagination": _pagination(
@@ -442,7 +443,7 @@ async def list_catalog(request: Request, page: int = Query(1, ge=1),
                        page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
                        user: User = Depends(require_user)):
     """Strategies defined in code, paginated for the strategy library."""
-    deployments = [d for d in _runner(request).deployments.values() if d.key not in SIDES]
+    deployments = [d for d in _runner(request).deployments.values() if d.key not in SIDES and d.key != HEDGE_KEY]
     start = (page - 1) * page_size
     return {
         "strategies": [_catalog_dict(d) for d in deployments[start:start + page_size]],
@@ -568,6 +569,8 @@ async def add_instance(request: Request, body: InstanceCreate, user: User = Depe
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")
     if body.deployment_key in SIDES:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Add these legs using Auto CE + PE")
+    if body.deployment_key == HEDGE_KEY:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The EMA 100 Crossover pairs manage this hedge instance automatically")
     symbol = body.symbol.strip()
     _check_timeframe(runner, body.deployment_key, body.timeframe)
     warning = await _check_symbol(runner, body.account_id, symbol, body.deployment_key)
@@ -698,10 +701,12 @@ async def update_instance(request: Request, instance_id: int, body: InstanceUpda
     """
     runner = _runner(request)
     row = await _get(instance_id, user)
+    if row.deployment_key == HEDGE_KEY:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The EMA 100 Crossover pairs manage this hedge instance automatically")
     if row.deployment_key in SIDES:
         if body.symbol is not None or body.timeframe is not None:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
-                                "The 09:14 selector owns this leg's instrument and timeframe")
+                                "The 09:20 selector owns this leg's instrument and timeframe")
         async with runner.opening_options.locks[row.account_id]:
             return await _update_instance(runner, await _get(instance_id, user), body)
     if body.opening_lots is not None:

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from app.brokers import base as broker_base
-from app.brokers.base import Depth
+from app.brokers.base import Candle, Depth
 from app.core import broker_service
 from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Product, Side
 from app.strategies import runner as runner_module
@@ -20,6 +20,21 @@ from tests.test_strategies import AUTH, by_key, deploy, start_strategy
 
 
 DAY = datetime(2026, 12, 10, tzinfo=opening.IST)
+REFERENCE_AT = DAY.replace(hour=9, minute=20)
+
+
+def flat_minute_history(at, close):
+    prior = at.replace(hour=13, minute=0, second=0, microsecond=0) - timedelta(days=1)
+    opening = at.replace(hour=9, minute=15, second=0, microsecond=0)
+    starts = [prior + timedelta(minutes=i) for i in range(100)]
+    starts += [opening + timedelta(minutes=i) for i in range(375)]
+    return [Candle(start, close, close, close, close) for start in starts]
+
+
+async def prime_ema(rule, at):
+    rule._refresh_reference(at)
+    if rule._ema_task is not None:
+        await rule._ema_task
 
 
 class Context:
@@ -39,6 +54,7 @@ class Context:
         self.orders = []
         self.pending_order_symbols = set()
         self.recoverable_strategy_state = None
+        self.history = AsyncMock(return_value=flat_minute_history(DAY, 25_000))
 
     @property
     def positions(self):
@@ -55,7 +71,7 @@ class Context:
 
     async def buy(self, quantity, reason, *, product, submit_before):
         assert not self.order_pending and not self.position and quantity > 0
-        assert product == Product.DELIVERY and submit_before.time() == time(9, 19)
+        assert product == Product.DELIVERY and submit_before.time() == time(15, 0)
         self.orders.append(("entry", quantity))
         self.position = quantity
         self.fill = (25_001.10, 0)
@@ -73,180 +89,103 @@ class Context:
         self.orders.append(("cancel", reason))
 
 
-def tick(price, minute=15, second=0, *, traded=None):
-    at = DAY.replace(hour=9, minute=minute, second=second)
+def tick(price, minute=20, second=0, *, hour=9, traded=None):
+    at = DAY.replace(hour=hour, minute=minute, second=second)
     return Tick(Context.symbol, price, at, traded_epoch=int((traded or at).timestamp()))
 
 
 def strategy(monkeypatch, ctx, start=None):
-    monkeypatch.setattr(opening, "utcnow", lambda: start or DAY.replace(hour=9, minute=14))
+    monkeypatch.setattr(opening, "utcnow", lambda: start or DAY.replace(hour=9, minute=19))
     return opening.NiftyOpenReferenceFutures(opening.NiftyOpenReferenceFutures.Params(), ctx)
 
 
-@pytest.mark.parametrize(("strategy_type", "shift"), [
-    (NiftyPreopenOptionReferenceTP50, 20),
-    (opening.NiftyPreopenOptionReference, 30),
+@pytest.mark.parametrize("strategy_type", [
+    NiftyPreopenOptionReferenceTP50,
+    opening.NiftyPreopenOptionReference,
 ])
-@pytest.mark.parametrize(("side", "gap"), [("CE", 0), ("PE", 1.25)])
-def test_option_reference_shifts_once_and_stays_independent_after_restart(
-    monkeypatch, strategy_type, shift, side, gap,
-):
+@pytest.mark.parametrize("legacy_checkpoint", [False, True])
+def test_option_reference_rolls_on_completed_candles_and_recovers(monkeypatch, strategy_type, legacy_checkpoint):
     now = [DAY.replace(hour=9, minute=14)]
     monkeypatch.setattr(opening, "utcnow", lambda: now[0])
     monkeypatch.setattr(opening, "monotonic_ns", lambda: 1_000_000_000)
 
-    def leg(kind):
-        ctx = Context()
-        ctx.symbol = f"NSE:NIFTY26DEC24500{kind}"
-        ctx.strategy_state = {"selection_day": DAY.date().isoformat(), "contract": ctx.symbol}
-        ctx.orders_today = 0
-        ctx.auto_option_entry_enabled = True
-        ctx.buy = AsyncMock()
-        ctx.checkpoint_in_background = lambda state: setattr(ctx, "strategy_state", state)
-        return ctx
+    ctx = Context()
+    ctx.symbol = "NSE:NIFTY26DEC24500CE"
+    ctx.strategy_state = {"selection_day": DAY.date().isoformat(), "contract": ctx.symbol}
+    ctx.orders_today = 0
+    ctx.auto_option_entry_enabled = True
+    ctx.buy = AsyncMock()
+    ctx.checkpoint_in_background = lambda state: setattr(ctx, "strategy_state", state)
+    history = [c for c in flat_minute_history(DAY, 200) if c.start < REFERENCE_AT]
+    history += [Candle(REFERENCE_AT, 250.5, 250.5, 250.5, 250.5)]
+    ctx.history.return_value = history
 
-    async def publish(rule, price, received_ns=1_000_000_000):
+    async def publish(rule, price):
         now[0] += timedelta(milliseconds=50)
-        await rule.on_tick(Tick(rule.ctx.symbol, price, now[0], received_ns, int(now[0].timestamp())))
+        await rule.on_tick(Tick(rule.ctx.symbol, price, now[0], 1_000_000_000, int(now[0].timestamp())))
 
     async def run():
-        selected, other = leg(side), leg("PE" if side == "CE" else "CE")
-        active = strategy_type(strategy_type.Params(), selected)
-        unchanged = strategy_type(strategy_type.Params(), other)
+        active = strategy_type(strategy_type.Params(), ctx)
         await active.on_start()
-        await unchanged.on_start()
         now[0] = DAY.replace(hour=9, minute=15)
-        await publish(active, 200)
-        await publish(unchanged, 200)
-        # An existing checkpoint from before this feature held only the opening reference.
-        del selected.strategy_state["day_open"]
-        active = strategy_type(strategy_type.Params(), selected)
-        await active.on_start()
+        await publish(active, 220)
+        ctx.history.assert_not_awaited()
+        now[0] = REFERENCE_AT
+        await prime_ema(active, now[0])
+        await publish(active, 169)
+        assert ctx.strategy_state["opening_reference"] == 20_000
+        ctx.history.assert_awaited_once_with("1", days=7)
 
-        trigger = 200 - shift
-        await publish(active, trigger + 0.05)
-        await publish(active, trigger - 1, received_ns=749_000_000)
-        assert selected.strategy_state["opening_reference"] == 20_000
+        now[0] = REFERENCE_AT + timedelta(minutes=1)
+        ctx.history.return_value = history[:-1]
+        await publish(active, 200.50)
+        await prime_ema(active, now[0])
+        await publish(active, 205)
+        ctx.buy.assert_not_awaited()
+        assert ctx.strategy_state["opening_reference"] == 20_000
 
-        new_reference = trigger - gap
-        await publish(active, new_reference)
-        assert selected.strategy_state["day_open"] == 20_000
-        assert selected.strategy_state["opening_reference"] == round(new_reference * 100)
-        assert other.strategy_state["opening_reference"] == 20_000
-        selected.buy.assert_not_awaited()
+        ctx.history.return_value = history
+        now[0] += timedelta(seconds=5)
+        await prime_ema(active, now[0])
+        await active.on_clock(now[0])
+        assert ctx.strategy_state["opening_reference"] == 20_100
+        ctx.history.assert_awaited_with("1", days=0)
 
-        restarted = strategy_type(strategy_type.Params(), selected)
+        if legacy_checkpoint:
+            ctx.strategy_state.pop("reference_ema")
+            ctx.strategy_state.pop("reference_ema_minute")
+        restarted = strategy_type(strategy_type.Params(), ctx)
         await restarted.on_start()
-        await publish(restarted, new_reference - shift)
-        assert selected.strategy_state["opening_reference"] == round(new_reference * 100)
-        await publish(restarted, new_reference + 0.45)
-        selected.buy.assert_not_awaited()
-        await publish(restarted, new_reference + 0.50)
-        selected.buy.assert_awaited_once()
-        other.buy.assert_not_awaited()
+        await publish(restarted, 201.45)
+        ctx.buy.assert_not_awaited()
+        await publish(restarted, 201.50)
+        if legacy_checkpoint:
+            ctx.buy.assert_not_awaited()
+        else:
+            ctx.buy.assert_awaited_once()
 
     asyncio.run(run())
 
 
-def test_actual_fill_stop_closes_long_with_no_short_entry(monkeypatch):
+def test_price_drop_keeps_long_open_until_target(monkeypatch):
     ctx = Context()
     rule = strategy(monkeypatch, ctx)
 
     async def run():
         await rule.on_start()
-        preopen = DAY.replace(hour=9, minute=14, second=59)
-        await rule.on_tick(tick(24_980, traded=preopen))
+        await prime_ema(rule, REFERENCE_AT)
+        before_reference = DAY.replace(hour=9, minute=19, second=59)
+        await rule.on_tick(tick(24_980, traded=before_reference))
         await rule.on_tick(tick(25_000))
         await rule.on_tick(tick(25_000.50, second=1))
-        await rule.on_tick(tick(25_000.20, second=2))
-        assert ctx.position == 65  # The actual long fill was 25001.10.
-        await rule.on_tick(tick(24_999.50, second=3))
-        await rule.on_tick(tick(24_999.00, second=4))
-        assert ctx.orders == [("entry", 65), ("close", "1-point stop")]
+        await rule.on_tick(tick(24_900, second=2))
+        assert ctx.position == 65
+        assert ctx.orders == [("entry", 65)]
+        await rule.on_tick(tick(25_101.10, second=3))
         assert ctx.position == 0
-        await rule.on_tick(tick(25_000.50, second=5))
-        assert ctx.orders[-1] == ("entry", 65)
+        assert ctx.orders == [("entry", 65), ("close", "100-point target")]
 
     asyncio.run(run())
-
-
-def test_broker_stop_replacement_uses_remaining_quantity_after_a_cancel_race(monkeypatch):
-    ctx = Context()
-    ctx.symbol = "NSE:NIFTY26DEC24500PE"
-    ctx.broker_stop_enabled = True
-    ctx.broker_stop_pending = True
-    ctx.broker_stop_triggered = True
-    ctx.broker_stop_action_pending = False
-    ctx.order_pending = True
-    ctx.position = 195
-    ctx.fill = (150.0, 0)
-    ctx.take_broker_stop_fill = lambda: None
-    ctx.close_position = AsyncMock()
-    local = DAY.replace(hour=9, minute=16)
-    rule = strategy(monkeypatch, ctx)
-
-    async def release(reason, *, bid_below_limit):
-        assert reason == "1-point stop" and bid_below_limit
-        ctx.position = 130  # One lot filled while the FYERS cancellation was in flight.
-        ctx.broker_stop_pending = ctx.order_pending = False
-        return True
-
-    ctx.release_broker_stop = AsyncMock(side_effect=release)
-    actions = []
-
-    def start_action(action, *args, **kwargs):
-        ctx.broker_stop_action_pending = True
-
-        async def complete():
-            try:
-                await action(*args, **kwargs)
-            finally:
-                ctx.broker_stop_action_pending = False
-
-        actions.append(asyncio.create_task(complete()))
-
-    ctx.start_broker_stop_action = start_action
-
-    async def run():
-        await rule.on_start()
-        await rule.on_tick(Tick(ctx.symbol, 143.0, local, traded_epoch=int(local.timestamp())))
-        ctx.close_position.assert_not_awaited()
-        await actions[0]
-        await rule.on_clock(local)
-        await actions[1]
-
-    asyncio.run(run())
-    ctx.close_position.assert_awaited_once_with(
-        ctx.symbol, 130, "1-point stop", product=Product.DELIVERY, buffered=True,
-    )
-
-
-@pytest.mark.parametrize("variant", [opening.NiftyPreopenOptionReference, NiftyPreopenOptionReferenceTP50])
-def test_partial_entry_protects_owned_quantity_while_rest_of_buy_is_open(monkeypatch, variant):
-    ctx = Context()
-    ctx.symbol = "NSE:NIFTY26DEC24500PE"
-    ctx.strategy_state = {"selection_day": DAY.date().isoformat(), "contract": ctx.symbol}
-    ctx.broker_stop_enabled = True
-    ctx.broker_stop_pending = ctx.broker_stop_triggered = ctx.broker_stop_action_pending = False
-    ctx.take_broker_stop_fill = lambda: None
-    ctx.arm_broker_stop = AsyncMock()
-    pending = []
-    ctx.start_broker_stop_action = lambda action, *args, **kwargs: pending.append(action(*args, **kwargs))
-    now = DAY.replace(hour=9, minute=15, second=1)
-    monkeypatch.setattr(opening, "utcnow", lambda: now)
-    rule = variant(variant.Params(), ctx)
-
-    async def exercise():
-        await rule.on_start()
-        ctx.position = 130
-        ctx.order_pending = True
-        ctx.opening_unreserved_sell_quantity = 65
-        ctx.fill = (150.0, 0)
-        await rule.on_clock(now)
-        await pending.pop()
-
-    asyncio.run(exercise())
-    ctx.arm_broker_stop.assert_awaited_once_with(65, 149.0, 9.0, product=Product.DELIVERY)
 
 
 def opening_execution_context(*, stream_depth=None, rest_depth=None, limits=None):
@@ -350,71 +289,6 @@ def test_native_stop_release_needs_a_fresh_bid_and_durable_replacement_limit(rea
     asyncio.run(exercise())
 
 
-def test_broker_stop_at_single_tick_keeps_a_valid_equal_sell_limit():
-    ctx = opening_execution_context()
-    asyncio.run(ctx.arm_broker_stop(65, -0.30, 9.0, product=Product.DELIVERY))
-    ctx._runner.request.assert_awaited_once_with(
-        ctx._inst, Side.SELL, 65, runner_module.BROKER_STOP_REASON, ctx.symbol, Product.DELIVERY,
-        reduce_only=True, broker_stop=(0.05, 0.05), opening_protection=True,
-    )
-
-
-@pytest.mark.parametrize("overlap", [False, True])
-def test_only_terminal_cancelled_stop_slice_is_replaced_when_another_stop_keeps_its_reservation(overlap):
-    ctx = opening_execution_context(limits={"released-stop": 140, "still-covered": 139})
-    inst, runner = ctx._inst, ctx._runner
-    inst.opening_pending_sell_remaining["released-stop"] = 130
-    inst.position = 195
-    if overlap:
-        inst.opening_reentry = runner_module.OpeningOptionReentry(
-            ("released-stop",), "overlap-client", "overlap-buy",
-        )
-        inst.filled["overlap-buy"] = 65
-    rule = opening.NiftyPreopenOptionReference(opening.NiftyPreopenOptionReference.Params(), ctx)
-    reason = "Re-entry 100-point target" if overlap else "100-point target"
-    ctx.start_execution_trace = Mock()
-
-    async def exercise():
-        quote = Depth(bid=200, ask=201, source="stream", age_ms=0)
-        runner._stream_depth.side_effect = [quote, quote, None]
-        runner._cancel_unfilled.return_value = False
-        await rule._release_opening_protection(reason, overlap=overlap)
-        runner.request.assert_not_awaited()
-        assert ctx.opening_released_exit_quantity(overlap=overlap) == 0
-
-        async def cancel_slice(instance, order_id, *args, **kwargs):
-            assert instance is inst and order_id == "released-stop"
-            assert ctx.opening_exit_intent["stop_replacements"] == {"released-stop": 130}
-            # One lot fills before the cancellation confirms. Only the other lot is released.
-            inst.position -= 65
-            inst.filled[order_id] = 65
-            inst.pending_order_ids.remove(order_id)
-            del inst.opening_pending_sell_remaining[order_id]
-            del inst.broker_stop_limits[order_id]
-            return True
-
-        runner._cancel_unfilled.side_effect = cancel_slice
-        await rule._release_opening_protection(reason, overlap=overlap)
-        assert inst.broker_stop_limits == {"still-covered": 139}
-        runner.request.assert_awaited_once()
-        assert runner.request.await_args.args[:3] == (inst, Side.SELL, 65)
-        kwargs = runner.request.await_args.kwargs
-        assert kwargs["opening_protection"] and kwargs["reduce_only"]
-        assert kwargs["opening_exit_fallback_limit"] == 196
-        assert kwargs["opening_exit_release_check"]()
-        recovered = runner_module.StrategyContext(runner, inst)
-        assert recovered.opening_released_exit_quantity(overlap=overlap) == 65
-
-        # A queued replacement cannot duplicate units reserved by an already-working sell.
-        inst.opening_pending_sell_remaining["working-replacement"] = 65
-        inst.pending_order_ids.add("working-replacement")
-        assert not kwargs["opening_exit_release_check"]()
-        await rule._replace_released_opening_slice(reason, overlap=overlap)
-        assert runner.request.await_count == 1
-
-    asyncio.run(exercise())
-
-
 def test_flat_old_cohort_does_not_clear_an_unacknowledged_overlap_buy():
     ctx = opening_execution_context(limits={})
     inst = ctx._inst
@@ -428,84 +302,20 @@ def test_flat_old_cohort_does_not_clear_an_unacknowledged_overlap_buy():
 
 
 @pytest.mark.parametrize("variant", [opening.NiftyPreopenOptionReference, NiftyPreopenOptionReferenceTP50])
-def test_fresh_overlap_buy_and_new_stop_do_not_wait_for_an_old_broker_action(monkeypatch, variant):
-    ctx = Context()
-    ctx.symbol = "NSE:NIFTY26DEC24500PE"
-    ctx.strategy_state = {"selection_day": DAY.date().isoformat(), "contract": ctx.symbol,
-                          "opening_reference": 15_000}
-    ctx.orders_today, ctx.auto_option_entry_enabled = 1, True
-    ctx.position, ctx.order_pending, ctx.fill = 65, True, (150.0, 0)
-    ctx.broker_stop_enabled = ctx.broker_stop_pending = ctx.broker_stop_action_pending = True
-    ctx.broker_stop_triggered = False
-    ctx.opening_entry_action_pending = False
-    ctx.opening_reentry = None
-    ctx.working_reentry_exits = ("old-sell",)
-    ctx.take_broker_stop_fill = Mock(return_value=None)
-    ctx.use_reentry_trigger = Mock(return_value=True)
-    ctx.capture_reentry_trigger = Mock()
-    ctx.arm_broker_stop = AsyncMock()
-    rule = variant(variant.Params(), ctx)
-    now = DAY.replace(hour=9, minute=16)
-    monkeypatch.setattr(opening, "utcnow", lambda: now)
-
-    async def exercise():
-        buy_started, release_buy = asyncio.Event(), asyncio.Event()
-        entries, stops = [], []
-
-        async def buy(*args, **kwargs):
-            buy_started.set()
-            await release_buy.wait()
-
-        def start_entry(action, *args, **kwargs):
-            ctx.opening_entry_action_pending = True
-            entries.append(asyncio.create_task(action(*args, **kwargs)))
-
-        ctx.buy = AsyncMock(side_effect=buy)
-        ctx.start_opening_entry_action = start_entry
-        ctx.start_opening_overlap_stop_action = lambda action, *args, **kwargs: stops.append(action(*args, **kwargs))
-        await rule.on_start()
-        rule._exit_reason = "1-point stop"
-        rule._wait_for_reference = False
-        rule._stop_reentry = 15_050
-        reclaim = Tick(ctx.symbol, 150.50, now, traded_epoch=int(now.timestamp()))
-        await rule.on_tick(reclaim)
-        await asyncio.wait_for(buy_started.wait(), 1)
-        await rule.on_tick(reclaim)
-        assert len(entries) == 1
-        assert ctx.buy.await_args.args[0] == 65
-        assert ctx.buy.await_args.kwargs["reentry_exit_order_ids"] == ("old-sell",)
-
-        ctx.opening_reentry = SimpleNamespace(entry_price=150.50, new_stop_triggered=False)
-        ctx.position = 130
-        ctx.opening_reentry_unprotected_new_quantity = ctx.opening_unreserved_sell_quantity = 65
-        await rule.on_clock(now)
-        assert not entries[0].done()
-        assert ctx.broker_stop_action_pending
-        await stops.pop()
-        ctx.arm_broker_stop.assert_awaited_once_with(65, 149.50, 9.0, product=Product.DELIVERY)
-        release_buy.set()
-        await entries[0]
-
-    asyncio.run(exercise())
-
-
-@pytest.mark.parametrize("variant", [opening.NiftyPreopenOptionReference, NiftyPreopenOptionReferenceTP50])
-def test_restarted_leg_resumes_owned_target_instead_of_rearming_stop(monkeypatch, variant):
+def test_restarted_leg_resumes_owned_target(monkeypatch, variant):
     ctx = Context()
     ctx.symbol = "NSE:NIFTY26DEC24500CE"
     ctx.strategy_state = {"selection_day": DAY.date().isoformat(), "contract": ctx.symbol,
-                          "opening_reference": 14_900}
+                          "reference_ema": 149.0, "reference_ema_minute": int(REFERENCE_AT.timestamp())}
     ctx.orders_today, ctx.position = 1, 65
     ctx.fill = (150.0, 0)
-    ctx.broker_stop_enabled = True
-    ctx.broker_stop_pending = ctx.broker_stop_triggered = ctx.broker_stop_action_pending = False
+    ctx.async_opening_option_orders = True
     ctx.opening_exit_intent = {"reason": f"{variant.target_points}-point target"}
-    ctx.take_broker_stop_fill = lambda: None
-    ctx.arm_broker_stop = AsyncMock()
+    ctx.persist_opening_exit_intent = AsyncMock()
     ctx.close_position = AsyncMock()
     actions = []
-    ctx.start_broker_stop_action = lambda action, *args, **kwargs: actions.append(action(*args, **kwargs))
-    now = DAY.replace(hour=9, minute=16)
+    ctx.start_opening_exit_action = lambda action, *args: actions.append(action(*args))
+    now = DAY.replace(hour=9, minute=21)
     monkeypatch.setattr(opening, "utcnow", lambda: now)
     rule = variant(variant.Params(), ctx)
 
@@ -516,44 +326,9 @@ def test_restarted_leg_resumes_owned_target_instead_of_rearming_stop(monkeypatch
 
     asyncio.run(exercise())
     ctx.close_position.assert_awaited_once_with(
-        ctx.symbol, 65, ctx.opening_exit_intent["reason"], product=Product.DELIVERY, buffered=False,
+        ctx.symbol, 65, ctx.opening_exit_intent["reason"], product=Product.DELIVERY,
     )
-    ctx.arm_broker_stop.assert_not_called()
-
-
-@pytest.mark.parametrize("price_arrives", [False, True])
-def test_unpriced_owned_fill_gets_bounded_grace_then_stop_or_close(monkeypatch, price_arrives):
-    ctx = Context()
-    ctx.symbol = "NSE:NIFTY26DEC24500PE"
-    ctx.broker_stop_enabled = True
-    ctx.broker_stop_pending = ctx.broker_stop_triggered = ctx.broker_stop_action_pending = False
-    ctx.take_broker_stop_fill = lambda: None
-    ctx.arm_broker_stop = AsyncMock()
-    ctx.close_position = AsyncMock()
-    actions = []
-    ctx.start_broker_stop_action = lambda action, *args, **kwargs: actions.append(action(*args, **kwargs))
-    now = DAY.replace(hour=9, minute=16)
-    rule = strategy(monkeypatch, ctx)
-
-    async def exercise():
-        await rule.on_start()
-        ctx.position, ctx.entry_fill_at = 65, now
-        await rule.on_clock(now + timedelta(milliseconds=100))
-        assert not actions
-        if price_arrives:
-            ctx.fill = (150.0, 0)
-        await rule.on_clock(now + opening.UNPRICED_FILL_GRACE)
-        await actions.pop()
-
-    asyncio.run(exercise())
-    if price_arrives:
-        ctx.arm_broker_stop.assert_awaited_once_with(65, 149.0, 9.0, product=Product.DELIVERY)
-        ctx.close_position.assert_not_called()
-    else:
-        ctx.close_position.assert_awaited_once_with(
-            ctx.symbol, 65, "Entry fill price unavailable", product=Product.DELIVERY, buffered=False,
-        )
-        ctx.arm_broker_stop.assert_not_called()
+    ctx.persist_opening_exit_intent.assert_awaited_once_with(ctx.opening_exit_intent["reason"])
 
 
 @pytest.mark.parametrize(("bid", "position_error", "cancelled"), [
@@ -588,52 +363,6 @@ def test_unmodifiable_exit_is_cancelled_only_with_fresh_worse_bid_and_owned_posi
     assert ctx.persist_opening_exit_intent.await_count == int(cancelled)
 
 
-@pytest.mark.parametrize("elapsed_ms", [50, 251])
-def test_broker_stop_rechecks_fresh_reclaim_after_protection_action_completes(monkeypatch, elapsed_ms):
-    ctx = Context()
-    ctx.symbol = "NSE:NIFTY26DEC24500PE"
-    ctx.broker_stop_enabled = True
-    ctx.broker_stop_pending = True
-    ctx.broker_stop_triggered = False
-    ctx.broker_stop_action_pending = False
-    ctx.order_pending = True
-    ctx.position = 0
-    ctx.fill = (150.0, 0)
-    ctx.take_broker_stop_fill = Mock(return_value=None)
-    ctx.capture_reentry_trigger = Mock()
-    ctx.use_reentry_trigger = Mock(return_value=True)
-    ctx.buy = AsyncMock()
-    clock_ns = [1_000_000_000]
-    monkeypatch.setattr(opening, "monotonic_ns", lambda: clock_ns[0])
-    rule = strategy(monkeypatch, ctx)
-
-    async def run():
-        await rule.on_start()
-        local = DAY.replace(hour=9, minute=15)
-        await rule.on_tick(Tick(ctx.symbol, 145.0, local, clock_ns[0], int(local.timestamp())))
-        ctx.position = 65
-        ctx.broker_stop_action_pending = True
-        stopped = local + timedelta(seconds=1)
-        await rule.on_tick(Tick(ctx.symbol, 149.0, stopped, clock_ns[0], int(stopped.timestamp())))
-        reclaimed = local + timedelta(seconds=2)
-        reclaim_tick = Tick(ctx.symbol, 151.0, reclaimed, clock_ns[0], int(reclaimed.timestamp()))
-        await rule.on_tick(reclaim_tick)
-        ctx.capture_reentry_trigger.assert_called_once_with(reclaim_tick)
-        ctx.buy.assert_not_awaited()
-        ctx.broker_stop_pending = ctx.order_pending = False
-        ctx.position = 0
-        ctx.broker_stop_action_pending = False
-        clock_ns[0] += elapsed_ms * 1_000_000
-        await rule.on_clock(reclaimed + timedelta(milliseconds=elapsed_ms))
-
-    asyncio.run(run())
-    if elapsed_ms < 250:
-        ctx.buy.assert_awaited_once()
-        assert ctx.buy.await_args.kwargs["option_entry_limits"].dispatch_before_ns == 1_250_000_000
-    else:
-        ctx.buy.assert_not_awaited()
-
-
 def test_reentry_trace_preserves_pre_flat_detection_time(monkeypatch):
     cfg = runner_module.StrategyInstance(id=1, account_id=1, symbol=Context.symbol)
     inst = runner_module.RunningInstance(cfg)
@@ -641,7 +370,7 @@ def test_reentry_trace_preserves_pre_flat_detection_time(monkeypatch):
     inst.position = 65
     exit_trace = runner_module.ExecutionTrace(900_000_000, {"phase": "exit"})
     inst.execution_trace = exit_trace
-    received = DAY.replace(hour=9, minute=16)
+    received = DAY.replace(hour=9, minute=21)
     reclaim = Tick(cfg.symbol, 151.0, received, 1_000_000_000)
     monkeypatch.setattr(runner_module, "monotonic_ns", lambda: 1_001_000_000)
 
@@ -669,6 +398,7 @@ def test_target_rearms_only_at_reference_and_cutoff_keeps_position(monkeypatch):
 
     async def run():
         await rule.on_start()
+        await prime_ema(rule, REFERENCE_AT)
         await rule.on_tick(tick(25_000))
         await rule.on_tick(tick(25_000.50, second=1))
         await rule.on_tick(tick(25_101.09, second=2))
@@ -678,7 +408,7 @@ def test_target_rearms_only_at_reference_and_cutoff_keeps_position(monkeypatch):
         assert ctx.orders == [("entry", 65), ("close", "100-point target")]
         await rule.on_tick(tick(25_000, second=4))
         await rule.on_tick(tick(25_000.50, second=5))
-        await rule.on_clock(DAY.replace(hour=9, minute=19))
+        await rule.on_clock(DAY.replace(hour=15))
         assert ctx.position == 65
         await rule.on_clock(DAY.replace(hour=15, minute=29, second=55))
         assert ctx.orders[-1] == ("close", "15:29:55 IST square-off")
@@ -693,6 +423,7 @@ def test_opening_breakout_buys_only_at_the_upper_trigger(monkeypatch):
 
     async def run():
         await rule.on_start()
+        await prime_ema(rule, REFERENCE_AT)
         await rule.on_tick(tick(25_000))
         await rule.on_tick(tick(24_999.50, second=1))
         await rule.on_tick(tick(25_000.49, second=2))
@@ -703,39 +434,30 @@ def test_opening_breakout_buys_only_at_the_upper_trigger(monkeypatch):
     asyncio.run(run())
 
 
-def test_same_side_stop_and_delayed_flat_across_entry_cutoff(monkeypatch):
+def test_target_exit_and_no_new_entries_after_cutoff(monkeypatch):
     ctx = Context()
     rule = strategy(monkeypatch, ctx)
 
     async def run():
         await rule.on_start()
-        await rule.on_tick(tick(25_000))
-        await rule.on_tick(tick(25_000.50, second=1))
-        await rule.on_tick(tick(25_000.10, second=2))
-        await rule.on_tick(tick(25_001, second=3))
-        assert ctx.orders == [("entry", 65), ("close", "1-point stop")]
-        await rule.on_tick(tick(25_000, minute=18, second=57))
-        await rule.on_tick(tick(25_000.50, minute=18, second=58))
-        ctx.hold_close = True
-        await rule.on_tick(tick(24_999.50, minute=18, second=59))
-        ctx.position = 0
-        ctx.order_pending = False
-        await rule.on_clock(DAY.replace(hour=9, minute=19))
-        await rule.on_tick(tick(24_999, minute=19))
-        assert ctx.orders == [
-            ("entry", 65), ("close", "1-point stop"),
-            ("entry", 65), ("close", "1-point stop"),
-        ]
+        await prime_ema(rule, DAY.replace(hour=14, minute=59))
+        await rule.on_tick(tick(25_000.50, hour=14, minute=59, second=58))
+        await rule.on_tick(tick(24_900, hour=14, minute=59, second=59))
+        assert ctx.position == 65
+        await rule.on_tick(tick(25_101.10, hour=15, minute=0))
+        await rule.on_tick(tick(25_000, hour=15, minute=0, second=1))
+        await rule.on_tick(tick(25_000.50, hour=15, minute=0, second=2))
+        assert ctx.orders == [("entry", 65), ("close", "100-point target")]
 
     asyncio.run(run())
 
 
-def test_restart_cancels_legacy_reversal_and_closes_residual_long(monkeypatch):
+def test_restart_does_not_resume_legacy_stop_exit(monkeypatch):
     ctx = Context()
     ctx.position = 30
     ctx.order_pending = True
     ctx.recoverable_strategy_state = {"signal_option": ctx.symbol, "option_reversal_from": 65}
-    now = DAY.replace(hour=9, minute=16)
+    now = DAY.replace(hour=9, minute=21)
     rule = strategy(monkeypatch, ctx, now)
 
     async def cancel(symbol, reason):
@@ -747,25 +469,8 @@ def test_restart_cancels_legacy_reversal_and_closes_residual_long(monkeypatch):
     async def run():
         await rule.on_start()
         await rule.on_clock(now)
-        assert ctx.position == 0
-        assert ctx.orders == [("cancel", "Cancel entry remaining from restart"), ("close", "1-point stop")]
-
-    asyncio.run(run())
-
-
-def test_cold_start_protects_reconciled_position(monkeypatch):
-    ctx = Context()
-    ctx.position = -65
-    ctx.fill = (25_000, 0)
-    now = DAY.replace(hour=9, minute=17)
-    ctx.entry_fill_at = now - timedelta(minutes=1)
-    rule = strategy(monkeypatch, ctx, now)
-
-    async def run():
-        await rule.on_start()
-        await rule.on_tick(tick(25_001, minute=17))
-        await rule.on_tick(tick(24_999, minute=17, second=1))
-        assert ctx.orders == [("close", "1-point stop")]
+        assert ctx.position == 30
+        assert ctx.orders == [("cancel", "Cancel entry remaining from restart")]
 
     asyncio.run(run())
 
@@ -814,17 +519,18 @@ def test_restart_cancels_owned_legacy_short_entry_before_the_open(deploy, monkey
     assert set(broker.orders) == {order_id}
 
 
-def test_stop_submits_while_reconciliation_error_remains(monkeypatch):
+def test_target_submits_while_reconciliation_error_remains(monkeypatch):
     ctx = Context()
     rule = strategy(monkeypatch, ctx)
 
     async def run():
         await rule.on_start()
+        await prime_ema(rule, REFERENCE_AT)
         await rule.on_tick(tick(25_000))
         await rule.on_tick(tick(25_000.50, second=1))
         ctx.reconciliation_error = "Broker positions disagree"
-        await rule.on_tick(tick(25_000.10, second=2))
-        assert ctx.orders[-1] == ("close", "1-point stop")
+        await rule.on_tick(tick(25_101.10, second=2))
+        assert ctx.orders[-1] == ("close", "100-point target")
         assert ctx.position == 0
 
     asyncio.run(run())
@@ -907,6 +613,7 @@ def test_stream_dispatch_and_cutoff_through_runner(
     service = runtime(client).service
     broker = service.broker
     broker.prices[symbol] = reference
+    monkeypatch.setattr(broker, "get_history", AsyncMock(return_value=flat_minute_history(DAY, reference)))
     broker.cash = 5_000_000
     hedge = "NSE:NIFTY26DEC27000CE"
     broker.prices[hedge] = 100
@@ -949,6 +656,7 @@ def test_stream_dispatch_and_cutoff_through_runner(
     async def stream(price, at, now=None):
         current[0] = now or at
         observed[0] = at
+        await prime_ema(inst.strategy, at)
         broker.prices[symbol] = price
         await broker._emit_tick(
             symbol, price, received_ns=monotonic_ns(), traded_epoch=int(at.timestamp()),
@@ -962,7 +670,7 @@ def test_stream_dispatch_and_cutoff_through_runner(
             await asyncio.sleep(0.01)
         pytest.fail("The prior order did not finish recording")
 
-    async def run_first_stop():
+    async def run_first_target():
         finalize_entry = asyncio.Event()
         entry_is_recording = asyncio.Event()
         release_audit = asyncio.Event()
@@ -995,7 +703,7 @@ def test_stream_dispatch_and_cutoff_through_runner(
                 await asyncio.wait_for(entry_is_recording.wait(), 1)
                 await runner._refresh_durable_unknown_symbols()
                 assert (inst.account_id, symbol) in runner._durable_unknown_symbols
-                await asyncio.wait_for(stream(reference - 1.00, opening_at + timedelta(seconds=2)), 1)
+                await asyncio.wait_for(stream(reference + 100.50, opening_at + timedelta(seconds=2)), 1)
                 assert not audit.done()
                 assert inst.position == 0
             finally:
@@ -1003,8 +711,8 @@ def test_stream_dispatch_and_cutoff_through_runner(
                 finalize_entry.set()
                 await audit
 
-    opening_at = DAY.replace(hour=9, minute=15)
-    run(client, run_first_stop)
+    opening_at = DAY.replace(hour=9, minute=20)
+    run(client, run_first_target)
     assert placements[0][4]["dispatch_target_ms"] == 2.0
     assert placements[0][4]["signal_to_broker_dispatch_ms"] >= 0
     if stream_book:
@@ -1012,7 +720,8 @@ def test_stream_dispatch_and_cutoff_through_runner(
         assert placements[0][4]["initial_price_source"] == "stream"
 
     run(client, wait_for_order_records)
-    run(client, stream, reference + 1.00, DAY.replace(hour=9, minute=18, second=58))
+    run(client, stream, reference, DAY.replace(hour=14, minute=59, second=57))
+    run(client, stream, reference + 1.00, DAY.replace(hour=14, minute=59, second=58))
     assert inst.position == lot
     assert inst.symbol_entry_fills[symbol][0] == reference + 1.00
 
@@ -1020,8 +729,8 @@ def test_stream_dispatch_and_cutoff_through_runner(
     inst.symbol_entry_fills.clear()
     run(client, runner._restore_primary_entry_fill, inst)
     assert inst.symbol_entry_fills[symbol][0] == reference + 1.00
-    run(client, stream, reference - 1.00, DAY.replace(hour=9, minute=19))
-    run(client, stream, reference + 1.00, DAY.replace(hour=9, minute=19, second=1))
+    run(client, stream, reference + 101.00, DAY.replace(hour=15))
+    run(client, stream, reference + 1.00, DAY.replace(hour=15, second=1))
     assert inst.reconciliation_error
     assert inst.positions == {}
     assert broker.positions[hedge].quantity == 65
@@ -1077,11 +786,13 @@ def test_fyers_option_entry_uses_selected_premium_and_streamed_book(monkeypatch)
     ctx.symbol = "NSE:NIFTY26DEC26000PE"
     ctx.sell = AsyncMock()
     ctx.buy = AsyncMock()
+    ctx.history.return_value = flat_minute_history(DAY, 100)
     rule = strategy(monkeypatch, ctx)
-    at = DAY.replace(hour=9, minute=15)
+    at = DAY.replace(hour=9, minute=20)
 
     async def run():
         await rule.on_start()
+        await prime_ema(rule, at)
         await rule.on_tick(Tick("NSE:NIFTY26DECFUT", 25_000, at, traded_epoch=int(at.timestamp())))
         await rule.on_tick(Tick(ctx.symbol, 100, at, traded_epoch=int(at.timestamp())))
         await rule.on_tick(Tick(ctx.symbol, 99.50, at, traded_epoch=int(at.timestamp())))
@@ -1093,70 +804,5 @@ def test_fyers_option_entry_uses_selected_premium_and_streamed_book(monkeypatch)
     assert ctx.buy.call_args.args[0] == 65
     limits = ctx.buy.call_args.kwargs["option_entry_limits"]
     assert limits.stream_only and limits.max_quote_age_ms == 250
-    assert limits.submit_before.time() == time(9, 19)
+    assert limits.submit_before.time() == time(15, 0)
     assert rule.best_option_quote_age_ms == 250
-
-
-@pytest.mark.parametrize("touch_opening_reference", [False, True])
-def test_option_stop_reentry_keeps_a_one_point_stop(monkeypatch, touch_opening_reference):
-    ctx = Context()
-    ctx.symbol = "NSE:NIFTY26DEC24200CE"
-    ctx.strategy_state = {"selection_day": DAY.date().isoformat(), "contract": ctx.symbol}
-    ctx.orders_today = 0
-    ctx.auto_option_entry_enabled = True
-    ctx.checkpoint_in_background = lambda state: setattr(ctx, "strategy_state", state)
-    second_fill = 238.50 if touch_opening_reference else 247.00
-    fills = iter((246.00, second_fill))
-
-    async def buy(quantity, reason, **kwargs):
-        assert ctx.position == 0 and not ctx.order_pending
-        ctx.position = quantity
-        ctx.fill = (next(fills), 0)
-        ctx.orders_today += 1
-        ctx.orders.append(("entry", quantity))
-
-    ctx.buy = buy
-
-    async def run():
-        now = DAY.replace(hour=9, minute=14)
-        monkeypatch.setattr(opening, "utcnow", lambda: now)
-        rule = opening.NiftyPreopenOptionReference(opening.NiftyPreopenOptionReference.Params(), ctx)
-        await rule.on_start()
-
-        async def feed(price, *, minute=15, second):
-            at = DAY.replace(hour=9, minute=minute, second=second)
-            await rule.on_tick(Tick(ctx.symbol, price, at, traded_epoch=int(at.timestamp())))
-
-        await feed(238, second=0)
-        await feed(246, second=1)
-        await feed(245.01, second=2)
-        assert ctx.position == 65
-        await feed(245, second=3)
-        assert ctx.position == 0
-        assert ctx.strategy_state["stop_reentry"] == 24_600
-
-        # The reference and reclaim level survive a restart after the confirmed close.
-        now = DAY.replace(hour=9, minute=15, second=4)
-        rule = opening.NiftyPreopenOptionReference(opening.NiftyPreopenOptionReference.Params(), ctx)
-        await rule.on_start()
-        if touch_opening_reference:
-            await feed(238, second=5)
-            await feed(238.49, second=6)
-            trigger = 238.50
-        else:
-            await feed(245.99, second=6)
-            trigger = 246.00
-        assert ctx.position == 0
-        await feed(trigger, second=7)
-        assert ctx.position == 65
-
-        await feed(second_fill - 0.99, second=8)
-        assert ctx.position == 65
-        await feed(second_fill - 1.00, second=9)
-        assert ctx.position == 0
-        assert ctx.orders == [
-            ("entry", 65), ("close", "1-point stop"),
-            ("entry", 65), ("close", "1-point stop"),
-        ]
-
-    asyncio.run(run())

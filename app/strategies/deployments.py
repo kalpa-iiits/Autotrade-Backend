@@ -23,16 +23,18 @@ from app.strategies.builtin.nifty_adaptive_premium_reset_13l import (
 )
 from app.strategies.builtin.nifty_immediate_100_reversal_atm_options import NiftyImmediate100ReversalATMOptions
 from app.strategies.builtin.nifty_open_reference_futures import (
+    EMA_PERIOD as OPEN_REFERENCE_EMA_PERIOD,
+    REFERENCE_TIME as OPEN_REFERENCE_TIME,
     TARGET_POINTS as OPEN_REFERENCE_TARGET_POINTS,
     NiftyOpenReferenceFutures,
-    NiftyPreopenOptionReference,
 )
 from app.strategies.builtin.nifty_open_reference_futures_tp50 import (
     TARGET_POINTS as OPEN_REFERENCE_TP50_TARGET_POINTS,
     NiftyOpenReferenceFuturesTP50,
-    NiftyPreopenOptionReferenceTP50,
 )
+from app.strategies.builtin.nifty_opening_ema_auto import NiftyAutoOpeningEmaLeg, NiftyAutoOpeningEmaLegTP50
 from app.strategies.opening_option_pairs import LEG_KEYS, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, TP50_LEG_KEYS
+from app.strategies.opening_reference_hedges import HEDGE_KEY, ORDER_UNIT_LIMIT, OpeningReferenceHedges
 from app.strategies.builtin.nifty_opening_close_reversal_atm_options import (
     NIFTY_SPOT,
     NiftyOpeningCloseReversalATMOptions,
@@ -70,9 +72,12 @@ NIFTY_SECOND_CANDLE_BREAKOUT = Deployment(
 )
 
 
+OPEN_REFERENCE_LABEL = f"{OPEN_REFERENCE_TIME:%H:%M} EMA({OPEN_REFERENCE_EMA_PERIOD}) Reference"
+OPENING_EMA_LABEL = "NIFTY EMA 100 Crossover"
+
 OPEN_REFERENCE = Deployment(
     key=OPEN_REFERENCE_KEY,
-    label=f"09:15 Opening Reference · Long Only · SL 1 · TP {OPEN_REFERENCE_TARGET_POINTS}",
+    label=f"{OPEN_REFERENCE_LABEL} · Long Only · TP {OPEN_REFERENCE_TARGET_POINTS}",
     strategy=NiftyOpenReferenceFutures,
     quantity=65,
     max_order_qty=1_800,
@@ -83,17 +88,27 @@ OPEN_REFERENCE = Deployment(
 OPEN_REFERENCE_TP50 = replace(
     OPEN_REFERENCE,
     key=OPEN_REFERENCE_TP50_KEY,
-    label=f"09:15 Opening Reference · Long Only · SL 1 · TP {OPEN_REFERENCE_TP50_TARGET_POINTS}",
+    label=f"{OPEN_REFERENCE_LABEL} · Long Only · TP {OPEN_REFERENCE_TP50_TARGET_POINTS}",
     strategy=NiftyOpenReferenceFuturesTP50,
 )
 
 DEPLOYMENTS: list[Deployment] = [
+    Deployment(
+        key=HEDGE_KEY,
+        label="NIFTY 09:16 Opening Reference Hedges",
+        strategy=OpeningReferenceHedges,
+        symbol=NIFTY_SPOT,
+        quantity=1,
+        max_order_qty=ORDER_UNIT_LIMIT,
+        max_position=ORDER_UNIT_LIMIT,
+        max_orders_per_day=100_000,
+    ),
     OPEN_REFERENCE,
-    *[replace(OPEN_REFERENCE, key=key, strategy=NiftyPreopenOptionReference,
-              label=f"09:15 Opening Reference · Auto {side}") for side, key in LEG_KEYS.items()],
+    *[replace(OPEN_REFERENCE, key=key, strategy=NiftyAutoOpeningEmaLeg,
+              label=f"{OPENING_EMA_LABEL} · Pair 2 · {side}") for side, key in LEG_KEYS.items()],
     OPEN_REFERENCE_TP50,
-    *[replace(OPEN_REFERENCE_TP50, key=key, strategy=NiftyPreopenOptionReferenceTP50,
-              label=f"09:15 Opening Reference · Auto {side} · TP {OPEN_REFERENCE_TP50_TARGET_POINTS}")
+    *[replace(OPEN_REFERENCE_TP50, key=key, strategy=NiftyAutoOpeningEmaLegTP50,
+              label=f"{OPENING_EMA_LABEL} · Pair 1 · {side}")
       for side, key in TP50_LEG_KEYS.items()],
     Deployment(
         key="nifty-1100-ce-pe-breakout",

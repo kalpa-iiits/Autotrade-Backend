@@ -1,0 +1,406 @@
+"""Live FYERS legs for the paired opening EMA strategy."""
+
+from dataclasses import dataclass
+from datetime import date, datetime
+from math import fsum, isfinite
+
+from app.orders.schemas import Order, OrderStatus, Side
+from app.strategies.base import MARKET_OPEN, OptionEntryLimits, Tick
+from app.strategies.builtin.nifty_open_reference_futures import (
+    IST, MAX_OPTION_BOOK_AGE_MS, MAX_ENTRY_TICK_AGE_NS, PRODUCT, NiftyOpenReferenceFutures,
+)
+from app.strategies.opening_ema_basket import (
+    ARM_AT, BASKET_TARGET, EXIT_AT, MINUTE, SECOND, SIGNALS_FROM, TRADE_TARGET, SecondConfirmation,
+)
+
+TP_REASON = "50-point EMA leg target"
+BASKET_REASON = "100-point EMA basket target"
+SESSION_REASON = "15:00 IST EMA basket square-off"
+REVERSAL_REASON = "Opposite one-second EMA confirmation"
+
+
+@dataclass(frozen=True)
+class FillSummary:
+    side: Side
+    units: int
+    price: float | None
+    reason: str | None = None
+    parts: tuple[tuple[int, float], ...] = ()
+
+
+class PremiumPoints:
+    """Account for partial fills in premium points per completed position."""
+
+    def __init__(self, fills: dict[str, FillSummary]) -> None:
+        self.fills = fills
+        self.recalculate()
+
+    def recalculate(self) -> None:
+        self.position = self.units = self.tp_side = 0
+        self.cash = self.realized = self.entered_cost = 0.0
+        self.priced = True
+        self.has_entered = False
+        for fill in self.fills.values():
+            if not fill.units:
+                continue
+            direction = 1 if fill.side == Side.BUY else -1
+            self.priced = self.priced and fill.price is not None
+            for units, price in fill.parts or ((fill.units, fill.price or 0.0),):
+                self._apply_fill(direction, units, price, fill.reason)
+
+    def _apply_fill(self, direction: int, units: int, price: float, reason: str | None) -> None:
+        if direction * self.position < 0:
+            closing = min(abs(self.position), units)
+            self.position += direction * closing
+            self.cash -= direction * closing * price
+            units -= closing
+            if not self.position:
+                self.realized += self.cash / self.units
+                self.tp_side = -direction if reason == TP_REASON else 0
+                self.units = 0
+                self.cash = self.entered_cost = 0.0
+        if units:
+            self.has_entered = True
+            self.position += direction * units
+            self.units += units
+            self.entered_cost += units * price
+            self.cash -= direction * units * price
+            self.tp_side = 0
+
+    def points_at(self, price: float) -> float:
+        return self.realized + ((self.cash + self.position * price) / self.units if self.units else 0)
+
+
+class LiveEmaBasket:
+    """Share the confirmation clock and daily stop between both owned contracts."""
+
+    def __init__(self) -> None:
+        self.legs: dict[str, NiftyAutoOpeningEmaLeg] = {}
+        self.second: datetime | None = None
+        self.closes: dict[str, float] = {}
+        self.opens: dict[str, Tick] = {}
+        self.processed_opens: set[str] = set()
+        self.marks: dict[str, float] = {}
+        self.halt_reason: str | None = None
+
+    def halt(self, reason: str) -> None:
+        if self.halt_reason is None:
+            self.halt_reason = reason
+            self.processed_opens.clear()
+            for leg in self.legs.values():
+                leg.queued = 0
+                leg.ctx.checkpoint_in_background({"ema_basket_halt": reason})
+
+    def check_target(self) -> None:
+        if len(self.legs) != 2 or not all(leg.priced for leg in self.legs.values()):
+            return
+        points = fsum(leg.points.points_at(self.marks.get(side, 0.0)) for side, leg in self.legs.items())
+        if all(not leg.ctx.position or side in self.marks for side, leg in self.legs.items()):
+            if round(points, 9) >= BASKET_TARGET:
+                self.halt(BASKET_REASON)
+
+    def advance(self, second: datetime) -> None:
+        previous = self.second
+        if previous is not None and previous >= second:
+            return
+        if previous is not None and self.closes and self.halt_reason is None:
+            if self.opens.keys() - self.processed_opens:
+                self.check_target()
+            self.marks.update(self.closes)
+            self.check_target()
+            if self.halt_reason is None and SIGNALS_FROM <= (previous + SECOND).time() < EXIT_AT:
+                for side, close in self.closes.items():
+                    if (leg := self.legs.get(side)) is not None:
+                        leg.confirm(previous, close)
+        self.second = second
+        self.closes.clear()
+        self.opens.clear()
+        self.processed_opens.clear()
+
+    def trade(self, leg: "NiftyAutoOpeningEmaLeg", second: datetime, tick: Tick) -> None:
+        self.advance(second)
+        if second != self.second:
+            return
+        side = leg.side
+        opened = side not in self.closes
+        self.closes[side] = tick.price
+        if opened:
+            self.opens[side] = tick
+            self.marks[side] = tick.price
+            if second.time() >= EXIT_AT:
+                self.halt(SESSION_REASON)
+            elif self.halt_reason is None and all(not current.ctx.position or key in self.opens
+                                                  for key, current in self.legs.items()):
+                self.check_target()
+        if self.halt_reason is None:
+            leg.observe_target(tick.price, second)
+        if opened and (self.halt_reason is not None or all(
+            not current.ctx.position or key in self.opens for key, current in self.legs.items()
+        )):
+            for key, observed in self.opens.items():
+                if key not in self.processed_opens and (current := self.legs.get(key)) is not None:
+                    self.processed_opens.add(key)
+                    current.observe_open(second, observed)
+
+
+class NiftyAutoOpeningEmaLeg(NiftyOpenReferenceFutures):
+    name = "nifty_preopen_option_reference"
+    target_points = TRADE_TARGET
+    square_off_time = EXIT_AT
+    ema_seed_period = 1
+    required_execution_broker = "fyers"
+    allow_recovery_with_invalid_size = True
+    low_latency_order_submission = False
+    description = "Two one-second closes against the option’s EMA(100), with reversal, a 50-point leg target and 100-point basket target."
+    backtest_unavailable = "Use scripts.replay_opening_ema_basket with one-second and one-minute CSVs for both option contracts."
+    backtest_note = backtest_unavailable
+
+    @classmethod
+    def rules(cls, params) -> list[dict]:
+        return [
+            {"kind": "filter", "title": "09:20 IST option selection", "conditions": [
+                "Arm both option legs and compare each contract with its own EMA(100) of completed one-minute candles.",
+                "Require a fresh two-sided FYERS WebSocket book on both contracts for entries and reversals.",
+                "Evaluate closes from 09:20:01 IST. An equal close or a missing second breaks confirmation.",
+            ]},
+            {"kind": "entry_long", "title": "Long or short", "conditions": [
+                "The first entry on each option must cross the EMA from a consecutive close on the opposite side.",
+                "Two successive closes strictly above or below the EMA enter or reverse at the next observed second open.",
+                "Reverse the full position change in one order when it fits the order-size limit.",
+            ]},
+            {"kind": "exit", "title": "Trade and basket exits", "conditions": [
+                "Take profit at 50 premium points per trade. Only an opposite confirmation can re-enter after a target.",
+                "Flatten both legs when realized plus open P&L reaches 100 points at a one-second open or close.",
+                "A close-based basket exit waits for the next observed open. Also flatten at the first open from 15:00 IST.",
+            ]},
+        ]
+
+    async def on_start(self) -> None:
+        state = self.ctx.strategy_state
+        self._selection_day = date.fromisoformat(state["selection_day"])
+        if state["contract"] != self.ctx.symbol:
+            raise ValueError("The selected option does not match this instance")
+        await super().on_start()
+        self._capture_open = self._day == self._selection_day
+        self._ema_valid_until = datetime.combine(self._day, ARM_AT, IST)
+        self._last_slot: tuple[datetime, float] | None = None
+        self.confirmation = SecondConfirmation()
+        self.queued = 0
+        self._reversing = 0
+        self._tp_pending = False
+        self._submitted_reason: str | None = None
+        self._entry_transition: tuple[int, int] | None = None
+        self._pending_direction = 0
+        self._dropped_second: datetime | None = None
+        self.side = self.ctx.symbol[-2:]
+        self.points = PremiumPoints(await self.ctx.opening_ema_fills(self._selection_day))
+        self.basket = self.ctx.live_ema_basket(self._selection_day)
+        self.basket.legs[self.side] = self
+        if (halt := state.get("ema_basket_halt")) is not None:
+            self.basket.halt(halt)
+        elif self.basket.halt_reason is not None:
+            self.ctx.checkpoint_in_background({"ema_basket_halt": self.basket.halt_reason})
+
+    def on_opening_ema_order(self, order: Order, reason: str | None) -> None:
+        units = order.filled_quantity or (order.quantity if order.status == OrderStatus.FILLED else 0)
+        if not units:
+            return
+        previous = self.points.fills.get(order.id)
+        average = (previous.price if previous and units == previous.units and order.filled_price is None
+                   else order.filled_price)
+        parts = ()
+        if previous is not None and previous.price is not None and average is not None:
+            if units == previous.units and average == previous.price:
+                parts = previous.parts
+            elif units > previous.units:
+                added = units - previous.units
+                price = (units * average - previous.units * previous.price) / added
+                if isfinite(price) and price > 0:
+                    prior_parts = previous.parts or ((previous.units, previous.price),)
+                    parts = (*prior_parts, (added, price))
+        fill = FillSummary(order.side, units, average,
+                           reason or (previous.reason if previous else self._submitted_reason), parts)
+        if fill != previous:
+            self.points.fills[order.id] = fill
+            self.points.recalculate()
+
+    @property
+    def priced(self) -> bool:
+        return self.points.priced and self.points.position == self.ctx.position
+
+    def _set_ema(self, minute: datetime, ema: float) -> None:
+        if self._ema is not None:
+            self._last_slot = self._ema_valid_until, self._ema
+        super()._set_ema(minute, ema)
+
+    def confirm(self, second: datetime, close: float) -> None:
+        if second == self._dropped_second:
+            return
+        ema = None
+        if self._ema_valid_until - MINUTE <= second < self._ema_valid_until:
+            ema = self._ema
+        elif self._last_slot is not None and self._last_slot[0] - MINUTE <= second < self._last_slot[0]:
+            ema = self._last_slot[1]
+        confirmed = self.confirmation.observe(second, close, ema, require_crossing=not self.points.has_entered)
+        current = (self.ctx.position > 0) - (self.ctx.position < 0) or self.points.tp_side
+        if confirmed and confirmed != current:
+            self.queued = confirmed
+        elif confirmed and self._reversing and confirmed != self._reversing:
+            self._reversing = 0
+
+    def observe_open(self, second: datetime, tick: Tick) -> None:
+        if self.basket.halt_reason is not None:
+            self._route(0, self.basket.halt_reason, second)
+            return
+        if second.time() < SIGNALS_FROM:
+            return
+        if self.queued:
+            self._reversing, self.queued = self.queued, 0
+        if self.ctx.position * self._reversing > 0:
+            self._reversing = 0
+        if self._reversing:
+            if self._basket_can_enter():
+                self._route(self._reversing, REVERSAL_REASON, second, tick)
+            else:
+                self._reversing = 0
+
+    def _basket_can_enter(self) -> bool:
+        return self.basket.halt_reason is None and len(self.basket.legs) == 2 and all(
+            leg.ctx.auto_option_entry_enabled and leg.priced and leg.ctx.has_fresh_stream_bbo(MAX_OPTION_BOOK_AGE_MS)
+            for leg in self.basket.legs.values()
+        )
+
+    def opening_ema_entry_allowed(self, side: Side, units: int) -> bool:
+        if self._entry_transition is None or self.ctx.order_pending or not self._basket_can_enter():
+            return False
+        before, after = self._entry_transition
+        return self.ctx.position == before and before + (units if side == Side.BUY else -units) == after
+
+    def submission_recovery_state(self) -> dict | None:
+        if self._entry_transition is not None and self._entry_transition[0]:
+            return {"signal_option": self.ctx.symbol, "option_reversal_from": self._entry_transition[0]}
+        return None
+
+    def observe_target(self, price: float, second: datetime) -> None:
+        if not self.ctx.position:
+            self._tp_pending = False
+            return
+        if not self.priced or not self.points.units:
+            return
+        basis = self.points.entered_cost / self.points.units
+        side = 1 if self.ctx.position > 0 else -1
+        if not self._tp_pending and round(side * (price - basis), 9) >= TRADE_TARGET:
+            self._tp_pending = True
+            self.queued = self._reversing = 0
+        if self._tp_pending:
+            self._route(0, TP_REASON, second)
+
+    def _route(self, desired: int, reason: str, second: datetime, tick: Tick | None = None) -> None:
+        if self.ctx.opening_exit_action_pending:
+            return
+        if self.ctx.position or self.ctx.order_pending or desired:
+            self.ctx.start_opening_exit_action(self._execute, desired, reason, second, tick)
+
+    async def _execute(self, desired: int, reason: str, second: datetime, tick: Tick | None) -> None:
+        if self.basket.halt_reason is not None:
+            desired, reason = 0, self.basket.halt_reason
+            self._reversing = 0
+        position = self.ctx.position
+        current = (position > 0) - (position < 0)
+        if self.ctx.order_pending:
+            if not desired or (current and desired != current and desired != self._pending_direction):
+                await self.ctx.cancel_symbol_entry(self.ctx.symbol, reason)
+            return
+        if not desired and position:
+            self._submitted_reason = reason
+            self.ctx.start_execution_trace("exit")
+            await self.ctx.close_position(self.ctx.symbol, position, reason, product=PRODUCT)
+            return
+        if not desired or desired == current or tick is None:
+            return
+        if not self._basket_can_enter() or not self.ctx.entry_orders_available:
+            return
+        quantity = self.ctx.quantity
+        if not self.ctx.lot_size or quantity <= 0 or quantity % self.ctx.lot_size:
+            return
+        target = desired * quantity
+        units = abs(target - position)
+        if units > self.ctx.max_order_quantity:
+            # A combined order can exceed the venue's order-size cap even when both sides fit.
+            if position:
+                self._submitted_reason = reason
+                self.ctx.start_execution_trace("exit")
+                await self.ctx.close_position(self.ctx.symbol, position, reason, product=PRODUCT)
+            return
+        deadline = min(second + SECOND, self._entry_deadline)
+        limits = OptionEntryLimits(
+            max_quote_age_ms=MAX_OPTION_BOOK_AGE_MS, max_spread_pct=None, submit_before=deadline,
+            stream_only=True, dispatch_before_ns=(
+                tick.received_ns + MAX_ENTRY_TICK_AGE_NS if tick.received_ns is not None else None
+            ),
+        )
+        self.ctx.start_execution_trace("entry")
+        order = self.ctx.buy if desired > 0 else self.ctx.sell
+        self._submitted_reason = reason if position else "Two one-second EMA closes"
+        self._entry_transition = (position, target)
+        self._pending_direction = desired
+        try:
+            await order(units, self._submitted_reason, product=PRODUCT, option_entry_limits=limits)
+        finally:
+            self._entry_transition = None
+        if self.ctx.position * desired > 0:
+            self._reversing = 0
+
+    async def on_tick(self, tick: Tick) -> None:
+        if tick.symbol != self.ctx.symbol or tick.traded_epoch is None or not isfinite(tick.price) or tick.price <= 0:
+            return
+        second = datetime.fromtimestamp(tick.traded_epoch, IST)
+        if second.date() > self._selection_day and second.time() >= MARKET_OPEN:
+            if not await self._waiting_on_legacy_stops(second):
+                self._route(0, SESSION_REASON, second)
+            return
+        if second.date() != self._selection_day or second.time() < ARM_AT:
+            return
+        if await self._waiting_on_legacy_stops(second):
+            return
+        if self.ctx.dropped_ticks != self._dropped_ticks:
+            self._dropped_ticks = self.ctx.dropped_ticks
+            self._dropped_second = second
+            self.confirmation = SecondConfirmation()
+            self.queued = self._reversing = 0
+        self._refresh_reference(second)
+        self.basket.trade(self, second, tick)
+
+    async def on_clock(self, now: datetime) -> None:
+        now = now.astimezone(IST).replace(microsecond=0)
+        if await self._waiting_on_legacy_stops(now):
+            return
+        if now.date() == self._selection_day:
+            self._refresh_reference(now)
+            if ((self.basket.halt_reason is not None or now.time() >= EXIT_AT)
+                    and self.ctx.opening_ema_entry_pending and not self.ctx.opening_exit_action_pending):
+                self.ctx.start_opening_exit_action(self.ctx.cancel_symbol_entry, self.ctx.symbol,
+                                                   self.basket.halt_reason or SESSION_REASON)
+
+    async def on_stop(self) -> None:
+        if self.basket.legs.get(self.side) is self:
+            del self.basket.legs[self.side]
+            self.basket.closes.pop(self.side, None)
+            self.basket.opens.pop(self.side, None)
+            self.basket.marks.pop(self.side, None)
+        await super().on_stop()
+
+    def opening_status(self, now: datetime) -> str:
+        if self.basket.halt_reason is not None:
+            return self.basket.halt_reason
+        if now.astimezone(IST).time() >= EXIT_AT:
+            return "Entry window closed"
+        if len(self.basket.legs) != 2:
+            return "Waiting for both option legs"
+        if not all(leg.ctx.has_fresh_stream_bbo(MAX_OPTION_BOOK_AGE_MS) for leg in self.basket.legs.values()):
+            return "Waiting for live bid and ask on both option legs"
+        return "EMA(100) reference ready" if self._ema is not None else "Waiting for 1-minute EMA(100)"
+
+
+class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
+    name = "nifty_preopen_option_reference_tp50"
