@@ -58,7 +58,8 @@ from app.strategies.deployment import Deployment
 from app.strategies.instruments import NIFTY_OPTION_SYMBOL, OPTION_SYMBOL
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.strategies.opening_option_pairs import (
-    BROKER_STOP_REASON, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, PAIR_BY_LEG, SIDES, OpeningOptionPairs,
+    BROKER_STOP_REASON, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, PAIR_BY_LEG, RETIRED_AUTO_LEGS, SIDES,
+    OpeningOptionPairs,
 )
 from app.strategies.opening_reference_hedges import HEDGE_KEY, NIFTY_FUTURE
 from app.trades.models import Fill, Position as TradePosition
@@ -1977,6 +1978,11 @@ class StrategyRunner:
             for dep in deployments:
                 wanted = dep.settings()
                 for row in by_key.get(dep.key, []):
+                    if dep.key in RETIRED_AUTO_LEGS:
+                        # A running legacy leg must still resume to manage its own exposure.
+                        row.auto_armed = False
+                        row.label = wanted["label"]
+                        continue
                     # An auto option leg's display name does not affect its trading settings.
                     changed = any(
                         getattr(row, k) != v for k, v in wanted.items()
