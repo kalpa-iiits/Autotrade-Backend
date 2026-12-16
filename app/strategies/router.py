@@ -30,7 +30,7 @@ from app.strategies.deployment import Deployment
 from app.strategies.instruments import search_future_instruments, search_instruments, search_option_instruments
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.strategies.opening_option_pairs import (
-    AUTO_OPTION_PAIR_KEY, PAIR_BY_LEG, RETIRED_AUTO_LEGS, SIDES,
+    AUTO_OPTION_PAIR_KEY, OPEN_REFERENCE_KEY, PAIR_BY_LEG, RETIRED_AUTO_LEGS, SIDES,
     opening_lot_settings, opening_lot_size, opening_quantity_settings,
 )
 from app.strategies.opening_reference_hedges import HEDGE_KEY
@@ -444,7 +444,8 @@ async def list_catalog(request: Request, page: int = Query(1, ge=1),
                        page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
                        user: User = Depends(require_user)):
     """Strategies defined in code, paginated for the strategy library."""
-    deployments = [d for d in _runner(request).deployments.values() if d.key not in SIDES and d.key != HEDGE_KEY]
+    hidden = {*SIDES, HEDGE_KEY, OPEN_REFERENCE_KEY}
+    deployments = [d for d in _runner(request).deployments.values() if d.key not in hidden]
     start = (page - 1) * page_size
     return {
         "strategies": [_catalog_dict(d) for d in deployments[start:start + page_size]],

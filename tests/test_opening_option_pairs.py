@@ -97,6 +97,14 @@ def test_only_one_auto_option_pair_can_be_armed_through_api(client):
     assert all(leg["opening_option"]["deployment_key"] == OPEN_REFERENCE_TP50_KEY for leg in legs)
 
 
+def test_catalog_has_one_opening_reference_entry_and_keeps_direct_manual_access(client):
+    url = "/api/strategies/catalog"
+    catalog = client.get(url, headers=AUTH).json()["strategies"]
+    keys = {strategy["key"] for strategy in catalog}
+    assert keys & {OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, *SIDES} == {OPEN_REFERENCE_TP50_KEY}
+    assert client.get(f"{url}/{OPEN_REFERENCE_KEY}", headers=AUTH).json()["key"] == OPEN_REFERENCE_KEY
+
+
 def test_target_variants_share_preopen_snapshot_but_keep_separate_settings(client, monkeypatch):
     runner = client.app.state.strategy_runner
     service = runtime(client).service
