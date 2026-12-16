@@ -103,6 +103,15 @@ def test_catalog_has_one_opening_reference_entry_and_keeps_direct_manual_access(
     keys = {strategy["key"] for strategy in catalog}
     assert keys & {OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, *SIDES} == {OPEN_REFERENCE_TP50_KEY}
     assert client.get(f"{url}/{OPEN_REFERENCE_KEY}", headers=AUTH).json()["key"] == OPEN_REFERENCE_KEY
+    detail = client.get(f"{url}/{OPEN_REFERENCE_TP50_KEY}", headers=AUTH).json()
+    auto = detail["opening_option_details"]
+    assert "long or short" in auto["description"]
+    assert {rule["kind"] for rule in auto["rules"]} >= {"entry_long", "entry_short", "exit"}
+    assert {param["name"]: param["value"] for param in auto["params"]} == {
+        "selection_time": "09:20", "ema_length": 100, "evaluation_start": "09:20:01 IST",
+        "trade_target": 50, "basket_target": 100, "session_exit": "15:00",
+    }
+    assert all(rule["kind"] != "entry_short" for rule in detail["rules"])
 
 
 def test_target_variants_share_preopen_snapshot_but_keep_separate_settings(client, monkeypatch):

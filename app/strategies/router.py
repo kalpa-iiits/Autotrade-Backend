@@ -29,8 +29,9 @@ from app.strategies.backtest import DEFAULT_CAPITAL, DEFAULT_SIZE_PCT, DEPLOYMEN
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import search_future_instruments, search_instruments, search_option_instruments
 from app.strategies.models import StrategyInstance, StrategySignal
+from app.strategies.opening_ema_basket import ARM_AT, BASKET_TARGET, EMA_LENGTH, EXIT_AT, SIGNALS_FROM, TRADE_TARGET
 from app.strategies.opening_option_pairs import (
-    AUTO_OPTION_PAIR_KEY, OPEN_REFERENCE_KEY, PAIR_BY_LEG, RETIRED_AUTO_LEGS, SIDES,
+    AUTO_OPTION_PAIR_KEY, OPEN_REFERENCE_KEY, PAIR_BY_LEG, PAIR_KEYS, RETIRED_AUTO_LEGS, SIDES,
     opening_lot_settings, opening_lot_size, opening_quantity_settings,
 )
 from app.strategies.opening_reference_hedges import HEDGE_KEY
@@ -501,7 +502,26 @@ async def instrument_search(request: Request, account_id: int, q: str = Query(mi
 
 @router.get("/catalog/{key}")
 async def get_catalog(request: Request, key: str, user: User = Depends(require_user)):
-    return _catalog_dict(_deployment(_runner(request), key))
+    runner = _runner(request)
+    catalog = _catalog_dict(_deployment(runner, key))
+    if key == AUTO_OPTION_PAIR_KEY:
+        leg = _deployment(runner, PAIR_KEYS[key]["CE"])
+        parameters = (
+            ("selection_time", "Option selection (IST)", ARM_AT.isoformat(timespec="minutes")),
+            ("ema_length", "EMA length on 1-minute candles", EMA_LENGTH),
+            ("evaluation_start", "First evaluation", f"{SIGNALS_FROM:%H:%M:%S} IST"),
+            ("trade_target", "Trade target (points)", TRADE_TARGET),
+            ("basket_target", "Basket target (points)", BASKET_TARGET),
+            ("session_exit", "Session exit (IST)", EXIT_AT.isoformat(timespec="minutes")),
+        )
+        catalog["opening_option_details"] = {
+            "description": leg.strategy.description,
+            "tags": list(leg.strategy.tags),
+            "rules": leg.strategy.rules(leg.params),
+            "params": [dict(name=name, title=title, value=value, default=value, description=None)
+                       for name, title, value in parameters],
+        }
+    return catalog
 
 
 @router.get("/option-expiries")
