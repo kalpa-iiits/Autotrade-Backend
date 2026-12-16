@@ -10,7 +10,7 @@ from app.strategies.builtin.nifty_open_reference_futures import (
     IST, MAX_OPTION_BOOK_AGE_MS, MAX_ENTRY_TICK_AGE_NS, PRODUCT, NiftyOpenReferenceFutures,
 )
 from app.strategies.opening_ema_basket import (
-    ARM_AT, BASKET_TARGET, EXIT_AT, MINUTE, SECOND, SIGNALS_FROM, TRADE_TARGET, SecondConfirmation,
+    ARM_AT, BASKET_TARGET, EMA_LENGTH, EXIT_AT, MINUTE, SECOND, SIGNALS_FROM, TRADE_TARGET, SecondConfirmation,
 )
 
 TP_REASON = "50-point EMA leg target"
@@ -151,27 +151,39 @@ class NiftyAutoOpeningEmaLeg(NiftyOpenReferenceFutures):
     required_execution_broker = "fyers"
     allow_recovery_with_invalid_size = True
     low_latency_order_submission = False
-    description = "Two one-second closes against the option’s EMA(100), with reversal, a 50-point leg target and 100-point basket target."
+    description = (
+        f"Automatically selects a NIFTY call and put at {ARM_AT:%H:%M} IST. Either leg can go long or short "
+        f"against its own one-minute EMA({EMA_LENGTH}) and reverse on an opposite confirmation. "
+        f"The trade target is {TRADE_TARGET} points and the daily basket target is {BASKET_TARGET} points."
+    )
+    tags = ("NIFTY Options", "Long and short", "Live ticks")
     backtest_unavailable = "Use scripts.replay_opening_ema_basket with one-second and one-minute CSVs for both option contracts."
     backtest_note = backtest_unavailable
 
     @classmethod
     def rules(cls, params) -> list[dict]:
         return [
-            {"kind": "filter", "title": "09:20 IST option selection", "conditions": [
-                "Arm both option legs and compare each contract with its own EMA(100) of completed one-minute candles.",
+            {"kind": "filter", "title": f"{ARM_AT:%H:%M} IST option selection", "conditions": [
+                "Select a call and put on the nearest expiry using 100-point strikes, each more than 100 points in the money.",
+                f"Update each leg’s EMA({EMA_LENGTH}) using completed one-minute candles.",
                 "Require a fresh two-sided FYERS WebSocket book on both contracts for entries and reversals.",
-                "Evaluate closes from 09:20:01 IST. An equal close or a missing second breaks confirmation.",
+                f"Evaluate closes from {SIGNALS_FROM:%H:%M:%S} IST. An equal close or a missing second resets confirmation.",
             ]},
-            {"kind": "entry_long", "title": "Long or short", "conditions": [
-                "The first entry on each option must cross the EMA from a consecutive close on the opposite side.",
-                "Two successive closes strictly above or below the EMA enter or reverse at the next observed second open.",
-                "Reverse the full position change in one order when it fits the order-size limit.",
+            {"kind": "entry_long", "title": "Long entry", "conditions": [
+                "Two consecutive one-second closes strictly above the EMA confirm a long entry.",
+                "A first long entry requires a close strictly below the EMA immediately before the two above-EMA closes.",
+            ]},
+            {"kind": "entry_short", "title": "Short entry", "conditions": [
+                "Two consecutive one-second closes strictly below the EMA confirm a short entry.",
+                "A first short entry requires a close strictly above the EMA immediately before the two below-EMA closes.",
+            ]},
+            {"kind": "exit", "title": "Reversal", "conditions": [
+                "Act at the next observed one-second open. Opposite confirmation closes the current position and opens the reverse position.",
             ]},
             {"kind": "exit", "title": "Trade and basket exits", "conditions": [
-                "Take profit at 50 premium points per trade. Only an opposite confirmation can re-enter after a target.",
-                "Flatten both legs when realized plus open P&L reaches 100 points at a one-second open or close.",
-                "A close-based basket exit waits for the next observed open. Also flatten at the first open from 15:00 IST.",
+                f"Take profit at {TRADE_TARGET} premium points per trade. Only an opposite confirmation can re-enter after a target.",
+                f"When combined realized and open P&L reaches {BASKET_TARGET} points at a one-second open or close, flatten both legs and stop trading for the day.",
+                f"A close-based basket exit waits for the next observed open. Close remaining positions at the first observed one-second open at or after {EXIT_AT:%H:%M} IST.",
             ]},
         ]
 
