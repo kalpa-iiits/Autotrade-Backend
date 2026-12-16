@@ -47,7 +47,7 @@ def missing_hedge_units(target: int, held: int, lot: int) -> int:
 
 class OpeningReferenceHedges(Strategy):
     name = "nifty_opening_reference_hedges"
-    description = "Manage the shared 09:16 NIFTY OTM hedge pair for both EMA 100 Crossover pairs until expiry day."
+    description = "Manage the 09:16 NIFTY OTM hedges for the opening strategies until expiry day."
     tags = ("NIFTY options", "Overnight hedges")
     required_execution_broker = "fyers"
     primary_symbol_only = True

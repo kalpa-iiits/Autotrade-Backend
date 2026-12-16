@@ -13,7 +13,6 @@ from app.core.preflight import check_opening_strategy_restart
 from app.orders.schemas import OrderType, Side
 from app.strategies import runner as runner_module
 from app.strategies.builtin import nifty_open_reference_futures as opening
-from app.strategies.models import StrategyInstance
 from app.strategies.opening_option_pairs import (
     LEG_KEYS, NIFTY_SPOT, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, RELEASE_AT, SIDES, select_pair,
 )
@@ -46,30 +45,56 @@ def test_release_restart_leaves_armed_strategies_online_in_session(client, monke
     run(client, check_opening_strategy_restart, SELECTION.replace(hour=15, minute=45))
 
 
-def test_auto_option_rename_preserves_armed_instances(client):
+def test_retired_auto_legs_disarm_and_archive_only_when_settled(client, monkeypatch):
     runner = client.app.state.strategy_runner
     deployments = list(runner.deployments.values())
-    original = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 65})
-    copy = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 130}, OPEN_REFERENCE_TP50_KEY)
-    ids = {row.id for row in original + copy}
-    keys = {row.deployment_key for row in original + copy}
+    retired = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 65}, OPEN_REFERENCE_KEY)
+    retained = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 130})
+    retained_keys = {row.deployment_key for row in retained}
 
-    run(client, runner.sync, [replace(dep, label=f"Old {dep.key}") if dep.key in keys else dep
+    run(client, runner.sync, [replace(dep, label=f"Old {dep.key}") if dep.key in retained_keys else dep
                               for dep in deployments])
     run(client, runner.sync, deployments)
 
-    async def saved_instances():
-        async with db.session() as session:
-            return {instance_id: await session.get(StrategyInstance, instance_id) for instance_id in ids}
+    unsettled = {retired[0].id}
 
-    instances = run(client, saved_instances)
-    for rows, pair, quantity in ((original, 2, 65), (copy, 1, 130)):
-        for row in rows:
-            saved = instances[row.id]
-            side = SIDES[saved.deployment_key]
-            assert saved.label == f"NIFTY EMA 100 Crossover · Pair {pair} · {side}"
-            assert saved.auto_armed
-            assert saved.fixed_quantity == (quantity if side == "CE" else None)
+    async def has_unsettled(row):
+        return row.id in unsettled
+
+    monkeypatch.setattr(runner, "has_unsettled_execution", has_unsettled)
+    assert run(client, runner.opening_options.release_flat_legs, SELECTION)
+    for row in retired:
+        instance = client.get(f"/api/strategies/{row.id}", headers=AUTH).json()
+        assert instance["opening_option"]["retired"]
+        assert not instance["opening_option"]["armed"]
+        assert instance["status"] == ("stopped" if row.id in unsettled else "archived")
+        assert client.post(f"/api/strategies/{row.id}/start", headers=AUTH).status_code == 409
+    assert client.delete(f"/api/strategies/{retired[0].id}", headers=AUTH).status_code == 409
+
+    unsettled.clear()
+    assert not run(client, runner.opening_options.release_flat_legs, SELECTION)
+    assert client.get(f"/api/strategies/{retired[0].id}", headers=AUTH).json()["status"] == "archived"
+    for row in retained:
+        instance = client.get(f"/api/strategies/{row.id}", headers=AUTH).json()
+        side = SIDES[row.deployment_key]
+        assert instance["label"] == f"NIFTY EMA 100 Crossover · {side}"
+        assert instance["opening_option"]["armed"]
+        assert instance["fixed_quantity"] == (130 if side == "CE" else None)
+
+
+def test_only_one_auto_option_pair_can_be_armed_through_api(client):
+    account = client.post("/api/accounts", headers=AUTH, json={
+        "broker": "fyers", "label": "Offline FYERS",
+        "credentials": {"client_id": "XB12345-100", "secret_key": "unused"},
+    }).json()
+    url = "/api/strategies/opening-option-pair"
+    settings = {"account_id": account["id"], "ce_quantity": 65}
+    assert client.post(url, headers=AUTH, json={**settings, "deployment_key": OPEN_REFERENCE_KEY}).status_code == 422
+    response = client.post(url, headers=AUTH, json=settings)
+    assert response.status_code == 201, response.text
+    legs = response.json()["strategies"]
+    assert {leg["opening_option"]["side"] for leg in legs} == {"CE", "PE"}
+    assert all(leg["opening_option"]["deployment_key"] == OPEN_REFERENCE_TP50_KEY for leg in legs)
 
 
 def test_target_variants_share_preopen_snapshot_but_keep_separate_settings(client, monkeypatch):
@@ -87,7 +112,7 @@ def test_target_variants_share_preopen_snapshot_but_keep_separate_settings(clien
     monkeypatch.setattr(broker, "get_option_contracts", chain)
     monkeypatch.setattr(broker, "stream_index_snapshot", snapshot)
 
-    original = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 65})
+    original = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 65}, OPEN_REFERENCE_KEY)
     copy = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 130}, OPEN_REFERENCE_TP50_KEY)
     run(client, runner.opening_options.prepare, SELECTION)
     snapshot.assert_called_once_with(NIFTY_SPOT)
@@ -130,7 +155,7 @@ def test_transient_preopen_selection_failure_retries_both_variants(client, monke
     elif failure == "chain":
         chain.side_effect = [OrderError("temporary chain failure"), chain.return_value]
 
-    original = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 65})
+    original = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 65}, OPEN_REFERENCE_KEY)
     copy = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 130}, OPEN_REFERENCE_TP50_KEY)
     run(client, runner.opening_options.prepare, now[0])
     if failure == "option subscription":
@@ -171,7 +196,7 @@ def test_preopen_retries_one_unsettled_leg_without_restarting_ready_legs(client,
     start = AsyncMock(wraps=runner.start)
     monkeypatch.setattr(runner, "start", start)
 
-    original = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 65})
+    original = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 65}, OPEN_REFERENCE_KEY)
     copy = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 130}, OPEN_REFERENCE_TP50_KEY)
     stranded_leg = next(row for row in copy if row.deployment_key.endswith("ce-tp50"))
     unsettled = {stranded_leg.id}

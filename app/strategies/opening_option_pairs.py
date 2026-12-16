@@ -29,6 +29,8 @@ BROKER_STOP_REASON = "Opening reference broker stop"
 OPEN_REFERENCE_TP50_KEY = "nifty-open-reference-futures-1pt-tp50"
 LEG_KEYS = {side: f"nifty-open-reference-auto-{side.lower()}" for side in ("CE", "PE")}
 TP50_LEG_KEYS = {side: f"{key}-tp50" for side, key in LEG_KEYS.items()}
+AUTO_OPTION_PAIR_KEY = OPEN_REFERENCE_TP50_KEY
+RETIRED_AUTO_LEGS = frozenset(LEG_KEYS.values())
 PAIR_KEYS = {OPEN_REFERENCE_KEY: LEG_KEYS, OPEN_REFERENCE_TP50_KEY: TP50_LEG_KEYS}
 SIDES = {key: side for legs in PAIR_KEYS.values() for side, key in legs.items()}
 PAIR_BY_LEG = {leg: parent for parent, legs in PAIR_KEYS.items() for leg in legs.values()}
@@ -109,7 +111,7 @@ class OpeningOptionPairs:
 
     async def arm_pair(self, account_id: int, lots: dict[str, int],
                        quantities: dict[str, int | None],
-                       deployment_key: str = OPEN_REFERENCE_KEY) -> list[StrategyInstance]:
+                       deployment_key: str = AUTO_OPTION_PAIR_KEY) -> list[StrategyInstance]:
         keys = PAIR_KEYS[deployment_key]
         async with self.locks[account_id], AsyncExitStack() as locks:
             changed_keys = {keys[side] for side in lots.keys() | quantities.keys()}
@@ -150,6 +152,8 @@ class OpeningOptionPairs:
             return list(rows.values())
 
     async def set_armed(self, row: StrategyInstance, armed: bool) -> None:
+        if armed and row.deployment_key in RETIRED_AUTO_LEGS:
+            raise ValueError("This auto option pair has been retired")
         if not armed:
             self.paused_legs.add(row.id)
         try:
@@ -173,6 +177,8 @@ class OpeningOptionPairs:
                 current = await session.get(StrategyInstance, row.id)
                 if current.auto_armed or row.id in self.runner.running:
                     raise ValueError("Disarm this leg before removing it")
+                if current.deployment_key in RETIRED_AUTO_LEGS and await self.runner.has_unsettled_execution(current):
+                    raise ValueError("The retired leg still has unresolved orders or exposure")
                 current.status = "archived"
 
     async def stop_all(self, account_ids: set[int]) -> list[int]:
@@ -195,6 +201,7 @@ class OpeningOptionPairs:
             self.paused_accounts.difference_update(account_ids)
 
     async def _run(self) -> None:
+        await self.release_flat_legs(db.utcnow(), retired_only=True)
         while True:
             now = db.utcnow().astimezone(IST)
             clock = now.time()
@@ -289,18 +296,21 @@ class OpeningOptionPairs:
 
         await asyncio.gather(*(start_account(account_id) for account_id in accounts))
 
-    async def release_flat_legs(self, now: datetime) -> bool:
+    async def release_flat_legs(self, now: datetime, *, retired_only: bool = False) -> bool:
         """Clear completed selections once their orders and exposure have settled."""
         now = now.astimezone(IST)
         last_session = now.date() if now.time() >= RELEASE_AT else now.date() - timedelta(days=1)
         cutoff = last_session.isoformat()
+        retired = StrategyInstance.deployment_key.in_(RETIRED_AUTO_LEGS)
+        completed = StrategyInstance.strategy_state["selection_day"].as_string() <= cutoff
+        due_filter = retired if retired_only else retired | completed
         try:
             async with db.session() as session:
                 due = (await session.execute(
                     select(StrategyInstance.id, StrategyInstance.account_id).where(
                         StrategyInstance.deployment_key.in_(SIDES),
                         StrategyInstance.status.not_in(("archived", "removed")),
-                        StrategyInstance.strategy_state["selection_day"].as_string() <= cutoff,
+                        due_filter,
                     ),
                 )).all()
         except Exception:
@@ -314,8 +324,9 @@ class OpeningOptionPairs:
                         row = await session.get(StrategyInstance, instance_id)
                     if row is None or row.status in ("archived", "removed"):
                         return False
+                    retiring = row.deployment_key in RETIRED_AUTO_LEGS
                     selected = (row.strategy_state or {}).get("selection_day")
-                    if not selected or selected > cutoff:
+                    if not retiring and (not selected or selected > cutoff):
                         return False
                     if await self.runner.has_unsettled_execution(row):
                         return True
@@ -325,9 +336,13 @@ class OpeningOptionPairs:
                             return True
                     async with db.session() as session, session.begin():
                         current = await session.get(StrategyInstance, instance_id)
-                        lot = (current.strategy_state or {}).get("lot")
-                        current.symbol = NIFTY_SPOT
-                        current.strategy_state = {"lot": lot} if lot else {}
+                        if retiring:
+                            current.auto_armed = False
+                            current.status = "archived"
+                        else:
+                            lot = (current.strategy_state or {}).get("lot")
+                            current.symbol = NIFTY_SPOT
+                            current.strategy_state = {"lot": lot} if lot else {}
                     await self.runner.accounts.publish(account_id, {
                         "type": "strategy_status", "instance_id": instance_id,
                         "status": current.status, "error": current.last_error, "active": False,

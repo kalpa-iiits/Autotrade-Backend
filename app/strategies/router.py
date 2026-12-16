@@ -30,7 +30,7 @@ from app.strategies.deployment import Deployment
 from app.strategies.instruments import search_future_instruments, search_instruments, search_option_instruments
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.strategies.opening_option_pairs import (
-    OPEN_REFERENCE_KEY, PAIR_BY_LEG, PAIR_KEYS, SIDES,
+    AUTO_OPTION_PAIR_KEY, PAIR_BY_LEG, RETIRED_AUTO_LEGS, SIDES,
     opening_lot_settings, opening_lot_size, opening_quantity_settings,
 )
 from app.strategies.opening_reference_hedges import HEDGE_KEY
@@ -77,7 +77,7 @@ class InstanceUpdate(Sizing):
 
 class OpeningOptionPairCreate(BaseModel):
     account_id: int
-    deployment_key: str = OPEN_REFERENCE_KEY
+    deployment_key: str = AUTO_OPTION_PAIR_KEY
     ce_quantity: int | None = Field(default=None, gt=0, strict=True)
     pe_quantity: int | None = Field(default=None, gt=0, strict=True)
     ce_lots: int | None = Field(default=None, gt=0, strict=True)
@@ -267,6 +267,7 @@ def _instance_dict(row: StrategyInstance, runner: StrategyRunner) -> dict:
         data["opening_option"] = {
             "side": side, "armed": row.auto_armed, "selected_on": state.get("selection_day"),
             "deployment_key": PAIR_BY_LEG[row.deployment_key],
+            "retired": row.deployment_key in RETIRED_AUTO_LEGS,
             "lots": lots, "max_lots": min(row.max_order_qty, row.max_position) // lot_size,
             "status": (live.strategy.opening_status(db.utcnow()) if live and live.strategy else None),
         }
@@ -570,7 +571,7 @@ async def add_instance(request: Request, body: InstanceCreate, user: User = Depe
     if body.deployment_key in SIDES:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Add these legs using Auto CE + PE")
     if body.deployment_key == HEDGE_KEY:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The EMA 100 Crossover pairs manage this hedge instance automatically")
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The opening strategies manage this hedge instance automatically")
     symbol = body.symbol.strip()
     _check_timeframe(runner, body.deployment_key, body.timeframe)
     warning = await _check_symbol(runner, body.account_id, symbol, body.deployment_key)
@@ -604,7 +605,7 @@ async def arm_opening_option_pair(request: Request, body: OpeningOptionPairCreat
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Auto CE + PE requires a FYERS account")
     runner = _runner(request)
     _deployment(runner, body.deployment_key)
-    if body.deployment_key not in PAIR_KEYS:
+    if body.deployment_key != AUTO_OPTION_PAIR_KEY:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This strategy has no auto option pair")
     lots = {side: count for side, count in (("CE", body.ce_lots), ("PE", body.pe_lots)) if count is not None}
     quantities = {side: getattr(body, field) for side, field in (("CE", "ce_quantity"), ("PE", "pe_quantity"))
@@ -702,7 +703,7 @@ async def update_instance(request: Request, instance_id: int, body: InstanceUpda
     runner = _runner(request)
     row = await _get(instance_id, user)
     if row.deployment_key == HEDGE_KEY:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The EMA 100 Crossover pairs manage this hedge instance automatically")
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The opening strategies manage this hedge instance automatically")
     if row.deployment_key in SIDES:
         if body.symbol is not None or body.timeframe is not None:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,

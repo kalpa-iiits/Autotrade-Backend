@@ -104,11 +104,12 @@ DEPLOYMENTS: list[Deployment] = [
         max_orders_per_day=100_000,
     ),
     OPEN_REFERENCE,
+    # Keep the retired legs available for reconciliation and exits on existing positions.
     *[replace(OPEN_REFERENCE, key=key, strategy=NiftyAutoOpeningEmaLeg,
-              label=f"{OPENING_EMA_LABEL} · Pair 2 · {side}") for side, key in LEG_KEYS.items()],
+              label=f"{OPENING_EMA_LABEL} · Retired Pair 2 · {side}") for side, key in LEG_KEYS.items()],
     OPEN_REFERENCE_TP50,
     *[replace(OPEN_REFERENCE_TP50, key=key, strategy=NiftyAutoOpeningEmaLegTP50,
-              label=f"{OPENING_EMA_LABEL} · Pair 1 · {side}")
+              label=f"{OPENING_EMA_LABEL} · {side}")
       for side, key in TP50_LEG_KEYS.items()],
     Deployment(
         key="nifty-1100-ce-pe-breakout",
