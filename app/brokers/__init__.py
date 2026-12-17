@@ -1,8 +1,11 @@
+import logging
 from pathlib import Path
 
 from app.brokers.base import Broker, MissingCredentials, OrderError
 from app.brokers.paper import PaperBroker
 from app.core.config import Settings
+
+log = logging.getLogger(__name__)
 
 
 def create_broker(
@@ -24,6 +27,17 @@ def create_broker(
         creds = credentials or {}
         if not creds.get("client_id"):
             raise MissingCredentials("Add this account's Fyers app client id and secret")
+        arrow_depth = None
+        if account_id is not None and account_id == settings.arrow_depth_fyers_account_id:
+            app_id = settings.arrow_app_id.strip()
+            token = settings.arrow_access_token.get_secret_value().strip()
+            if app_id and token:
+                from app.brokers.arrow_depth import ArrowDepthFeed
+                from app.brokers.fyers import resolve_arrow_tokens
+
+                arrow_depth = ArrowDepthFeed(app_id, token, resolve_arrow_tokens)
+            else:
+                log.warning("Arrow depth requires an app ID and access token for FYERS account %s", account_id)
         return FyersBroker(
             client_id=creds["client_id"],
             access_token=access_token or "",
@@ -31,6 +45,7 @@ def create_broker(
             log_dir=str(Path(settings.fyers_log_dir) / f"account-{account_id}"),
             async_orders=settings.fyers_async_orders,
             async_order_timeout=settings.fyers_async_order_timeout,
+            arrow_depth=arrow_depth,
         )
     if broker == "zerodha":
         from app.brokers.zerodha import ZerodhaBroker

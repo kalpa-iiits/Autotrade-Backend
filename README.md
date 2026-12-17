@@ -150,6 +150,30 @@ page), up to `AUTOTRADE_MAX_ACCOUNTS_PER_USER` (10). Each has a label unique to 
   every route and socket. Each account has its own broker connection, rate limit, ledger,
   resync and WebSocket channels: one account's broker or ledger failing never affects another.
 
+### Arrow HFT best bid and offer
+
+One AutoTrade FYERS account can use Arrow's Python SDK for its watched NSE equities, futures,
+and options. The SDK requests HFT full depth at a 50 ms interval. AutoTrade uses the best bid,
+ask, and quantities when the quote meets the caller's freshness limit. When Arrow has no
+usable quote, the backend uses FYERS depth. FYERS continues to provide LTP, index signals,
+and order execution.
+
+Create an Arrow developer app and obtain an access token using the
+[Arrow Python SDK authentication flow](https://docs.arrow.trade/python-sdk/authentication/).
+Install the backend dependencies and add the following to the backend's private `.env`:
+
+```dotenv
+AUTOTRADE_ARROW_DEPTH_FYERS_ACCOUNT_ID=123
+AUTOTRADE_ARROW_APP_ID=your_arrow_app_id
+AUTOTRADE_ARROW_ACCESS_TOKEN=your_arrow_access_token
+```
+
+Replace `123` with the AutoTrade FYERS account ID. Restart the backend with the updated
+settings. During market hours, subscribe to an NSE equity, future, or option on that account
+and check `connection.broker.arrow_depth` in `GET /api/accounts/{id}`. The connection status and
+quote count show whether Arrow is delivering depth. When the Arrow token expires, log in
+again, update the private environment, and restart the backend to load the new token.
+
 ## Reliability
 
 - **Reconciliation.** After every broker (re)connect, at startup, and every
