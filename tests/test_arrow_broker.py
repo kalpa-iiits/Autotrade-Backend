@@ -120,6 +120,29 @@ def test_standalone_arrow_login_and_orders(client, monkeypatch):
     cancelled = client.delete(endpoint + f"/orders/{placed['id']}")
     assert cancelled.json()["status"] == "CANCELLED"
 
+    async def read_postbacks():
+        accounts = client.app.state.accounts
+        if accounts._arrow_postbacks:
+            await asyncio.wait_for(wakeup.wait(), timeout=3)
+        return checks
+
+    async def resync():
+        checks.append(account_id)
+        wakeup.set()
+
+    wakeup = asyncio.Event()
+    checks = []
+    monkeypatch.setattr(runtime(client, account_id).service, "resync", resync)
+    path = catalogue["arrow"]["postback_path"]
+    assert client.get(path).status_code == 200
+    assert client.head(path).status_code == 200
+    assert client.post(path + "bad", json=order).status_code == 404
+    assert checks == []
+    for _ in range(2):
+        assert client.post(path, json={"orderNo": "forged", "orderStatus": "COMPLETE"}).status_code == 200
+    assert run(client, read_postbacks) == [account_id]
+    assert len(sdk.calls) == 1
+
 
 def test_arrow_hft_resolves_its_own_exchange_ids(monkeypatch):
     sdk = FakeArrow()

@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import update
 
 from app.accounts import store
+from app.accounts.arrow_postback import postback_path
 from app.accounts.autologin import BROKER_TITLES, DETAILS, AutoLoginError, has_auto_login
 from app.accounts.dependencies import owned_account
 from app.accounts.models import BrokerAccount
@@ -61,7 +62,7 @@ def _view(request: Request, account: BrokerAccount) -> dict:
 
 
 @router.get("/brokers")
-async def supported_brokers(user: User = Depends(require_user)):
+async def supported_brokers(request: Request, user: User = Depends(require_user)):
     """What each broker needs: credential fields (secret) and options, for an "add account" form."""
     return {
         name: {
@@ -69,6 +70,7 @@ async def supported_brokers(user: User = Depends(require_user)):
             "optional_credentials": list(spec.optional),
             "options": spec.options.model_json_schema()["properties"],
             "daily_login": spec.daily_login,
+            **({"postback_path": postback_path(request, user.id)} if name == "arrow" else {}),
         }
         for name, spec in SPECS.items()
     }

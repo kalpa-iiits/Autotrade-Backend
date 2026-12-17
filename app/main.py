@@ -12,6 +12,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.accounts.autologin import AutoLogin
+from app.accounts.arrow_postback import router as arrow_postback_router
 from app.accounts.registry import AccountRegistry
 from app.accounts.router import router as accounts_router
 from app.accounts.vault import vault
@@ -65,6 +66,7 @@ async def _services(app: FastAPI):
     accounts.runner = runner
 
     app.state.login_states = {}
+    app.state.arrow_postback_key = settings.session_secret or secrets.token_urlsafe(32)
     app.state.login_throttle = LoginThrottle()
     await app.state.login_throttle.prune()
     app.state.accounts = accounts
@@ -155,6 +157,7 @@ app.add_middleware(
 api = APIRouter(prefix="/api")
 api.include_router(auth_api_router)  # /api/auth/login, logout, me, password, signup, tokens
 api.include_router(accounts_router)  # /api/accounts: your broker accounts
+api.include_router(arrow_postback_router)
 api.include_router(broker_login_router)  # /api/accounts/{id}/broker-login, /api/auth/*/callback
 api.include_router(tickers_router)  # /api/accounts/{id}/ws/tickers, /api/accounts/{id}/market/...
 api.include_router(orders_router)  # /api/accounts/{id}/ws/orders, .../orders, positions, funds
