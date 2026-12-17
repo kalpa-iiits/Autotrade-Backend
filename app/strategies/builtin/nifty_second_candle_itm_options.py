@@ -27,6 +27,13 @@ LOCAL_DISPATCH_TARGET_MS = 2.0
 STRIKE_DIRECTION = {"PE": 1, "CE": -1}
 
 
+def select_itm_contract(contracts: list[OptionContract], kind: str, spot: float) -> OptionContract | None:
+    sign = STRIKE_DIRECTION[kind]
+    eligible = (c for c in contracts if c.kind == kind and sign * (c.strike - spot) >= ITM_POINTS)
+    return min(eligible, key=lambda c: (c.strike % STRIKE_STEP != 0, sign * c.strike, c.symbol),
+               default=None)
+
+
 class ShortITMOptionLegs(HalfDeltaOptionLegs):
     """Map spot direction to an owned weekly short, using preloaded strikes and books."""
 
@@ -182,10 +189,7 @@ class NiftySecondCandleITMOptions(NiftySecondCandleBreakoutOptions):
         contracts: list[OptionContract], direction: str, spot: float,
     ) -> OptionContract | None:
         kind = "PE" if direction == "LONG" else "CE"
-        sign = STRIKE_DIRECTION[kind]
-        eligible = (c for c in contracts if c.kind == kind and sign * (c.strike - spot) >= ITM_POINTS)
-        return min(eligible, key=lambda c: (c.strike % STRIKE_STEP != 0, sign * c.strike, c.symbol),
-                   default=None)
+        return select_itm_contract(contracts, kind, spot)
 
     @classmethod
     def _entry_rules(cls, p) -> list[dict]:

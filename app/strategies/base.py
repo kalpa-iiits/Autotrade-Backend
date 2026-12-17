@@ -211,6 +211,11 @@ class Strategy(ABC):
     def check_symbol(cls, symbol: str) -> None:
         """Raise ValueError for an instrument the strategy cannot run on."""
 
+    @classmethod
+    def check_backtest_symbol(cls, symbol: str) -> None:
+        """Validate the instrument supplied to the historical replay."""
+        cls.check_symbol(symbol)
+
     def __init__(self, params: BaseModel, ctx: "StrategyContext", bar_seconds: int = 60) -> None:
         self.params = params
         self.ctx = ctx

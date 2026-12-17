@@ -426,7 +426,7 @@ async def _backtest(request: Request, user: User, key: str, account_id: int, sym
         if symbol == "NSE:NIFTY50-INDEX" and account.broker == "zerodha":
             symbol = "NSE:NIFTY 50"
     try:
-        dep.strategy.check_symbol(symbol.strip())
+        dep.strategy.check_backtest_symbol(symbol.strip())
     except ValueError as e:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
     if size_mode == "fixed" and not quantity:
@@ -679,7 +679,7 @@ async def second_candle_bbo(
     if live is not None:
         selected = getattr(getattr(strategy, "ctx", None), "selected_entry_symbols", None)
         symbols = ({live.symbol} if row.deployment_key == "nifty-0922-range-breakout-options"
-                   else live.preselected_option_symbols)
+                   and option_side(live.symbol) else live.preselected_option_symbols)
         if selected is not None:
             symbols = symbols & selected
         for symbol in sorted(symbols):

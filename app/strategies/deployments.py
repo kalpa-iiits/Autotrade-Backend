@@ -17,6 +17,7 @@ from dataclasses import replace
 
 from app.strategies.builtin.intraday_breakout import IntradayBreakout
 from app.strategies.builtin.intraday_breakout_options import IntradayBreakoutOptions
+from app.strategies.builtin.nifty_0922_auto_options import Nifty0922AutoOptionBreakout
 from app.strategies.builtin.nifty_1100_ce_pe_breakout import Nifty1100CEPEBreakout
 from app.strategies.builtin.nifty_adaptive_premium_reset_13l import (
     NiftyAdaptivePremiumReset13LStrategy,
@@ -43,7 +44,6 @@ from app.strategies.builtin.nifty_previous_candle_reversal_atm_options import (
     NiftyPreviousCandleReversalATMOptions,
 )
 from app.strategies.builtin.nifty_second_candle_itm_options import (
-    Nifty0922RangeBreakoutOptions,
     NiftySecondCandleITMOptions,
 )
 from app.strategies.builtin.nifty_trailing_reversal_hedged_futures import (
@@ -168,10 +168,9 @@ DEPLOYMENTS: list[Deployment] = [
     replace(
         NIFTY_SECOND_CANDLE_BREAKOUT,
         key="nifty-0922-range-breakout-options",
-        label="NIFTY 09:22 Option Premium Breakout · Buy Only · SL5/+80 Lock50/+150 Lock100/TP440",
-        strategy=Nifty0922RangeBreakoutOptions,
-        symbol=None,
-        params=Nifty0922RangeBreakoutOptions.Params(),
+        label="NIFTY 09:22 Auto Option Premium Breakout · Buy Only · SL5/+80 Lock50/+150 Lock100/TP440",
+        strategy=Nifty0922AutoOptionBreakout,
+        params=Nifty0922AutoOptionBreakout.Params(),
     ),
     # Hedged current-month futures: buy the 500-point OTM option before opening/reversing the
     # future, so the broker can apply the lower hedged margin. Update the future at monthly roll.

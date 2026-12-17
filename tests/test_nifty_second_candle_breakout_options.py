@@ -8,6 +8,7 @@ import pytest
 from app.brokers.base import Candle, OptionContract, OptionGreeks, OrderError
 from app.orders.schemas import Product
 from app.strategies.base import Tick
+from app.strategies.builtin.nifty_0922_auto_options import Nifty0922AutoOptionBreakout
 from app.strategies.builtin.nifty_second_candle_breakout_options import (
     EXIT_RETRY,
     HalfDeltaOptionLegs,
@@ -984,12 +985,12 @@ def test_0922_variant_replays_using_its_own_reference_and_entry_window():
     deployments = {item.key: item for item in DEPLOYMENTS}
     original = deployments["nifty-second-candle-breakout-options"]
     variant = deployments["nifty-0922-range-breakout-options"]
-    assert variant.strategy is Nifty0922RangeBreakoutOptions
-    assert variant.symbol is None
+    assert variant.strategy is Nifty0922AutoOptionBreakout
+    assert variant.symbol == "NSE:NIFTY50-INDEX"
     assert variant.params.stop_points == original.params.stop_points
     assert variant.params.target_points == original.params.target_points
     assert "Buy Only" in variant.label
-    assert "+150 Lock100" in variant.label and "100 at +150" in variant.strategy.description
+    assert "+150 Lock100" in variant.label and "Auto-select" in variant.strategy.description
     conditions = " ".join(
         text for rule in variant.strategy.rules(variant.params) for text in rule["conditions"]
     )
@@ -1642,6 +1643,106 @@ def test_0922_only_buys_the_selected_option_above_its_own_high(symbol):
             assert ctx.entry_sides == ["BUY", "BUY"]
         finally:
             await strategy.on_stop()
+
+    asyncio.run(scenario())
+
+
+def test_0922_auto_selects_both_charts_and_only_buys_one_premium_breakout():
+    expiry = DAY
+    call = OptionContract("NSE:NIFTY2610224700CE", "CE", 24_700, expiry, 65)
+    put = OptionContract("NSE:NIFTY2610225300PE", "PE", 25_300, expiry, 65)
+
+    class BrokerCtx(LiveStrategyCtx):
+        def __init__(self):
+            super().__init__()
+            self.symbol = "NSE:NIFTY50-INDEX"
+            self.positions = {}
+            self.pending_order_symbols = set()
+            self.external_long_options = set()
+            self.quotes = []
+            self.charts = []
+            self.orders = []
+            self.submitted_states = []
+            self.subscriptions = set()
+
+        async def quote(self, symbol):
+            self.quotes.append(symbol)
+            return 24_989
+
+        async def option_contracts(self):
+            return [
+                OptionContract("NSE:NIFTY2610224800CE", "CE", 24_800, expiry, 65),
+                OptionContract("NSE:NIFTY2610225250PE", "PE", 25_250, expiry, 65),
+                OptionContract("NSE:NIFTY2610224750CE", "CE", 24_750, expiry, 65),
+                call, put,
+            ]
+
+        async def preselect_option_symbols(self, symbols):
+            self.subscriptions = symbols
+            return True
+
+        async def history(self, resolution, days, *, symbol):
+            self.charts.append(symbol)
+            return [candle("09:22", 100, 110, 90, 100)] if symbol == call.symbol else [
+                candle("09:22", 140, 150, 130, 140),
+            ]
+
+        def symbol_position(self, symbol):
+            return self.positions.get(symbol, 0)
+
+        def symbol_order_pending(self, symbol):
+            return symbol in self.pending_order_symbols
+
+        def option_quantity(self, lot):
+            return lot
+
+        async def buy(self, quantity, reason, *, symbol, product, option_entry_limits):
+            assert not self.positions
+            assert option_entry_limits.stream_only
+            self.submitted_states.append(strategy.submission_recovery_state())
+            self.positions[symbol] = quantity
+            self.orders.append(("BUY", symbol, quantity))
+
+        async def close_position(self, symbol, quantity, reason, *, product):
+            assert self.positions.pop(symbol) == quantity
+            self.orders.append(("CLOSE", symbol, quantity))
+
+    ctx = BrokerCtx()
+    strategy = Nifty0922AutoOptionBreakout(Nifty0922AutoOptionBreakout.Params(), ctx)
+
+    async def scenario():
+        nonlocal strategy
+        await strategy.on_start()
+        await strategy.on_clock(at("09:22"))
+        await strategy.on_clock(at("09:23"))
+        assert ctx.subscriptions == {call.symbol, put.symbol}
+        assert set(ctx.charts) == {call.symbol, put.symbol}
+
+        minute = at("09:23")
+        await strategy.on_tick(Tick(ctx.symbol, 30_000, minute))
+        await strategy.on_tick(Tick(put.symbol, 129, minute.replace(second=1)))
+        assert ctx.orders == []
+        await strategy.on_tick(Tick(put.symbol, 151, minute.replace(second=2)))
+        await strategy.on_tick(Tick(call.symbol, 111, minute.replace(second=3)))
+        assert ctx.orders == [("BUY", put.symbol, 65)]
+        assert ctx.submitted_states[0]["held_symbol"] == put.symbol
+        assert ctx.submitted_states[0]["entry_price"] == 151
+
+        await strategy.on_stop()
+        strategy = Nifty0922AutoOptionBreakout(Nifty0922AutoOptionBreakout.Params(), ctx)
+        await strategy.on_start()
+        assert ctx.orders == [("BUY", put.symbol, 65)]
+        assert ctx.quotes == [ctx.symbol]
+
+        await strategy.on_tick(Tick(put.symbol, 301, minute.replace(second=4)))
+        await strategy.on_tick(Tick(put.symbol, 251, minute.replace(second=5)))
+        assert ctx.orders[-1] == ("CLOSE", put.symbol, 65)
+        await strategy.on_tick(Tick(call.symbol, 112, minute.replace(second=6)))
+        assert ctx.orders[-1] == ("BUY", call.symbol, 65)
+        assert ctx.quotes == [ctx.symbol]
+        await strategy.on_clock(at("15:10"))
+        assert ctx.orders[-1] == ("CLOSE", call.symbol, 65)
+        await strategy.on_stop()
 
     asyncio.run(scenario())
 
