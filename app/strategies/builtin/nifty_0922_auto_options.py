@@ -92,16 +92,15 @@ class Nifty0922AutoOptionBreakout(Nifty0922RangeBreakoutOptions):
     independent_option_legs = True  # Receive ticks for contracts subscribed by this instance.
     primary_symbol_only = False  # The runner tracks the one active option's fills and pending entry.
     reconcile_external_nifty_longs = True
-    backtest_note = "Select a CE or PE to replay its own premium chart. Live mode can auto-select both contracts."
+    backtest_note = (
+        "NIFTY 50 replays the buy-only rules in index points. Select a CE or PE to replay that option's "
+        "premium. Live entries and exits use the selected option's premium."
+    )
 
     @classmethod
     def check_symbol(cls, symbol: str) -> None:
         if symbol not in INDEX_SYMBOLS:
             super().check_symbol(symbol)
-
-    @classmethod
-    def check_backtest_symbol(cls, symbol: str) -> None:
-        super().check_symbol(symbol)
 
     @classmethod
     def reconciles_all_options(cls, symbol: str) -> bool:
@@ -120,12 +119,13 @@ class Nifty0922AutoOptionBreakout(Nifty0922RangeBreakoutOptions):
         ]
 
     async def on_start(self) -> None:
-        self._auto = self.ctx.symbol in INDEX_SYMBOLS
+        index_chart = self.ctx.symbol in INDEX_SYMBOLS
+        self._auto = index_chart and hasattr(self.ctx, "option_contracts")
         if not self._auto:
+            if index_chart:
+                self.signal_price = "spot"
             await super().on_start()
             return
-        if not hasattr(self.ctx, "option_contracts"):
-            raise ValueError("Select a NIFTY CE or PE to backtest its own premium chart")
         self._legs: dict[str, Nifty0922RangeBreakoutOptions] = {}
         self._charts_subscribed = False
         self._selection_day: date | None = None

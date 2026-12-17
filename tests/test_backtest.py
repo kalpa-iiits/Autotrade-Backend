@@ -432,9 +432,9 @@ def test_breakout_options_reports_premium_fills_through_the_tester(deploy, monke
     assert "Missing premium candle for NFO:PUT at 2026-10-26 15:09 IST" in response.json()["detail"]
 
 
-def test_0922_tester_replays_only_the_selected_options_premium(deploy, monkeypatch):
+@pytest.mark.parametrize("symbol", ["NSE:NIFTY50-INDEX", "NSE:NIFTY 50", "NFO:NIFTY26OCT26000PE"])
+def test_0922_tester_replays_the_selected_spot_or_premium_chart(deploy, monkeypatch, symbol):
     dep = next(dep for dep in DEPLOYMENTS if dep.key == "nifty-0922-range-breakout-options")
-    symbol = "NFO:NIFTY26OCT26000PE"
     client = deploy(replace(dep, symbol=symbol))
     broker = client.app.state.accounts.get(ACCOUNT).service.broker
     day = date(2026, 10, 26)
@@ -454,7 +454,7 @@ def test_0922_tester_replays_only_the_selected_options_premium(deploy, monkeypat
         ]
 
     async def contracts(*args):
-        pytest.fail("A selected-option replay must not request an option chain")
+        pytest.fail("A chart replay must not request an option chain")
 
     monkeypatch.setattr(broker, "get_history", history)
     monkeypatch.setattr(broker, "get_option_contracts", contracts)
@@ -469,7 +469,7 @@ def test_0922_tester_replays_only_the_selected_options_premium(deploy, monkeypat
         ("LONG", "initial SL"),
     ]
     rejected = client.get(f"/api/strategies/catalog/{dep.key}/performance", params={
-        "account_id": ACCOUNT, "symbol": "NSE:NIFTY50-INDEX", "timeframe": "1m", "start": day, "end": day,
+        "account_id": ACCOUNT, "symbol": "NSE:SBIN-EQ", "timeframe": "1m", "start": day, "end": day,
     }, headers=AUTH)
     assert rejected.status_code == 422
     assert "Select a NIFTY CE or PE" in rejected.json()["detail"]
