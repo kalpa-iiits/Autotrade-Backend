@@ -1,10 +1,15 @@
+import asyncio
 from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from app.brokers.base import Candle
 from app.core.market import IST
 from app.orders.schemas import Side
+from app.strategies.base import Tick
+from app.strategies.builtin import nifty_opening_ema_auto as live
 from app.strategies.builtin.nifty_opening_ema_auto import FillSummary, PremiumPoints
 from app.strategies.opening_ema_basket import CompletedMinuteEMA, SecondConfirmation, replay_ema_basket
 
@@ -54,6 +59,56 @@ def test_first_entry_waits_for_a_strict_crossover_and_two_consecutive_closes(dir
     assert (position.side, position.opened_at, position.entry) == (
         direction, OPEN + timedelta(seconds=14), 100 + direction * 12,
     )
+
+
+@pytest.mark.parametrize("recovery", ["within_window", "late_receipt", "next_second", "still_stale"])
+def test_live_ce_confirmation_waits_for_pe_quote_only_within_order_window(monkeypatch, recovery):
+    basket = live.LiveEmaBasket()
+    tick_received = 1_000_000_000
+    entry_open = OPEN + timedelta(seconds=3)
+    for side, strike in (("CE", 25400), ("PE", 25700)):
+        context = SimpleNamespace(
+            symbol=f"NSE:NIFTY26D22{strike}{side}", position=0, auto_option_entry_enabled=True,
+            has_fresh_stream_bbo=Mock(return_value=side == "CE"), opening_exit_action_pending=False,
+            log=Mock(),
+        )
+        leg = live.NiftyAutoOpeningEmaLeg(live.NiftyAutoOpeningEmaLeg.Params(), context)
+        leg.side, leg.basket, leg.points = side, basket, PremiumPoints({})
+        leg.queued = leg._reversing = 0
+        leg._ema = None
+        leg.confirmation = SecondConfirmation()
+        leg._dropped_second = leg._quote_wait = leg._last_slot = None
+        leg._selection_day = OPEN.date()
+        leg._entry_deadline = CLOSE
+        leg._set_ema(OPEN - live.MINUTE, 100)
+        leg._route = Mock()
+        leg._waiting_on_legacy_stops = AsyncMock(return_value=False)
+        leg._refresh_reference = Mock()
+        basket.legs[side] = leg
+    ce, pe = basket.legs["CE"], basket.legs["PE"]
+    for offset, price in enumerate((99, 101, 102, 103)):
+        stamp = OPEN + timedelta(seconds=offset)
+        tick = Tick(ce.ctx.symbol, price, stamp, received_ns=tick_received)
+        basket.trade(ce, stamp, tick)
+    ce._route.assert_not_called()
+    assert pe.ctx.symbol in ce.ctx.log.call_args.args[0]
+
+    pe.ctx.has_fresh_stream_bbo.return_value = recovery != "still_stale"
+    elapsed = 250_000_000 if recovery == "late_receipt" else 100_000_000
+    now = entry_open + (live.SECOND if recovery == "next_second" else timedelta(milliseconds=100))
+    monkeypatch.setattr(live, "utcnow", lambda: now)
+    monkeypatch.setattr(live, "monotonic_ns", lambda: tick_received + elapsed)
+
+    async def run_clock():
+        await ce.on_clock(now)
+        await ce.on_clock(now)
+
+    asyncio.run(run_clock())
+
+    if recovery == "within_window":
+        ce._route.assert_called_once_with(1, live.REVERSAL_REASON, entry_open, tick)
+    else:
+        ce._route.assert_not_called()
 
 
 def test_crossover_qualifies_and_tp_blocks_the_same_side():
