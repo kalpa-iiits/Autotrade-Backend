@@ -21,7 +21,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from threading import local
 from time import monotonic, monotonic_ns
-from typing import Callable, Literal
+from typing import TYPE_CHECKING, Callable, Literal
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -56,6 +56,9 @@ from app.orders.schemas import (
     Product,
     Side,
 )
+
+if TYPE_CHECKING:
+    from app.brokers.arrow_depth import ArrowDepthFeed, Token
 
 log = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
@@ -126,6 +129,8 @@ if not isinstance(data_ws.requests, _BoundedSymbolRequests):
 
 _specs: dict[str, tuple[date, dict[str, tuple[float, int]]]] = {}  # master URL -> (day, symbol -> (tick, lot))
 _specs_lock = asyncio.Lock()
+_exchange_tokens: dict[str, tuple[date, dict[str, int]]] = {}
+_exchange_tokens_lock = asyncio.Lock()
 
 # Fyers numeric codes -> our enums.
 FYERS_STATUS = {
@@ -247,6 +252,40 @@ async def _download_master(url: str) -> str:
     except httpx.HTTPError as e:
         raise RuntimeError(f"Could not load the FYERS symbol master {url}: {e}") from e
     return response.text
+
+
+def _parse_exchange_tokens(text: str) -> dict[str, int]:
+    tokens = {}
+    for row in csv.reader(io.StringIO(text)):
+        if len(row) > 12 and row[12].strip().isdigit():
+            token = int(row[12])
+            if token:
+                tokens[row[9].strip()] = token
+    return tokens
+
+
+async def _load_exchange_tokens(url: str) -> dict[str, int]:
+    today = datetime.now(IST).date()
+    async with _exchange_tokens_lock:
+        cached = _exchange_tokens.get(url)
+        if cached is not None and cached[0] == today:
+            return cached[1]
+        tokens = await asyncio.to_thread(_parse_exchange_tokens, await _download_master(url))
+        if not tokens:
+            raise RuntimeError("FYERS returned an empty exchange token master")
+        _exchange_tokens[url] = today, tokens
+        return tokens
+
+
+async def resolve_arrow_tokens(symbols: set[str]) -> dict[str, "Token"]:
+    """Use the current exchange ID and segment for each FYERS symbol."""
+    resolved = {}
+    for segment, url in enumerate((FYERS_NSE_MASTER, FYERS_NSE_FO_MASTER)):
+        wanted = {symbol for symbol in symbols if _is_derivative(symbol) == bool(segment)}
+        if wanted:
+            tokens = await _load_exchange_tokens(url)
+            resolved.update((symbol, (segment, tokens[symbol])) for symbol in wanted & tokens.keys())
+    return resolved
 
 
 async def _load_nse_instruments() -> list[Instrument]:
@@ -388,6 +427,7 @@ class FyersBroker(Broker):
         async_orders: bool = False,
         async_order_timeout: float = 2.0,
         async_http_client: httpx.AsyncClient | None = None,
+        arrow_depth: "ArrowDepthFeed | None" = None,
     ) -> None:
         super().__init__()
         if not client_id or not access_token:
@@ -465,6 +505,7 @@ class FyersBroker(Broker):
         self._data_socket = None
         self._order_socket = None
         self._symbols: set[str] = set()
+        self._arrow_depth = arrow_depth
         self._subscribed: set[str] = set()
         self._subscription_generation = 0
         self._subscription_lock = asyncio.Lock()
@@ -551,6 +592,8 @@ class FyersBroker(Broker):
         # Refuse callbacks before closing sockets. Messages already handed to the asyncio queue
         # are drained below; callbacks racing shutdown close their never-scheduled coroutine.
         self._loop = None
+        if self._arrow_depth is not None:
+            await self._arrow_depth.stop()
         # Close each socket on its own: an SDK error on one must not leave the other running.
         if self._order_socket is not None:
             prepare_order_socket_close(self._order_socket)
@@ -1018,6 +1061,8 @@ class FyersBroker(Broker):
             # symbol in the old generation's locally accepted set.
             self._subscribed.difference_update(wanted - self._symbols)
             self._symbols.update(wanted)
+            if self._arrow_depth is not None and not self._stopped:
+                self._arrow_depth.watch(self._symbols)
             await self._subscribe_current(wanted)
 
         await self._wait_subscription_change(change)
@@ -1034,6 +1079,8 @@ class FyersBroker(Broker):
             if not gone:
                 return
             self._symbols.difference_update(gone)
+            if self._arrow_depth is not None and not self._stopped:
+                self._arrow_depth.watch(self._symbols)
             for symbol in gone:
                 self._live_depth.pop(symbol, None)
                 self._index_snapshots.pop(symbol, None)
@@ -1809,12 +1856,15 @@ class FyersBroker(Broker):
     def stream_depth_snapshot(
         self, symbol: str, *, max_age: float | None = None,
     ) -> Depth | None:
-        """Fresh full-mode WebSocket BBO only; never falls back to REST."""
+        """Fresh full-mode WebSocket BBO only."""
+        accepted_age = LIVE_BBO_MAX_AGE if max_age is None else min(max_age, LIVE_BBO_MAX_AGE)
+        if self._arrow_depth is not None:
+            if depth := self._arrow_depth.snapshot(symbol, accepted_age):
+                return depth
         cached = self._live_depth.get(symbol)
         if cached is not None:
             observed, depth = cached
             age = monotonic() - observed
-            accepted_age = LIVE_BBO_MAX_AGE if max_age is None else min(max_age, LIVE_BBO_MAX_AGE)
             if 0 <= age <= accepted_age:
                 return replace(depth, source="stream", age_ms=age * 1000)
             # An exit can require a tighter age without invalidating a quote still fresh enough
@@ -1822,6 +1872,12 @@ class FyersBroker(Broker):
             if age < 0 or age > LIVE_BBO_MAX_AGE:
                 self._live_depth.pop(symbol, None)
         return None
+
+    def health(self) -> dict:
+        health = super().health()
+        if self._arrow_depth is not None:
+            health["arrow_depth"] = self._arrow_depth.health()
+        return health
 
     def stream_index_snapshot(self, symbol: str) -> tuple[float, int] | None:
         return self._index_snapshots.get(symbol)

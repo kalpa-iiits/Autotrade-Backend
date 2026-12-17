@@ -4,7 +4,7 @@ from datetime import date
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationInfo, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, SecretStr, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ENV_PREFIX = "AUTOTRADE_"
@@ -75,6 +75,9 @@ class Settings(BaseSettings):
     # Directly constructed/injected test brokers remain synchronous unless explicitly enabled.
     fyers_async_orders: bool = True
     fyers_async_order_timeout: float = Field(2.0, gt=0)
+    arrow_depth_fyers_account_id: PositiveInt | None = None
+    arrow_app_id: str = ""
+    arrow_access_token: SecretStr = SecretStr("")
     # IST time (HH:MM) to log in, each day, every Fyers account that has its user id, PIN and
     # TOTP secret stored, and every Zerodha account that has its user id, password and TOTP
     # secret stored (app/accounts/autologin.py). Despite the name, it is for both brokers.
