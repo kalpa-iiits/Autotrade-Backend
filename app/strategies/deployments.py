@@ -74,6 +74,7 @@ NIFTY_SECOND_CANDLE_BREAKOUT = Deployment(
 
 OPEN_REFERENCE_LABEL = f"{OPEN_REFERENCE_TIME:%H:%M} EMA({OPEN_REFERENCE_EMA_PERIOD}) Reference"
 OPENING_EMA_LABEL = "NIFTY EMA 100 Crossover"
+OPENING_CROSSOVER_ARM_LABEL = "NIFTY 09:22 Crossover Arm"
 
 OPEN_REFERENCE = Deployment(
     key=OPEN_REFERENCE_KEY,
@@ -109,7 +110,7 @@ DEPLOYMENTS: list[Deployment] = [
               label=f"{OPENING_EMA_LABEL} · Retired Pair 2 · {side}") for side, key in LEG_KEYS.items()],
     OPEN_REFERENCE_TP50,
     *[replace(OPEN_REFERENCE_TP50, key=key, strategy=NiftyAutoOpeningEmaLegTP50,
-              label=f"{OPENING_EMA_LABEL} · {side}")
+              label=f"{OPENING_CROSSOVER_ARM_LABEL} · {side}")
       for side, key in TP50_LEG_KEYS.items()],
     Deployment(
         key="nifty-1100-ce-pe-breakout",

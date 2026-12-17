@@ -86,7 +86,7 @@ def test_retired_auto_legs_disarm_and_archive_only_when_settled(client, monkeypa
     for row in retained:
         instance = client.get(f"/api/strategies/{row.id}", headers=AUTH).json()
         side = SIDES[row.deployment_key]
-        assert instance["label"] == f"NIFTY EMA 100 Crossover · {side}"
+        assert instance["label"] == f"NIFTY 09:22 Crossover Arm · {side}"
         assert instance["opening_option"]["armed"]
         assert instance["fixed_quantity"] == (130 if side == "CE" else None)
 
