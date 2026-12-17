@@ -3,7 +3,9 @@
 from dataclasses import dataclass
 from datetime import date, datetime
 from math import fsum, isfinite
+from time import monotonic_ns
 
+from app.core.db import utcnow
 from app.orders.schemas import Order, OrderStatus, Side
 from app.strategies.base import MARKET_OPEN, OptionEntryLimits, Tick
 from app.strategies.builtin.nifty_open_reference_futures import (
@@ -199,6 +201,7 @@ class NiftyAutoOpeningEmaLeg(NiftyOpenReferenceFutures):
         self.confirmation = SecondConfirmation()
         self.queued = 0
         self._reversing = 0
+        self._quote_wait: tuple[int, datetime, Tick] | None = None
         self._tp_pending = False
         self._submitted_reason: str | None = None
         self._entry_transition: tuple[int, int] | None = None
@@ -261,6 +264,7 @@ class NiftyAutoOpeningEmaLeg(NiftyOpenReferenceFutures):
             self._reversing = 0
 
     def observe_open(self, second: datetime, tick: Tick) -> None:
+        self._quote_wait = None
         if self.basket.halt_reason is not None:
             self._route(0, self.basket.halt_reason, second)
             return
@@ -270,17 +274,47 @@ class NiftyAutoOpeningEmaLeg(NiftyOpenReferenceFutures):
             self._reversing, self.queued = self.queued, 0
         if self.ctx.position * self._reversing > 0:
             self._reversing = 0
-        if self._reversing:
-            if self._basket_can_enter():
-                self._route(self._reversing, REVERSAL_REASON, second, tick)
-            else:
-                self._reversing = 0
+        if not self._reversing:
+            return
+        if not self._basket_entry_ready():
+            self._reversing = 0
+            return
+        missing_books = self._missing_live_books()
+        if missing_books:
+            self._quote_wait = (self._reversing, second, tick)
+            self._reversing = 0
+            self.ctx.log(f"EMA entry at {second:%H:%M:%S} IST waiting for fresh bid and ask on "
+                         f"{', '.join(missing_books)}")
+            return
+        self._route(self._reversing, REVERSAL_REASON, second, tick)
+
+    def _basket_entry_ready(self) -> bool:
+        return self.basket.halt_reason is None and len(self.basket.legs) == 2 and all(
+            leg.ctx.auto_option_entry_enabled and leg.priced for leg in self.basket.legs.values()
+        )
+
+    def _missing_live_books(self) -> list[str]:
+        return [leg.ctx.symbol for leg in self.basket.legs.values()
+                if not leg.ctx.has_fresh_stream_bbo(MAX_OPTION_BOOK_AGE_MS)]
 
     def _basket_can_enter(self) -> bool:
-        return self.basket.halt_reason is None and len(self.basket.legs) == 2 and all(
-            leg.ctx.auto_option_entry_enabled and leg.priced and leg.ctx.has_fresh_stream_bbo(MAX_OPTION_BOOK_AGE_MS)
-            for leg in self.basket.legs.values()
-        )
+        return self._basket_entry_ready() and not self._missing_live_books()
+
+    def _retry_quote_wait(self, now: datetime) -> None:
+        if self._quote_wait is None:
+            return
+        direction, second, tick = self._quote_wait
+        # A new quote can unblock the order only until the original opening tick expires.
+        if (self.basket.second != second or now >= min(second + SECOND, self._entry_deadline)
+                or tick.received_ns is None or monotonic_ns() >= tick.received_ns + MAX_ENTRY_TICK_AGE_NS
+                or self.ctx.position * direction > 0 or not self._basket_entry_ready()):
+            self._quote_wait = None
+            return
+        if self.ctx.opening_exit_action_pending or self._missing_live_books():
+            return
+        self._quote_wait = None
+        self._reversing = direction
+        self._route(direction, REVERSAL_REASON, second, tick)
 
     def opening_ema_entry_allowed(self, side: Side, units: int) -> bool:
         if self._entry_transition is None or self.ctx.order_pending or not self._basket_can_enter():
@@ -304,6 +338,7 @@ class NiftyAutoOpeningEmaLeg(NiftyOpenReferenceFutures):
         if not self._tp_pending and round(side * (price - basis), 9) >= TRADE_TARGET:
             self._tp_pending = True
             self.queued = self._reversing = 0
+            self._quote_wait = None
         if self._tp_pending:
             self._route(0, TP_REASON, second)
 
@@ -380,13 +415,17 @@ class NiftyAutoOpeningEmaLeg(NiftyOpenReferenceFutures):
             self._dropped_second = second
             self.confirmation = SecondConfirmation()
             self.queued = self._reversing = 0
+            self._quote_wait = None
         self._refresh_reference(second)
         self.basket.trade(self, second, tick)
+        if self._quote_wait is not None:
+            self._retry_quote_wait(utcnow())
 
     async def on_clock(self, now: datetime) -> None:
         now = now.astimezone(IST).replace(microsecond=0)
         if await self._waiting_on_legacy_stops(now):
             return
+        self._retry_quote_wait(utcnow())
         if now.date() == self._selection_day:
             self._refresh_reference(now)
             if ((self.basket.halt_reason is not None or now.time() >= EXIT_AT)
