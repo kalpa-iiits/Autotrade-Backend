@@ -113,6 +113,9 @@ class MissingCredentials(ValueError):
 class Broker(ABC):
     """Interface every broker (paper, Fyers, Zerodha, ...) implements."""
 
+    client_order_id_length = 20
+    check_broker_order_tags = False
+
     def __init__(self) -> None:
         self._order_listeners: list[OrderListener] = []
         self._tick_listeners: list[TickListener] = []

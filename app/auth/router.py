@@ -13,11 +13,13 @@ One callback URL per broker for every account (register it on your Fyers app / K
 login is for, and only the account it was started for can complete it.
 """
 
+import asyncio
+import hashlib
 import secrets
 import time
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fyers_apiv3.fyersModel import SessionModel
 from kiteconnect import KiteConnect
@@ -27,6 +29,8 @@ from app.accounts import store
 from app.accounts.dependencies import owned_account
 from app.accounts.models import BrokerAccount
 from app.accounts.vault import VaultError
+from app.auth.dependencies import session_user
+from app.brokers.base import MissingCredentials
 from app.core.config import settings
 
 router = APIRouter(tags=["accounts"])
@@ -115,6 +119,19 @@ async def broker_login(request: Request, redirect: bool = True, account: BrokerA
         # Kite echoes redirect_params back as query params on the callback.
         login_url = KiteConnect(api_key=creds["api_key"]).login_url()
         url = f"{login_url}&{urlencode({'redirect_params': urlencode({'state': _start_login(request, account)})})}"
+    elif account.broker == "arrow":
+        from app.brokers.arrow import new_client
+
+        user = await session_user(request)
+        if user is None or user.id != account.user_id:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Sign in to AutoTrade before starting Arrow login")
+        creds = _credentials(account)
+        # Arrow returns request-token and checksum. Keep AutoTrade's one-use state in the
+        # signed browser session so a callback can only connect the account chosen there.
+        request.session["arrow_login_state"] = _start_login(request, account)
+        client = new_client(creds["app_id"])
+        with client.req_session:
+            url = client.login_url()
     else:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"{account.broker} accounts need no login")
     return RedirectResponse(url) if redirect else {"url": url}
@@ -171,6 +188,62 @@ async def zerodha_callback(request: Request, request_token: str = "", state: str
 
 # The redirect URLs registered with the brokers (no /api prefix), so existing broker app
 # settings keep working.
+@router.get("/auth/arrow/callback", response_class=HTMLResponse, include_in_schema=False)
+async def arrow_callback(
+    request: Request,
+    request_token: str = Query("", alias="request-token", max_length=4096),
+    checksum: str = Query("", max_length=64),
+):
+    from app.brokers.arrow import new_client
+
+    account_id = None
+    try:
+        user = await session_user(request)
+        state = request.session.pop("arrow_login_state", "")
+        _require(state, message="Start Arrow login from the Accounts page")
+        account = await _account_for_state(request, "arrow", state)
+        if user is None or user.id != account.user_id:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Sign in as the owner of this Arrow account")
+        account_id = account.id
+        _require(request_token, checksum, message="Arrow did not return a request token and checksum")
+        creds = _credentials(account)
+        proof = f"{creds['checksum_id']}:{creds['app_id']}:{request_token}"
+        expected = hashlib.sha256(proof.encode()).hexdigest()
+        if not secrets.compare_digest(checksum.lower().encode(), expected.encode()):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Arrow checksum did not match this developer app")
+
+        def exchange() -> str:
+            client = new_client(creds["app_id"])
+            with client.req_session:
+                result = client.login(request_token, app_secret=creds["app_secret"])
+                if str(result.get("userID") or "").upper() != creds["arrow_user_id"].upper():
+                    raise MissingCredentials("Arrow returned a different user ID")
+                return client.get_token()
+
+        try:
+            token = await asyncio.to_thread(exchange)
+        except MissingCredentials as e:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from None
+        except Exception:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Arrow token exchange failed") from None
+        _require(token, message="Arrow did not return an access token")
+        try:
+            await store.save_arrow_token(account, token)
+        except store.AccountError as e:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from None
+        except VaultError as e:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(e)) from None
+        runtime = await request.app.state.accounts.reconnect(account.id)
+        if runtime is None or not runtime.service.connected:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Arrow login was saved, but the account could not connect")
+    except HTTPException as e:
+        if not settings.frontend_url:
+            raise
+        return _callback_result("arrow", account_id, str(e.detail))
+    return _callback_result("arrow", account_id)
+
+
 callback_router = APIRouter(include_in_schema=False)
 callback_router.add_api_route("/auth/fyers/callback", fyers_callback, methods=["GET"])
 callback_router.add_api_route("/auth/zerodha/callback", zerodha_callback, methods=["GET"])
+callback_router.add_api_route("/auth/arrow/callback", arrow_callback, methods=["GET"])

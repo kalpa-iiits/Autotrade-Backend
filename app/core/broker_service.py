@@ -98,13 +98,14 @@ class BrokerService:
         # Standard account limits and keep capacity for protective orders in both windows.
         reserve = int(settings.broker_exit_priority_borrow > 0)
         fyers_limits = ((1.0, 10, reserve), (60.0, 200, 12 * reserve))
+        limits = {"fyers": fyers_limits, "arrow": ((1.0, 10, reserve),)}
         self._orders_limit = RateLimiter(
             settings.broker_orders_per_second,
             priority_borrow=(
                 settings.broker_exit_priority_borrow
                 if settings.broker_orders_per_second < 10 else 0
             ),
-            rolling_limits=fyers_limits if name == "fyers" else (),
+            rolling_limits=limits.get(name, ()),
         )
         # The Standard data budget is separate. Reserve room for depth/quote pricing while an
         # option-chain warm-up or historical query is using the account's data APIs.
@@ -416,7 +417,8 @@ class BrokerService:
         broker = self.require()
         generated = req.client_order_id is None
         if generated:
-            req = req.model_copy(update={"client_order_id": new_client_order_id()})
+            tag = new_client_order_id()[:getattr(broker, "client_order_id_length", 20)]
+            req = req.model_copy(update={"client_order_id": tag})
         cid = req.client_order_id
         deferred_prepared: Awaitable[None] | None = None
         # Only a brand-new generated id represents a physical first submission.  Explicit ids
@@ -543,10 +545,14 @@ class BrokerService:
         if not requests:
             return []
         broker = self.require()
+        if getattr(broker, "check_broker_order_tags", False):
+            # Apply the same recovery and tag checks to each independently submitted leg.
+            return [await self.place_order(request) for request in requests]
+        id_length = getattr(broker, "client_order_id_length", 20)
         generated = [request.client_order_id is None for request in requests]
         prepared = [
             request if not made_id else request.model_copy(
-                update={"client_order_id": new_client_order_id()},
+                update={"client_order_id": new_client_order_id()[:id_length]},
             )
             for request, made_id in zip(requests, generated, strict=True)
         ]
@@ -596,7 +602,9 @@ class BrokerService:
         if check_history:
             if (order := await find_by_client_order_id(self.account_id, cid)) is not None:
                 return order
-        if cid in self._unknown_outcome or (check_history and not self.records_reliable()):
+        if cid in self._unknown_outcome or (
+            check_history and (getattr(broker, "check_broker_order_tags", False) or not self.records_reliable())
+        ):
             # The last try got no answer (or the ledger missed updates), so it may have
             # reached the broker: look for it there.
             if found := next((o for o in await broker.get_orders() if o.client_order_id == cid), None):

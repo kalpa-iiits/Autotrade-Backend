@@ -126,8 +126,24 @@ async def paste_access_token(request: Request, body: AccessToken, account: Broke
     if not SPECS[account.broker].daily_login:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"{account.broker} accounts don't use tokens")
     try:
-        await store.save_token(account.id, body.access_token.strip())
-    except VaultError as e:
+        token = body.access_token.strip()
+        if account.broker == "arrow":
+            from asyncio import to_thread
+
+            from app.brokers.arrow import check_identity, new_client
+
+            creds = store.credentials_of(account)
+            client = new_client(creds["app_id"], token)
+            try:
+                await to_thread(check_identity, client, creds["arrow_user_id"])
+            except Exception:
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Arrow could not verify this token for this account") from None
+            finally:
+                client.req_session.close()
+            await store.save_arrow_token(account, token)
+        else:
+            await store.save_token(account.id, token)
+    except (store.AccountError, VaultError) as e:
         raise _errors(e)
     runtime = await request.app.state.accounts.reconnect(account.id)
     return {"connected": bool(runtime and runtime.service.connected),

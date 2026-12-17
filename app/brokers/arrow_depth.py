@@ -19,7 +19,7 @@ REQUEST_LIMIT = 512
 CONNECTION_LIMIT = 1024
 
 
-class ArrowSocket(HFTDataStream):
+class VerifiedArrowSocket:
     def __init__(self, config: ConnectionConfig) -> None:
         super().__init__(config)
         self.subscription_lock = RLock()
@@ -31,11 +31,8 @@ class ArrowSocket(HFTDataStream):
                 super().connect()
 
     def _on_open(self, ws):
-        # The SDK's built-in replay interprets segmented token keys as symbol names.
-        # Serialize with sends so only our explicit 50 ms subscriptions are restored.
         with self.subscription_lock:
             if not self._stopping:
-                self.subscriptions["full"].clear()
                 super()._on_open(ws)
                 return
         ws.close()
@@ -58,14 +55,25 @@ class ArrowSocket(HFTDataStream):
         super().disconnect()
 
 
+class ArrowSocket(VerifiedArrowSocket, HFTDataStream):
+    def _on_open(self, ws):
+        # The SDK's built-in replay interprets segmented token keys as symbol names.
+        # Serialize with sends so only our explicit 50 ms subscriptions are restored.
+        with self.subscription_lock:
+            self.subscriptions["full"].clear()
+            super()._on_open(ws)
+
+
 class ArrowDepthFeed:
     def __init__(
         self, app_id: str, access_token: str,
         resolve: Callable[[set[str]], Awaitable[dict[str, Token]]],
+        on_tick: Callable[[str, float, int, int | None], None] | None = None,
     ) -> None:
         self._app_id = app_id
         self._access_token = access_token
         self._resolve = resolve
+        self._publish_tick = on_tick
         self._wanted: set[str] = set()
         self._task: asyncio.Task | None = None
         self._changed = asyncio.Event()
@@ -78,7 +86,9 @@ class ArrowDepthFeed:
         self._books: dict[str, tuple[float, Depth]] = {}
 
     def watch(self, symbols: set[str]) -> None:
-        wanted = {symbol for symbol in symbols if symbol.startswith("NSE:") and not symbol.endswith("-INDEX")}
+        wanted = set(symbols) if self._publish_tick else {
+            symbol for symbol in symbols if symbol.startswith("NSE:") and not symbol.endswith("-INDEX")
+        }
         if wanted == self._wanted:
             return
         with self._lock:
@@ -134,13 +144,15 @@ class ArrowDepthFeed:
                 return
             if not (bid or ask) or (ask and bid > ask):
                 self._books.pop(symbol, None)
-                return
-            self._books[symbol] = (received, Depth(
-                bid, ask, source="stream",
-                bid_quantity=(max(0, tick["bid_size"][0]) or None) if bid else None,
-                ask_quantity=(max(0, tick["ask_size"][0]) or None) if ask else None,
-            ))
-            self._quotes_received += 1
+            else:
+                self._books[symbol] = (received, Depth(
+                    bid, ask, source="stream",
+                    bid_quantity=(max(0, tick["bid_size"][0]) or None) if bid else None,
+                    ask_quantity=(max(0, tick["ask_size"][0]) or None) if ask else None,
+                ))
+                self._quotes_received += 1
+        if self._publish_tick is not None and monotonic() - received <= 1:
+            self._publish_tick(symbol, tick["ltp"] / 100, round(received * 1e9), tick.get("ltt") or None)
 
     def _on_response(self, response: dict) -> None:
         if response.get("error_count") or response.get("error_code") != "SUCCESS":

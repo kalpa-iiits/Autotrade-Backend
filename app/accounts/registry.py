@@ -79,7 +79,14 @@ class AccountRuntime:
                                         "order": order.model_dump(mode="json")})
 
     async def _publish_tick(self, symbol: str, price: float) -> None:
-        await self.tickers_ws.publish(symbol, {"type": "tick", "account_id": self.id, "symbol": symbol, "ltp": price})
+        message = {"type": "tick", "account_id": self.id, "symbol": symbol, "ltp": price}
+        if self.broker == "arrow" and (broker := self.service.broker) is not None:
+            depth = broker.stream_depth_snapshot(symbol)
+            message["depth"] = {
+                "bid": depth.bid, "ask": depth.ask, "bid_quantity": depth.bid_quantity,
+                "ask_quantity": depth.ask_quantity, "age_ms": depth.age_ms,
+            } if depth is not None else None
+        await self.tickers_ws.publish(symbol, message)
 
     async def start(self, resync: bool = True) -> None:
         await self.ledger.start()
