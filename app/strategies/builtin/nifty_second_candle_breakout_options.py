@@ -451,6 +451,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
     second_lock_points = SECOND_LOCK_POINTS
     allow_short_entries = True
     signal_price = "spot"
+    reference_data_rule = "A missing, duplicate, or invalid reference candle disables that session"
     name = "nifty_second_candle_breakout_options"
     reference_minute = time(9, 16)
     entries_from = time(9, 17)
@@ -504,7 +505,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         return [
             {"kind": "filter", "title": "Freeze the reference candle", "conditions": [
                 f"Use the completed {cls.reference_minute:%H:%M} IST one-minute NIFTY {cls.signal_price} candle",
-                "A missing, duplicate, or invalid reference candle disables that session",
+                cls.reference_data_rule,
                 "Freeze its high and low for the whole session",
                 f"Entries are allowed from {cls.entries_from:%H:%M} through 15:09; only one breakout leg may be open",
             ]},

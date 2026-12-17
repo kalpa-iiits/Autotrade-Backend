@@ -1647,7 +1647,8 @@ def test_0922_only_buys_the_selected_option_above_its_own_high(symbol):
     asyncio.run(scenario())
 
 
-def test_0922_auto_selects_both_charts_and_releases_them_only_after_square_off(monkeypatch):
+@pytest.mark.parametrize("conflicting_call", [False, True])
+def test_0922_auto_selects_both_charts_and_releases_them_only_after_square_off(monkeypatch, conflicting_call):
     expiry = DAY
     call = OptionContract("NSE:NIFTY2610224700CE", "CE", 24_700, expiry, 65)
     put = OptionContract("NSE:NIFTY2610225300PE", "PE", 25_300, expiry, 65)
@@ -1689,9 +1690,11 @@ def test_0922_auto_selects_both_charts_and_releases_them_only_after_square_off(m
 
         async def history(self, resolution, days, *, symbol):
             self.charts.append(symbol)
-            return [candle("09:22", 100, 110, 90, 100)] if symbol == call.symbol else [
-                candle("09:22", 140, 150, 130, 140),
-            ]
+            if symbol == call.symbol:
+                reference = candle("09:22", 100, 110, 90, 100)
+                return [reference, replace(reference, close=101 if conflicting_call else 100)]
+            reference = candle("09:22", 140, 150, 130, 140)
+            return [reference, replace(reference, volume=10)]
 
         def symbol_position(self, symbol):
             return self.positions.get(symbol, 0)
@@ -1749,8 +1752,13 @@ def test_0922_auto_selects_both_charts_and_releases_them_only_after_square_off(m
         await strategy.on_tick(Tick(put.symbol, 251, minute.replace(second=5)))
         assert ctx.orders[-1] == ("CLOSE", put.symbol, 65)
         await strategy.on_tick(Tick(call.symbol, 112, minute.replace(second=6)))
-        assert ctx.orders[-1] == ("BUY", call.symbol, 65)
         assert ctx.quotes == [ctx.symbol]
+        if conflicting_call:
+            assert ctx.orders == [("BUY", put.symbol, 65), ("CLOSE", put.symbol, 65)]
+            assert any("conflicting 09:22 candles" in message for message in ctx.logs)
+            await strategy.on_stop()
+            return
+        assert ctx.orders[-1] == ("BUY", call.symbol, 65)
         ctx.defer_square_off = True
         await strategy.on_clock(at("15:10"))
         assert ctx.orders[-1] == ("CLOSE", call.symbol, 65)

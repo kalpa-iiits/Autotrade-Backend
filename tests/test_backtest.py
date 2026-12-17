@@ -433,7 +433,8 @@ def test_breakout_options_reports_premium_fills_through_the_tester(deploy, monke
 
 
 @pytest.mark.parametrize("symbol", ["NSE:NIFTY50-INDEX", "NSE:NIFTY 50", "NFO:NIFTY26OCT26000PE"])
-def test_0922_tester_replays_the_selected_spot_or_premium_chart(deploy, monkeypatch, symbol):
+@pytest.mark.parametrize("conflicting_reference", [False, True])
+def test_0922_tester_handles_duplicate_chart_candles(deploy, monkeypatch, symbol, conflicting_reference):
     dep = next(dep for dep in DEPLOYMENTS if dep.key == "nifty-0922-range-breakout-options")
     client = deploy(replace(dep, symbol=symbol))
     broker = client.app.state.accounts.get(ACCOUNT).service.broker
@@ -443,7 +444,7 @@ def test_0922_tester_replays_the_selected_spot_or_premium_chart(deploy, monkeypa
         assert instrument == symbol
         if resolution == "D":
             return []
-        return [
+        bars = [
             Candle(datetime.combine(day, time(9, minute), IST), opened, high, low, closed)
             for minute, opened, high, low, closed in (
                 (22, 100, 105, 95, 100),
@@ -452,6 +453,8 @@ def test_0922_tester_replays_the_selected_spot_or_premium_chart(deploy, monkeypa
                 (25, 109, 114, 99, 102),
             )
         ]
+        reference_copy = replace(bars[0], close=101) if conflicting_reference else replace(bars[0], volume=10)
+        return [*bars, reference_copy, *bars[1:]]
 
     async def contracts(*args):
         pytest.fail("A chart replay must not request an option chain")
@@ -465,9 +468,8 @@ def test_0922_tester_replays_the_selected_spot_or_premium_chart(deploy, monkeypa
     assert response.is_success, response.text
     report = response.json()
     assert report["symbol"] == symbol
-    assert [(trade["direction"], trade["exit_reason"]) for trade in report["trades"]] == [
-        ("LONG", "initial SL"),
-    ]
+    exits = [(trade["direction"], trade["exit_reason"]) for trade in report["trades"]]
+    assert exits == ([] if conflicting_reference else [("LONG", "initial SL")])
     rejected = client.get(f"/api/strategies/catalog/{dep.key}/performance", params={
         "account_id": ACCOUNT, "symbol": "NSE:SBIN-EQ", "timeframe": "1m", "start": day, "end": day,
     }, headers=AUTH)

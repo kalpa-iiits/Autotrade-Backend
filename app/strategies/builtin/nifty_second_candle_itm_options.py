@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from bisect import bisect_left
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import datetime, time
+from itertools import groupby
 
 from pydantic import Field
 
-from app.brokers.base import OptionContract
+from app.brokers.base import Candle, OptionContract
 from app.orders.schemas import Product
 from app.strategies.instruments import NIFTY_OPTION_SYMBOL, option_side
 from app.strategies.base import OptionEntryLimits, Tick
@@ -222,6 +223,10 @@ class Nifty0922RangeBreakoutOptions(NiftySecondCandleBreakoutOptions):
     second_lock_points = 100
     allow_short_entries = False
     signal_price = "option premium"
+    reference_data_rule = (
+        "Identical OHLC copies count as one candle. A missing, invalid, or conflicting "
+        "reference disables only that chart for the session."
+    )
     default_instrument_lot = True
     primary_symbol_only = True
     reconcile_option_positions = False
@@ -255,6 +260,22 @@ class Nifty0922RangeBreakoutOptions(NiftySecondCandleBreakoutOptions):
     def check_symbol(cls, symbol: str) -> None:
         if not cls.uses_instrument_lot(symbol):
             raise ValueError("Select a NIFTY CE or PE contract for the 09:22 option chart breakout")
+
+    @staticmethod
+    def _ohlc(candle: Candle) -> tuple[float, float, float, float]:
+        return candle.open, candle.high, candle.low, candle.close
+
+    def _reference_range(self, rows: list[Candle]) -> tuple[float, float]:
+        if rows and len({self._ohlc(candle) for candle in rows}) > 1:
+            raise ValueError(f"conflicting {self.reference_minute:%H:%M} candles")
+        return super()._reference_range(rows[:1])
+
+    def backtest_candles(self, candles: Iterable[Candle]) -> Iterator[Candle]:
+        # A broker can repeat an entire session. Replay each identical bar once,
+        # retaining conflicting reference rows so the range validator can reject them.
+        for _, copies in groupby(candles, key=lambda candle: candle.start):
+            distinct = {self._ohlc(candle): candle for candle in copies}
+            yield from distinct.values()
 
     async def on_start(self) -> None:
         self.check_symbol(self.ctx.symbol)
