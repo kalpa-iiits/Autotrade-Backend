@@ -154,11 +154,9 @@ async def paste_access_token(request: Request, body: AccessToken, account: Broke
 
 @router.post("/{account_id}/auto-login")
 async def auto_login_now(request: Request, account: BrokerAccount = Depends(owned_account)):
-    """Run the auto-login for this account now (normally it runs each morning) and reconnect.
-    Fyers needs the account's Fyers user id, PIN and TOTP secret; Zerodha its Kite user id,
-    password and TOTP secret."""
+    """Run the account's scheduled-login flow now and reconnect to the broker."""
     if account.broker not in AUTO_LOGIN_FIELDS:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Auto-login is for Fyers and Zerodha accounts")
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This broker does not support auto-login")
     try:
         if not has_auto_login(account.broker, store.credentials_of(account)):
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,

@@ -335,3 +335,116 @@ def test_morning_run_covers_fyers_and_zerodha(client, monkeypatch):
     run(client, client.app.state.auto_login.run_once)
     assert sorted(done) == ["fyers", "zerodha"]
     assert run(client, store.token_of, run(client, store.get_account, kite)) == "z"
+
+
+# ---------- Arrow ----------
+
+ARROW_APP = {"app_id": "arrow-app", "app_secret": "arrow-app-secret", "checksum_id": "checksum",
+             "arrow_user_id": "ARROW001"}
+ARROW_AUTO = {**ARROW_APP, "arrow_password": "example-arrow-password", "totp_secret": TOTP_KEY}
+
+
+def add_arrow(client, label, credentials=ARROW_AUTO):
+    return client.post("/api/accounts", json={"broker": "arrow", "label": label, "credentials": credentials},
+                       headers=AUTH)
+
+
+def test_arrow_password_and_totp_are_optional_together_and_encrypted(client):
+    manual = add_arrow(client, "Manual Arrow", ARROW_APP)
+    assert manual.status_code == 201 and manual.json()["auto_login"]["enabled"] is False
+    assert add_arrow(client, "Incomplete Arrow", ARROW_APP | {"arrow_password": "pass"}).status_code == 422
+    assert add_arrow(client, "Bad Arrow token", ARROW_AUTO | {"totp_secret": "not base32!"}).status_code == 422
+    configured = add_arrow(client, "Scheduled Arrow")
+    assert configured.status_code == 201
+    view = configured.json()
+    assert view["auto_login"]["enabled"] is True
+    assert view["credentials"]["arrow_password"] == view["credentials"]["totp_secret"] == "set"
+    account = run(client, store.get_account, view["id"])
+    assert ARROW_AUTO["arrow_password"] not in configured.text and TOTP_KEY not in configured.text
+    assert ARROW_AUTO["arrow_password"] not in account.credentials and TOTP_KEY not in account.credentials
+
+
+def test_arrow_uses_sdk_totp_flow_and_redacts_refusal(monkeypatch, caplog):
+    from hashlib import sha256
+
+    import pyotp
+    import requests
+
+    monkeypatch.setattr(pyotp.TOTP, "now", lambda _: "123456")
+    calls = []
+    reject = False
+
+    def reply(session, *, url, json, **kwargs):
+        assert kwargs["verify"] and session.max_redirects == 0
+        calls.append(url)
+        response = requests.Response()
+        response.status_code = 200
+        response.headers["Content-Type"] = "application/json"
+        if url.endswith("/auth/app/login"):
+            assert json["password"] == ARROW_AUTO["arrow_password"]
+            if reject:
+                response.status_code = 403
+                # Even a provider error that echoes the credentials must stay out of logs.
+                response._content = b'{"status":"failure","message":"example-arrow-password"}'
+                return response
+            response._content = b'{"data":{"requestId":"auth-request"}}'
+        elif url.endswith("/auth/validate-2fa"):
+            assert json == {"code": "123456", "requestId": "auth-request", "userID": "ARROW001"}
+            response._content = b'{"data":{"redirectUrl":"https://example.test/callback?request-token=one-use"}}'
+        elif url.endswith("/auth/app/authenticate-token"):
+            assert json["checkSum"] == sha256(b"arrow-app:arrow-app-secret:one-use").hexdigest()
+            response._content = b'{"data":{"token":"arrow-day-token","userID":"ARROW001"}}'
+        else:
+            raise AssertionError(url)
+        return response
+
+    monkeypatch.setattr(requests.Session, "request", reply)
+    assert autologin._arrow_login(ARROW_AUTO) == "arrow-day-token"
+    assert len(calls) == 3
+    reject = True
+    with pytest.raises(AutoLoginRefused, match="Arrow rejected the login"):
+        autologin._arrow_login(ARROW_AUTO)
+    assert ARROW_AUTO["arrow_password"] not in caplog.text
+
+
+def test_arrow_morning_job_refreshes_expired_tokens_and_manual_trigger_uses_same_flow(client, monkeypatch):
+    from types import SimpleNamespace
+
+    logins = []
+    reconnected = []
+
+    async def login(creds):
+        logins.append(creds["app_id"])
+        return "arrow-fresh-token"
+
+    async def valid(creds, token):
+        return token in {"arrow-working-token", "arrow-fresh-token"}
+
+    async def reconnect(account_id):
+        reconnected.append(account_id)
+        return SimpleNamespace(service=SimpleNamespace(connected=True))
+
+    monkeypatch.setattr(autologin, "arrow_login", login)
+    monkeypatch.setattr(autologin, "arrow_token_valid", valid)
+    auto = client.app.state.auto_login
+    monkeypatch.setattr(auto.accounts, "reconnect", reconnect)
+
+    expired = add_arrow(client, "Expired Arrow").json()["id"]
+    active = add_arrow(client, "Active Arrow", ARROW_AUTO | {"app_id": "working-app"}).json()["id"]
+    manual = add_arrow(client, "Manual Arrow", ARROW_APP).json()["id"]
+    run(client, store.save_token, expired, "arrow-expired-token")
+    run(client, store.save_token, active, "arrow-working-token")
+    # The active account is already connected; the scheduler should leave its token alone.
+    auto.accounts.get(active).service.broker = object()
+    try:
+        run(client, auto.run_once, 1)
+        assert logins == ["arrow-app"] and reconnected == [expired]
+        saved = run(client, store.get_account, expired)
+        assert run(client, store.token_of, saved) == "arrow-fresh-token"
+        assert "arrow-fresh-token" not in saved.access_token
+        assert client.get(f"/api/accounts/{expired}", headers=AUTH).json()["auto_login"]["last"]["ok"]
+        assert client.post(f"/api/accounts/{manual}/auto-login", headers=AUTH).status_code == 422
+        assert client.post(f"/api/accounts/{expired}/auto-login", headers=AUTH).status_code == 200
+        assert logins == ["arrow-app", "arrow-app"]
+    finally:
+        auto.accounts.get(active).service.broker = None

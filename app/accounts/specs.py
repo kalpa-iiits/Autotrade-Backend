@@ -16,6 +16,7 @@ BrokerName = Literal["paper", "fyers", "zerodha", "arrow"]
 AUTO_LOGIN_FIELDS: dict[str, tuple[str, ...]] = {
     "fyers": ("fy_id", "pin", "totp_secret"),
     "zerodha": ("user_id", "password", "totp_secret"),
+    "arrow": ("arrow_password", "totp_secret"),
 }
 
 
@@ -91,6 +92,18 @@ class ArrowCredentials(_Strict):
     app_secret: str = Field(min_length=1, max_length=256)
     checksum_id: str = Field(min_length=1, max_length=256)
     arrow_user_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    arrow_password: str | None = Field(default=None, min_length=1, max_length=256)
+    totp_secret: str | None = Field(default=None, max_length=128)
+
+    @field_validator("totp_secret")
+    @classmethod
+    def _base32(cls, v: str | None) -> str | None:
+        return _totp_key(v)
+
+    @model_validator(mode="after")
+    def _auto_login(self):
+        _all_or_none(self, "arrow")
+        return self
 
 
 class ArrowOptions(_Strict):
@@ -118,7 +131,8 @@ SPECS: dict[str, BrokerSpec] = {
                         optional=AUTO_LOGIN_FIELDS["fyers"]),
     "zerodha": BrokerSpec(ZerodhaCredentials, ZerodhaOptions, identifiers=("api_key", "user_id"), daily_login=True,
                           optional=AUTO_LOGIN_FIELDS["zerodha"]),
-    "arrow": BrokerSpec(ArrowCredentials, ArrowOptions, identifiers=("app_id", "arrow_user_id"), daily_login=True),
+    "arrow": BrokerSpec(ArrowCredentials, ArrowOptions, identifiers=("app_id", "arrow_user_id"), daily_login=True,
+                        optional=AUTO_LOGIN_FIELDS["arrow"]),
 }
 
 
