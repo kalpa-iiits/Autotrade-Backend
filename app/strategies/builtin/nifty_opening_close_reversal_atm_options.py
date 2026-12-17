@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.brokers import OrderError
 from app.brokers.base import Candle, OptionContract
 from app.orders.schemas import Product
-from app.strategies.base import MARKET_OPEN, OptionEntryLimits, Strategy, Tick
+from app.strategies.base import OPENING_EXECUTION_BROKERS, MARKET_OPEN, OptionEntryLimits, Strategy, Tick
 from app.strategies.builtin.nifty_opening_close_reversal_replay import (
     IST,
     ONE_MINUTE,
@@ -40,13 +40,14 @@ LOCAL_DISPATCH_TARGET_MS = 2.0
 ENTRY_DISPATCH_MS = 50
 ENTRY_DISPATCH_NS = ENTRY_DISPATCH_MS * 1_000_000
 EXIT_RETRY = timedelta(milliseconds=500)
-FYERS_POSITION_UPDATE_GRACE = timedelta(seconds=2)
+POSITION_UPDATE_GRACE = timedelta(seconds=2)
 FYERS_CUTOFF_CHANGE = date(2026, 12, 7)
 LEGACY_LIVE_SQUARE_OFF = time(15, 24)
 LIVE_SQUARE_OFF = time(15, 19)
+ARROW_CASH_SQUARE_OFF = time(15, 9)
 LIVE_SQUARE_OFF_NOTE = (
     f"Live FYERS square-off starts at {LIVE_SQUARE_OFF:%H:%M} IST from "
-    f"{FYERS_CUTOFF_CHANGE:%d %b %Y}, one minute before FYERS risk management"
+    f"{FYERS_CUTOFF_CHANGE:%d %b %Y}. Arrow cash positions square off at {ARROW_CASH_SQUARE_OFF:%H:%M} IST"
 )
 
 
@@ -54,22 +55,34 @@ def live_square_off(day: date) -> time:
     return LEGACY_LIVE_SQUARE_OFF if day < FYERS_CUTOFF_CHANGE else LIVE_SQUARE_OFF
 
 
-class _FyersPositionMismatch(OrderError):
-    def __init__(self, symbol: str, expected: int, actual: int) -> None:
-        super().__init__(f"FYERS reports {actual} intraday units of {symbol}, expected {expected}")
+def _broker_square_off(ctx, day: date) -> time:
+    if (getattr(ctx, "broker_name", None) == "arrow"
+            and ctx.symbol.startswith(("NSE:", "BSE:")) and ctx.symbol not in NIFTY_SPOT_SYMBOLS
+            and not OPTION_SYMBOL.search(ctx.symbol) and not ctx.symbol.endswith("FUT")):
+        return ARROW_CASH_SQUARE_OFF
+    return live_square_off(day)
+
+
+def _broker_title(ctx) -> str:
+    return (getattr(ctx, "broker_name", None) or "fyers").upper()
+
+
+class _BrokerPositionMismatch(OrderError):
+    def __init__(self, broker: str, symbol: str, expected: int, actual: int) -> None:
+        super().__init__(f"{broker} reports {actual} intraday units of {symbol}, expected {expected}")
         self.symbol = symbol
         self.expected = expected
         self.actual = actual
 
 
-async def _verify_fyers_position(ctx, symbol: str, owned: int) -> None:
+async def _verify_broker_position(ctx, symbol: str, owned: int) -> None:
     try:
         async with asyncio.timeout(2):
-            actual = await ctx.fyers_position_quantity(symbol, Product.INTRADAY)
+            actual = await ctx.broker_position_quantity(symbol, Product.INTRADAY)
     except Exception as exc:
-        raise OrderError(f"Could not verify the FYERS intraday position for {symbol}") from exc
+        raise OrderError(f"Could not verify the {_broker_title(ctx)} intraday position for {symbol}") from exc
     if actual != owned:
-        raise _FyersPositionMismatch(symbol, owned, actual)
+        raise _BrokerPositionMismatch(_broker_title(ctx), symbol, owned, actual)
     if ctx.position != owned or ctx.order_pending:
         raise OrderError(f"Position ownership changed while verifying {symbol}")
 
@@ -111,7 +124,7 @@ class _OpeningCloseInstrument:
         limits = None
         if self._option:
             limits = OptionEntryLimits(
-                submit_before=datetime.combine(today, live_square_off(today), IST),
+                submit_before=datetime.combine(today, _broker_square_off(self._ctx, today), IST),
                 max_quote_age_ms=self._max_quote_age_ms, max_spread_pct=self._max_spread_pct,
                 stream_only=True, dispatch_before_ns=dispatch_before_ns,
             )
@@ -121,7 +134,7 @@ class _OpeningCloseInstrument:
         owned = self.position
         if not owned:
             return
-        await _verify_fyers_position(self._ctx, self.held, owned)
+        await _verify_broker_position(self._ctx, self.held, owned)
         await self._ctx.close_position(self.held, owned, reason, product=Product.INTRADAY)
 
 
@@ -241,7 +254,7 @@ class _OpeningCloseATMOptions(ATMOptionLegs):
             symbol=contract.symbol,
             product=Product.INTRADAY,
             option_entry_limits=OptionEntryLimits(
-                submit_before=datetime.combine(today, live_square_off(today), IST),
+                submit_before=datetime.combine(today, _broker_square_off(self._ctx, today), IST),
                 max_quote_age_ms=self.max_quote_age_ms,
                 max_spread_pct=self.max_spread_pct,
                 stream_only=True,
@@ -254,7 +267,7 @@ class _OpeningCloseATMOptions(ATMOptionLegs):
         owned = int(self._ctx.position)
         if not held or owned <= 0:
             raise OrderError("No owned long option to close")
-        await _verify_fyers_position(self._ctx, held, owned)
+        await _verify_broker_position(self._ctx, held, owned)
         return await self._ctx.sell(owned, reason, symbol=held, product=Product.INTRADAY)
 
 
@@ -280,7 +293,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
     fast_reversal_ledger = True
     best_option_quote_age_ms = float(ENTRY_DISPATCH_MS)
     clock_interval = 0.25
-    required_execution_broker = "fyers"
+    required_execution_brokers = OPENING_EXECUTION_BROKERS
     retry_zero_position_after_fill = True
     backtest_note = (
         "Gross P&L from observed 1-minute candles on the selected instrument. "
@@ -359,7 +372,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
                 f"Entries require a fresh two-sided book within {p.max_quote_age_ms:g} ms and "
                 f"a spread within {p.max_spread_pct:g}%",
                 "Use the streamed best bid for exits when fresh, with protected fallback pricing",
-                "Verify the live FYERS intraday position before sending a closing order",
+                "Verify the broker’s live intraday position before sending a closing order",
                 "Skip a crossing if the day's option contracts are unavailable or its entry ends flat. "
                 "Evaluate the next crossing on its own",
                 "A spot feed interruption pauses entries and attempts to flatten any exposure. "
@@ -406,7 +419,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
                     self.legs.validate_quantity(self.ctx.quantity)
                 take_recovery_day = getattr(self.ctx, "take_opening_close_recovery_day", None)
                 if (
-                    self.reference_ready <= now.time() < live_square_off(now.date())
+                    self.reference_ready <= now.time() < _broker_square_off(self.ctx, now.date())
                     and take_recovery_day is not None and take_recovery_day() == now.date()
                 ):
                     await self._recover_opening_reference(now.date())
@@ -454,14 +467,14 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
             async with asyncio.timeout(5):
                 candles = await self.ctx.history("1", days=0)
         except (OrderError, TimeoutError) as exc:
-            self._halt(f"FYERS opening history was unavailable ({type(exc).__name__})")
+            self._halt(f"{_broker_title(self.ctx)} opening history was unavailable ({type(exc).__name__})")
             return
         now = datetime.now(IST)
-        if now.date() != day or now.time() >= live_square_off(day):
-            self._halt("the session became ineligible while loading the FYERS reference")
+        if now.date() != day or now.time() >= _broker_square_off(self.ctx, day):
+            self._halt("the session became ineligible while loading the opening reference")
             return
         if self.ctx.position or self.ctx.order_pending or getattr(self.ctx, "positions", {}):
-            self._halt("position or order exposure appeared while loading the FYERS reference")
+            self._halt("position or order exposure appeared while loading the opening reference")
             return
         opened = datetime.combine(day, MARKET_OPEN, IST)
         ready = datetime.combine(day, self.reference_ready, IST)
@@ -474,7 +487,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         if [candle.start for candle in opening] != expected or any(
             candle.close is None or not isfinite(candle.close) or candle.close <= 0 for candle in opening
         ):
-            self._halt("FYERS did not return all valid opening candles in order")
+            self._halt(f"{_broker_title(self.ctx)} did not return all valid opening candles in order")
             return
         self._opening_minute = self._opening_last_minute
         self._opening_close = opening[-1].close
@@ -482,7 +495,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
             self._spot_recovery_pending = True
             self.ctx.log(
                 f"Recovered the {day} {expected[-1]:%H:%M} {self._signal_instrument} candle close "
-                f"{self._opening_close:.2f} from FYERS",
+                f"{self._opening_close:.2f} from {_broker_title(self.ctx)}",
                 level=logging.WARNING,
             )
             self._recover_activation(candles, ready, history_requested_at)
@@ -497,7 +510,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
     def _schedule_contract_refresh(self, now: datetime) -> None:
         if (
             not self._uses_atm or self._contracts_day == now.date()
-            or not CONTRACT_WARMUP_START <= now.time() < live_square_off(now.date())
+            or not CONTRACT_WARMUP_START <= now.time() < _broker_square_off(self.ctx, now.date())
             or (self._contracts_task is not None and not self._contracts_task.done())
             or (self._contracts_retry_at is not None and now < self._contracts_retry_at)
         ):
@@ -573,7 +586,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         self._direction = 0
         self._entry_spot = None
         self._trailing_stop = None
-        self._exit_reason = f"{cutoff:%H:%M} IST FYERS intraday square-off"
+        self._exit_reason = f"{cutoff:%H:%M} IST {_broker_title(self.ctx)} intraday square-off"
 
     async def on_tick(self, tick: Tick) -> None:
         if self.legs is None or tick.symbol != self.ctx.symbol:
@@ -584,7 +597,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
             return
         self._start_day(now.date())
         self._settle_entry()
-        cutoff = live_square_off(now.date())
+        cutoff = _broker_square_off(self.ctx, now.date())
         if now.time() >= cutoff:
             self._square_off(cutoff)
         elif not self._halted and not self._finished:
@@ -674,7 +687,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
                 self._last_side = side
                 self._waiting_for_live_baseline = False
                 self.ctx.log(
-                    f"FYERS reference recovery armed at live spot {spot:.2f}; waiting for the next crossing",
+                    f"{_broker_title(self.ctx)} reference recovery armed at live spot {spot:.2f}; waiting for the next crossing",
                     level=logging.WARNING,
                 )
             return
@@ -716,7 +729,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         if now.time() < MARKET_OPEN:
             return
         self._start_day(now.date())
-        cutoff = live_square_off(now.date())
+        cutoff = _broker_square_off(self.ctx, now.date())
         if now.time() >= cutoff:
             self._square_off(cutoff)
         elif not self._halted:
@@ -749,7 +762,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         self._entry_started = None
         self._retry_at = None
 
-    def _can_retry_fyers_position(self, mismatch: _FyersPositionMismatch) -> bool:
+    def _can_retry_broker_position(self, mismatch: _BrokerPositionMismatch) -> bool:
         if (
             not self.retry_zero_position_after_fill or mismatch.actual != 0
             or self._finished or self._halted or self.ctx.order_pending
@@ -762,7 +775,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
             return False
         now = datetime.now(IST)
         return (
-            timedelta(0) <= now - filled_at < FYERS_POSITION_UPDATE_GRACE
+            timedelta(0) <= now - filled_at < POSITION_UPDATE_GRACE
             and now - self._close_started < timedelta(seconds=self.params.max_close_seconds)
         )
 
@@ -808,10 +821,10 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
             try:
                 await legs.exit(self._exit_reason)
             except OrderError as exc:
-                if isinstance(exc, _FyersPositionMismatch) and self._can_retry_fyers_position(exc):
+                if isinstance(exc, _BrokerPositionMismatch) and self._can_retry_broker_position(exc):
                     if self._close_started == now:
                         self.ctx.log(
-                            f"Waiting for FYERS to report the newly filled intraday position in {exc.symbol}",
+                            f"Waiting for {_broker_title(self.ctx)} to report the newly filled intraday position in {exc.symbol}",
                             level=logging.WARNING,
                         )
                 else:
@@ -834,6 +847,12 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
         if origin_ns is None:
             self._halt("the entry had no local trigger timestamp")
             return
+        if flat_ns is not None and getattr(self.ctx, "broker_name", None) == "arrow":
+            if not await self.ctx.wait_for_arrow_close_record(legs.held, origin_ns + ENTRY_DISPATCH_NS):
+                self._skip_entry("Arrow close could not be recorded within the reversal deadline")
+                self._close_started = None
+                legs.clear_held()
+                return
         self._close_started = None
         self._retry_at = None
         self._entry_requested = self._direction
@@ -873,7 +892,7 @@ class NiftyOpeningCloseReversalATMOptions(Strategy):
             await asyncio.gather(task, return_exceptions=True)
         if self.legs is not None:
             now = datetime.now(IST)
-            self._square_off(live_square_off(now.date()))
+            self._square_off(_broker_square_off(self.ctx, now.date()))
             self._exit_reason = "Opening-close reversal stopped"
             try:
                 await self._drive_execution(now)

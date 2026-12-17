@@ -18,6 +18,7 @@ from datetime import datetime
 from pydantic import Field
 
 from app.brokers.base import OptionContract
+from app.strategies.instruments import option_side
 from app.strategies.builtin.intraday_breakout import IST, IntradayBreakout
 
 
@@ -37,7 +38,7 @@ class OptionLegs:
     @property
     def position(self) -> int:
         units = self._ctx.position
-        return -units if units and self.held and self.held.endswith("PE") else units
+        return -units if units and self.held and option_side(self.held) == "PE" else units
 
     async def buy(self, quantity: int | None = None, reason: str | None = None) -> None:
         if self.position < 0:

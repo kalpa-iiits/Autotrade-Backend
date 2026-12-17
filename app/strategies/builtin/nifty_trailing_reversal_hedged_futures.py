@@ -13,6 +13,7 @@ from pydantic import Field
 
 from app.brokers.base import OptionContract
 from app.orders.schemas import Product
+from app.strategies.instruments import option_side
 from app.strategies.base import Tick, before_market_open
 from app.strategies.builtin.nifty_trailing_reversal import IST, NiftyTrailingReversal
 from app.strategies.builtin.nifty_trailing_reversal_optimized import NiftyTrailingReversalOptimized
@@ -40,7 +41,7 @@ class _HedgedFuturesExecution:
         return {
             symbol: quantity
             for symbol, quantity in self.ctx.positions.items()
-            if quantity > 0 and symbol.endswith(("CE", "PE"))
+            if quantity > 0 and option_side(symbol) is not None
         }
 
     @staticmethod
@@ -51,7 +52,7 @@ class _HedgedFuturesExecution:
         kind = self._hedge_kind(direction)
         hedged = sum(
             quantity for symbol, quantity in self._option_positions().items()
-            if symbol.endswith(kind)
+            if option_side(symbol) == kind
         )
         return hedged >= max(abs(self.ctx.position), self.ctx.quantity)
 
@@ -108,7 +109,7 @@ class _HedgedFuturesExecution:
         future_quantity = max(abs(self.ctx.position), self.ctx.quantity)
         already_hedged = sum(
             quantity for symbol, quantity in self._option_positions().items()
-            if symbol.endswith(contract.kind)
+            if option_side(symbol) == contract.kind
         )
         shortfall = max(future_quantity - already_hedged, 0)
         quantity = ((shortfall + contract.lot - 1) // contract.lot) * contract.lot
@@ -131,7 +132,7 @@ class _HedgedFuturesExecution:
         wanted_kind = self._hedge_kind(direction)
         obsolete = next(
             ((symbol, quantity) for symbol, quantity in self._option_positions().items()
-             if not symbol.endswith(wanted_kind)),
+             if option_side(symbol) != wanted_kind),
             None,
         )
         if obsolete is None:

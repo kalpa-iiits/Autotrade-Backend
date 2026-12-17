@@ -106,3 +106,21 @@ def test_arrow_depth_through_fyers_with_sdk_packets(monkeypatch, tmp_path):
         assert not broker.health()["arrow_depth"]["connected"]
 
     asyncio.run(run())
+
+
+def test_standalone_arrow_index_uses_latest_server_timestamp():
+    index = "NSE:NIFTY50-INDEX"
+    token = (1, 26000)
+    feed = ArrowDepthFeed("app", "token", None, lambda *args: None)
+    feed._connected = True
+    feed._wanted = {index}
+    feed._active[token] = index
+    tick = {"exch_seg": token[0], "token": token[1], "bid_px": [0], "ask_px": [0],
+            "ltp": 2_500_025, "ts": 1_800_000_000_500_000_000}
+    feed._on_tick(tick)
+    assert feed.index_snapshot(index) == (25_000.25, 1_800_000_000)
+    assert feed.snapshot(index, 1) is None
+    feed._on_tick(tick | {"ltp": 2_499_900, "ts": tick["ts"] - 1})
+    assert feed.index_snapshot(index) == (25_000.25, 1_800_000_000)
+    asyncio.run(feed.stop())
+    assert feed.index_snapshot(index) is None

@@ -17,7 +17,9 @@ from pyarrow_client import (
 from pyarrow_client.exceptions import DataException, GeneralException
 
 from app.brokers.arrow_depth import ArrowDepthFeed, VerifiedArrowSocket
-from app.brokers.base import Broker, Candle, Depth, Instrument, MissingCredentials, OptionContract, OrderError, Resolution
+from app.brokers.base import (
+    Broker, Candle, Depth, Instrument, MissingCredentials, OptionContract, OptionGreeks, OrderError, RequestPermit, Resolution,
+)
 from app.core.ratelimit import RateLimiter
 from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Position, Product, Side, _now
 
@@ -355,6 +357,42 @@ class ArrowBroker(Broker):
         row = await self._instrument(underlying)
         return (await self.get_option_catalogue()).get(row.root, [])
 
+    async def get_option_greeks(
+        self, underlying: str, expiry: date, strike_count: int = 50,
+        *, request_permit: RequestPermit | None = None,
+    ) -> list[OptionGreeks]:
+        root = await self._instrument(underlying)
+        name = root.root if root.exchange == Exchange.INDEX else root.instrument.ticker
+        params = {"underlying": name, "exchange": str(root.exchange), "count": str(strike_count),
+                  "expiry": expiry.strftime("%d-%b-%Y").upper(), "greeks": True}
+        contracts = await self._contracts()
+        await self._market_limit.acquire()
+        if request_permit is not None:
+            await request_permit()
+        # SDK 1.10.0 does not expose the documented greeks flag on get_option_chain().
+        rows = await self._read(self._client._post, self._client._routes.OPTION_CHAIN, params=params)
+        result = []
+        for row in rows:
+            segment = SEGMENTS.get(row.get("segment"))
+            if segment is None:
+                continue
+            symbol = f"{segment[0]}:{row.get('symbol')}"
+            contract = contracts.get(symbol)
+            if contract is None or contract.expiry != expiry or contract.option_type not in {"CE", "PE"}:
+                continue
+            values = row.get("greeks") or {}
+            delta = float(values.get("delta") or 0)
+            if not 0 < abs(delta) <= 1:
+                continue
+            result.append(OptionGreeks(
+                symbol, contract.option_type, contract.strike, expiry, delta,
+                gamma=float(values["gamma"]) if values.get("gamma") else None,
+                vega=float(values["vega"]) if values.get("vega") else None,
+                theta=float(values["theta"]) if values.get("theta") else None,
+                iv=float(values["iv"]) * 100 if values.get("iv") else None,
+            ))
+        return result
+
     async def get_tick_size(self, symbol: str) -> float | None:
         return (await self._instrument(symbol)).tick or None
 
@@ -363,6 +401,9 @@ class ArrowBroker(Broker):
 
     def stream_depth_snapshot(self, symbol: str, *, max_age: float | None = None) -> Depth | None:
         return self._depth.snapshot(symbol, min(1.0, max_age) if max_age is not None else 1.0)
+
+    def stream_index_snapshot(self, symbol: str) -> tuple[float, int] | None:
+        return self._depth.index_snapshot(symbol)
 
     async def _quote(self, contract: Contract, mode: QuoteMode) -> dict:
         await self._market_limit.acquire()
@@ -500,6 +541,16 @@ class ArrowBroker(Broker):
         return [Position(symbol=f"{row['exchange']}:{row['symbol']}", quantity=int(row["qty"]),
                          avg_price=float(row["avgPrice"] or 0), product=PRODUCTS[row["product"]])
                 for row in rows if int(row["qty"])]
+
+    async def get_position_quantity(self, symbol: str, product: Product) -> int:
+        rows = await self._read(self._client.get_positions)
+        matches = [row for row in rows if f"{row['exchange']}:{row['symbol']}" == symbol]
+        if any(int(row["qty"]) and row["product"] not in PRODUCTS for row in matches):
+            raise OrderError(f"Arrow position product is unknown for {symbol}")
+        quantities = [int(row["qty"]) for row in matches if PRODUCTS.get(row["product"]) == product]
+        if len(quantities) > 1:
+            raise OrderError(f"Ambiguous Arrow {product.value} position for {symbol}")
+        return quantities[0] if quantities else 0
 
     async def get_funds(self) -> dict:
         result = await self._read(self._client.get_user_limits)

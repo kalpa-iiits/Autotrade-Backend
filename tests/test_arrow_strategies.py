@@ -1,0 +1,248 @@
+import asyncio
+from datetime import date, datetime, timedelta
+from time import monotonic, monotonic_ns
+from types import SimpleNamespace
+
+import pytest
+
+from app.accounts import registry
+from app.brokers import OrderError, create_broker
+from app.brokers import base as broker_base
+from app.brokers.arrow import ArrowBroker, ArrowOrderSocket
+from app.brokers.base import Depth
+from app.core import broker_service, db
+from app.orders.models import OrderRecord
+from app.orders.schemas import OrderStatus, Product
+from app.strategies import runner as strategy_runner
+from app.strategies.builtin import nifty_opening_close_reversal_atm_options as reversal
+from tests.conftest import AUTH, run, runtime
+from tests.test_arrow_broker import CREDENTIALS, FakeArrow
+from tests.test_nifty_opening_close_reversal_atm_options import REFERENCE_READY, START
+from tests.test_strategies import SCRIPT, dep, deploy, ensure_instance
+
+
+CALL = "NFO:NIFTY29DEC26C24000"
+
+
+class LocalArrow(FakeArrow):
+    def get_positions(self):
+        positions = {}
+        for order in self.orders:
+            key = order["exchange"], order["symbol"], order["product"]
+            positions[key] = positions.get(key, 0) + int(order["cumulativeFillQty"]) * (
+                1 if order["transactionType"] == "B" else -1
+            )
+        return [{"exchange": exchange, "symbol": symbol, "product": product, "qty": quantity, "avgPrice": "100"}
+                for (exchange, symbol, product), quantity in positions.items() if quantity]
+
+    def place_order(self, **kwargs):
+        super().place_order(**kwargs)
+        order = self.orders[-1]
+        order["id"] = str(20261217000 + len(self.orders))
+        order["transactionType"] = str(kwargs["transaction_type"])
+        return order["id"]
+
+    def get_quote(self, mode, symbol, exchange):
+        assert (symbol, str(exchange)) == (CALL.partition(":")[2], "NFO")
+        return {"ltp": 10_000, "bids": [{"price": 9_995}], "asks": [{"price": 10_000}]}
+
+
+def connect_arrow(client, monkeypatch):
+    sdk = LocalArrow()
+    guarded = registry.create_broker
+    monkeypatch.setattr("app.brokers.arrow.new_client", lambda *args: sdk)
+    monkeypatch.setattr(registry, "create_broker", lambda settings, kind, *args, **kwargs:
+                        (create_broker if kind == "arrow" else guarded)(settings, kind, *args, **kwargs))
+    monkeypatch.setattr(ArrowOrderSocket, "connect", lambda socket: socket.on_connect())
+    monkeypatch.setattr(ArrowOrderSocket, "disconnect", lambda socket: None)
+    # The HFT protocol is tested separately. Do not start any real market-data socket.
+    monkeypatch.setattr("app.brokers.arrow.ArrowDepthFeed.watch", lambda self, symbols: None)
+    created = client.post("/api/accounts", headers=AUTH,
+                          json={"broker": "arrow", "label": "Test Arrow", "credentials": CREDENTIALS})
+    assert created.status_code == 201, created.text
+    account_id = created.json()["id"]
+    connected = client.post(f"/api/accounts/{account_id}/access-token", headers=AUTH,
+                            json={"access_token": "mock-token"})
+    assert connected.json()["connected"], connected.text
+    return account_id, sdk, runtime(client, account_id).service.broker
+
+
+@pytest.mark.parametrize("fill_path", ["order_stream", "order_book"])
+def test_strategy_routes_and_reconciles_arrow_fills(deploy, monkeypatch, fill_path):
+    deployment = dep(key="arrow-execution", symbol=CALL, quantity=65, max_position=130)
+    client = deploy(deployment)
+    account_id, sdk, broker = connect_arrow(client, monkeypatch)
+    run(client, ensure_instance, deployment, account_id)
+    data = client.get("/api/strategies", headers=AUTH).json()["strategies"]
+    strategy = next(row for row in data if row["account_id"] == account_id)
+    start = client.post(f"/api/strategies/{strategy['id']}/start", headers=AUTH)
+    assert start.status_code == 200, start.text
+
+    runner = client.app.state.strategy_runner
+    assert isinstance(broker, ArrowBroker)
+    inst = runner.running[strategy["id"]]
+
+    async def scenario():
+        SCRIPT.append(("buy", 65, "test entry"))
+        await runner.on_tick(account_id, CALL, 100)
+        await runner.drain()
+        assert len(sdk.calls) == 1
+        assert not sdk.calls[0]["mpp"]
+        assert str(sdk.calls[0]["order_type"]) == "LMT"
+        assert str(sdk.calls[0]["exchange"]) == "NFO"
+        order_id = sdk.orders[0]["id"]
+        assert order_id in inst.pending_order_ids
+        assert sdk.calls[0]["symbol"] == CALL.split(":")[1]
+        assert sdk.calls[0]["quantity"] == 65
+
+        async def wait_for_position(position):
+            for _ in range(100):
+                if inst.position == position:
+                    break
+                await asyncio.sleep(0.01)
+            assert inst.position == position
+
+        sdk.orders[0] |= {"orderStatus": "PARTIALLY_FILLED", "cumulativeFillQty": "25", "averagePrice": "100"}
+        broker._socket.on_order_update(dict(sdk.orders[0]))
+        await wait_for_position(25)
+        assert order_id in inst.pending_order_ids
+
+        sdk.orders[0] |= {"orderStatus": "COMPLETE", "cumulativeFillQty": "65", "averagePrice": "100"}
+        if fill_path == "order_stream":
+            broker._socket.on_order_update(dict(sdk.orders[0]))
+        else:
+            await runtime(client, account_id).service.resync()
+        await wait_for_position(65)
+        await runtime(client, account_id).service.resync()  # A replay must not apply the fill twice.
+        await runner.drain()
+        assert inst.position == 65
+        assert order_id not in inst.pending_order_ids
+        return order_id
+
+    order_id = run(client, scenario)
+    history = client.get(f"/api/accounts/{account_id}/orders/history", headers=AUTH).json()
+    recorded = next(order for order in history if order["id"] == order_id)
+    assert recorded["status"] == OrderStatus.FILLED
+    assert recorded["filled_quantity"] == 65
+    assert recorded["filled_price"] == 100
+
+
+def test_arrow_option_greeks_and_exact_product_positions(monkeypatch):
+    sdk = LocalArrow()
+    sdk._routes = SimpleNamespace(OPTION_CHAIN="option_chain")
+    expiry = date(2026, 12, 29)
+
+    def option_chain(route, *, params):
+        assert route == "option_chain"
+        assert params == {"underlying": "NIFTY", "exchange": "INDEX", "count": "50",
+                          "expiry": "29-DEC-2026", "greeks": True}
+        return [{"segment": "NSEFO", "symbol": CALL.partition(":")[2],
+                 "greeks": {"iv": "0.142", "delta": "0.52"}}]
+
+    sdk._post = option_chain
+    intraday = {"exchange": "NFO", "symbol": CALL.partition(":")[2], "qty": "-65", "product": "I"}
+    positions = [intraday, intraday | {"qty": "130", "product": "M"}]
+    sdk.get_positions = lambda: positions
+    monkeypatch.setattr("app.brokers.arrow.new_client", lambda *args: sdk)
+    broker = ArrowBroker("app", "token", "TRADER1")
+
+    async def scenario():
+        option, = await broker.get_option_greeks("NSE:NIFTY50-INDEX", expiry)
+        assert (option.symbol, option.kind, option.delta, option.iv) == (CALL, "CE", 0.52, pytest.approx(14.2))
+        assert await broker.get_position_quantity(CALL, Product.INTRADAY) == -65
+        assert await broker.get_position_quantity(CALL, Product.DELIVERY) == 130
+        positions.append(intraday)
+        with pytest.raises(OrderError, match="Ambiguous Arrow INTRADAY position"):
+            await broker.get_position_quantity(CALL, Product.INTRADAY)
+
+    asyncio.run(scenario())
+
+
+def test_opening_close_reversal_uses_arrow_fills_to_close_and_reverse(deploy, monkeypatch):
+    now = [START]
+
+    class MarketClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now[0].astimezone(tz)
+
+    monkeypatch.setattr(reversal, "datetime", MarketClock)
+    tick_ns = monotonic_ns()
+    for module in (broker_base, broker_service, strategy_runner, reversal):
+        monkeypatch.setattr(module, "monotonic_ns", lambda: tick_ns)
+    for module in (db, strategy_runner, broker_service):
+        monkeypatch.setattr(module, "utcnow", lambda: now[0])
+    deployment = dep(key="arrow-opening-close", strategy=reversal.NiftyOpeningCloseReversalATMOptions,
+                     symbol=CALL, quantity=65, max_position=65)
+    client = deploy(deployment)
+    account_id, sdk, broker = connect_arrow(client, monkeypatch)
+    run(client, ensure_instance, deployment, account_id)
+    strategies = client.get("/api/strategies", headers=AUTH).json()["strategies"]
+    instance_id = next(row["id"] for row in strategies if row["account_id"] == account_id)
+    response = client.post(f"/api/strategies/{instance_id}/start", headers=AUTH)
+    assert response.status_code == 200, response.text
+
+    runner = client.app.state.strategy_runner
+    inst = runner.running[instance_id]
+    place_order = sdk.place_order
+    fill_next_entry = True
+
+    def place_and_maybe_fill(**kwargs):
+        order_id = place_order(**kwargs)
+        if fill_next_entry:
+            sdk.orders[-1] |= {"orderStatus": "COMPLETE", "cumulativeFillQty": "65", "averagePrice": "100"}
+            broker._socket.on_order_update(dict(sdk.orders[-1]))
+        return order_id
+
+    sdk.place_order = place_and_maybe_fill
+    submit = broker.place_order
+    close_recorded = False
+
+    async def assert_close_recorded(req):
+        nonlocal close_recorded
+        if len(sdk.orders) == 2:
+            async with db.session() as session:
+                closed = await session.get(OrderRecord, (account_id, sdk.orders[1]["id"]))
+                assert closed.status == OrderStatus.FILLED and closed.filled_quantity == 65
+            close_recorded = True
+        return await submit(req)
+
+    monkeypatch.setattr(broker, "place_order", assert_close_recorded)
+
+    async def tick(at, price):
+        now[0] = at
+        broker._depth._books[CALL] = (monotonic(), Depth(99.95, 100.0, source="stream"))
+        await runner.on_tick(account_id, CALL, price, at=at, received_ns=tick_ns)
+        await runner.drain()
+        await broker._updates.join()
+
+    async def fill(index):
+        sdk.orders[index] |= {"orderStatus": "COMPLETE", "cumulativeFillQty": "65", "averagePrice": "100"}
+        broker._socket.on_order_update(dict(sdk.orders[index]))
+        await asyncio.sleep(0)  # Allow the socket callback to enqueue the update.
+        await broker._updates.join()
+
+    async def scenario():
+        nonlocal fill_next_entry
+        at = REFERENCE_READY
+        await tick(at - timedelta(seconds=40), 99)
+        await tick(at - timedelta(seconds=1), 100)
+        await tick(at, 100.5)
+        assert not sdk.orders
+        await tick(at + timedelta(seconds=1), 100)
+        assert [row["transactionType"] for row in sdk.orders] == ["S"]
+        assert sdk.orders[0]["product"] == "I"
+        assert inst.position == -65
+
+        fill_next_entry = False
+        await tick(at + timedelta(seconds=2), 101)
+        assert [row["transactionType"] for row in sdk.orders] == ["S", "B"]
+        assert inst.position == -65
+        fill_next_entry = True
+        await fill(1)
+        await tick(at + timedelta(seconds=2, milliseconds=1), 101)
+        assert [row["transactionType"] for row in sdk.orders] == ["S", "B", "B"]
+        assert close_recorded
+        assert inst.position == 65
+
+    run(client, scenario)

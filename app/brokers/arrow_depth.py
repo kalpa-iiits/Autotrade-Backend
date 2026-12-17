@@ -84,6 +84,7 @@ class ArrowDepthFeed:
         self._quotes_received = 0
         self._active: dict[Token, str] = {}
         self._books: dict[str, tuple[float, Depth]] = {}
+        self._indices: dict[str, tuple[float, int]] = {}
 
     def watch(self, symbols: set[str]) -> None:
         wanted = set(symbols) if self._publish_tick else {
@@ -94,6 +95,7 @@ class ArrowDepthFeed:
         with self._lock:
             for symbol in self._wanted - wanted:
                 self._books.pop(symbol, None)
+                self._indices.pop(symbol, None)
             self._wanted = wanted
         self._changed.set()
         if self._task is None:
@@ -103,6 +105,7 @@ class ArrowDepthFeed:
         with self._lock:
             self._wanted.clear()
             self._books.clear()
+            self._indices.clear()
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
@@ -127,6 +130,13 @@ class ArrowDepthFeed:
                 return replace(depth, age_ms=age * 1000)
         return None
 
+    def index_snapshot(self, symbol: str) -> tuple[float, int] | None:
+        with self._lock:
+            if snapshot := self._indices.get(symbol):
+                price, timestamp_ns = snapshot
+                return price, timestamp_ns // 1_000_000_000
+        return None
+
     def _on_tick(self, tick: dict) -> None:
         received = monotonic()
         # Account for buffered packets using Arrow's server timestamp (Unix nanoseconds).
@@ -135,10 +145,16 @@ class ArrowDepthFeed:
         token = tick["exch_seg"], tick["token"]
         bid = max(tick["bid_px"][0], 0) / 100
         ask = max(tick["ask_px"][0], 0) / 100
+        price = tick["ltp"] / 100
         with self._lock:
             symbol = self._active.get(token)
             if not self._connected or symbol not in self._wanted:
                 return
+            if symbol.endswith("-INDEX") and server_ns and price > 0:
+                previous_index = self._indices.get(symbol)
+                if previous_index is not None and server_ns < previous_index[1]:
+                    return
+                self._indices[symbol] = (price, server_ns)
             previous = self._books.get(symbol)
             if previous is not None and received < previous[0]:
                 return
@@ -152,7 +168,7 @@ class ArrowDepthFeed:
                 ))
                 self._quotes_received += 1
         if self._publish_tick is not None and monotonic() - received <= 1:
-            self._publish_tick(symbol, tick["ltp"] / 100, round(received * 1e9), tick.get("ltt") or None)
+            self._publish_tick(symbol, price, round(received * 1e9), tick.get("ltt") or None)
 
     def _on_response(self, response: dict) -> None:
         if response.get("error_count") or response.get("error_code") != "SUCCESS":
@@ -182,6 +198,7 @@ class ArrowDepthFeed:
                 self._error = error
                 self._active.clear()
                 self._books.clear()
+                self._indices.clear()
             if not loop.is_closed():
                 loop.call_soon_threadsafe(self._changed.set)
 
@@ -221,6 +238,7 @@ class ArrowDepthFeed:
                     for token, symbol in self._active.items():
                         if active.get(token) != symbol:
                             self._books.pop(symbol, None)
+                            self._indices.pop(symbol, None)
                     self._active = active
                     target = set(self._active)
                 # Run SDK sends off the event loop. Wait out cancellation before closing the
@@ -240,6 +258,7 @@ class ArrowDepthFeed:
                 self._connected = False
                 self._active.clear()
                 self._books.clear()
+                self._indices.clear()
 
     def _update_subscriptions(
         self, socket: ArrowSocket, generation: int, gone: set[Token], new: set[Token],

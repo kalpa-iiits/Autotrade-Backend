@@ -17,6 +17,7 @@ from app.strategies.opening_option_pairs import (
     LEG_KEYS, NIFTY_SPOT, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, RELEASE_AT, SIDES, select_pair,
 )
 from tests.conftest import ACCOUNT, AUTH, run, runtime
+from tests.test_arrow_broker import CREDENTIALS
 from tests.test_nifty_open_reference_futures import flat_minute_history, prime_ema
 
 
@@ -82,10 +83,11 @@ def test_retired_auto_legs_disarm_and_archive_only_when_settled(client, monkeypa
         assert instance["fixed_quantity"] == (130 if side == "CE" else None)
 
 
-def test_only_one_auto_option_pair_can_be_armed_through_api(client):
+@pytest.mark.parametrize("broker", ["fyers", "arrow"])
+def test_only_one_auto_option_pair_can_be_armed_through_api(client, broker):
     account = client.post("/api/accounts", headers=AUTH, json={
-        "broker": "fyers", "label": "Offline FYERS",
-        "credentials": {"client_id": "XB12345-100", "secret_key": "unused"},
+        "broker": broker, "label": f"Offline {broker}",
+        "credentials": CREDENTIALS if broker == "arrow" else {"client_id": "XB12345-100", "secret_key": "unused"},
     }).json()
     url = "/api/strategies/opening-option-pair"
     settings = {"account_id": account["id"], "ce_quantity": 65}
@@ -327,16 +329,20 @@ def test_selector_warms_provisional_option_books_before_0920_without_binding_str
 
 @pytest.mark.parametrize("deployment_key", [OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY])
 @pytest.mark.parametrize("direction", [1, -1])
-def test_auto_basket_reverses_and_halts_at_combined_target(client, monkeypatch, deployment_key, direction):
+@pytest.mark.parametrize("broker_name", ["fyers", "arrow"])
+def test_auto_basket_reverses_and_halts_at_combined_target(client, monkeypatch, deployment_key, direction, broker_name):
     runner = client.app.state.strategy_runner
     service = runtime(client).service
     broker = service.broker
     now = [SELECTION]
     for module in (db, opening, runner_module, broker_service):
         monkeypatch.setattr(module, "utcnow", lambda: now[0])
-    monkeypatch.setattr(service, "name", "fyers")
+    monkeypatch.setattr(service, "name", broker_name)
     monkeypatch.setattr(service._orders_limit, "acquire", AsyncMock())
     call, put = option(24_200, "CE"), option(24_500, "PE")
+    if broker_name == "arrow":
+        call = replace(call, symbol="NFO:NIFTY15DEC26C24200")
+        put = replace(put, symbol="NFO:NIFTY15DEC26P24500")
     monkeypatch.setattr(broker, "get_option_contracts", AsyncMock(return_value=[call, put]))
     monkeypatch.setattr(broker, "get_lot_size", AsyncMock(return_value=65))
     monkeypatch.setattr(broker, "get_tick_size", AsyncMock(return_value=0.05))

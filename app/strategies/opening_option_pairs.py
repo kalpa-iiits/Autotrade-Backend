@@ -14,7 +14,7 @@ from app.brokers import OrderError
 from app.brokers.base import Broker, OptionContract
 from app.core import db
 from app.core.market import IST
-from app.strategies.base import MARKET_OPEN
+from app.strategies.base import OPENING_EXECUTION_BROKERS, MARKET_OPEN
 from app.strategies.models import StrategyInstance
 from app.strategies.opening_ema_basket import ARM_AT
 from app.strategies.opening_reference_hedges import HEDGE_AT, HEDGE_BUY_CUTOFF, HEDGE_KEY
@@ -256,7 +256,7 @@ class OpeningOptionPairs:
         async def start_account(account_id: int) -> None:
             async with self.locks[account_id]:
                 service = self.runner.service(account_id)
-                if service is None or not service.connected or service.name != "fyers":
+                if service is None or not service.connected or service.name not in OPENING_EXECUTION_BROKERS:
                     return
                 try:
                     if rows := by_account.get(account_id):
@@ -389,8 +389,8 @@ class OpeningOptionPairs:
                 if not armed:
                     return
                 service = self.runner.service(account_id)
-                if service is None or not service.connected or service.name != "fyers" or service.broker is None:
-                    raise OrderError("FYERS is disconnected")
+                if service is None or not service.connected or service.name not in OPENING_EXECUTION_BROKERS or service.broker is None:
+                    raise OrderError("The opening pair needs a connected FYERS or Arrow account")
                 broker = service.broker
                 if not selected:
                     if pending:

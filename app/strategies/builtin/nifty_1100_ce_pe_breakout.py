@@ -1,4 +1,4 @@
-"""The frozen 11:00 NIFTY option-premium breakout traded on FYERS."""
+"""The frozen 11:00 NIFTY option-premium breakout on NIFTY options."""
 
 import asyncio
 import logging
@@ -10,7 +10,7 @@ from time import monotonic_ns
 from app.brokers.base import Candle, OptionContract, OrderError
 from app.core.market import IST
 from app.orders.schemas import Product
-from app.strategies.base import MARKET_OPEN, OptionEntryLimits, Strategy, Tick
+from app.strategies.base import OPENING_EXECUTION_BROKERS, MARKET_OPEN, OptionEntryLimits, Strategy, Tick
 from app.strategies.builtin.nifty_opening_close_reversal_atm_options import (
     ENTRY_DISPATCH_MS,
     ENTRY_DISPATCH_NS,
@@ -123,7 +123,7 @@ class Nifty1100CEPEBreakout(Strategy):
     reconcile_option_positions = True
     reconcile_external_nifty_longs = True
     resume_pending_option_entries = False
-    required_execution_broker = "fyers"
+    required_execution_brokers = OPENING_EXECUTION_BROKERS
     low_latency_option_pricing = True
     low_latency_order_submission = True
     best_option_quote_age_ms = float(ENTRY_DISPATCH_MS)
@@ -163,14 +163,14 @@ class Nifty1100CEPEBreakout(Strategy):
                               "conditions": conditions})
         rules.append({"kind": "exit", "title": "Live square-off", "conditions": [
             "Measure SL, TP and profit lock from the actual entry fill.",
-            "Start closing at 15:19 IST and stop accepting entries at that time on FYERS.",
+            "Start closing at 15:19 IST and stop accepting entries at that time.",
             "After a restart with open exposure, cancel pending entries and flatten before allowing a new session.",
         ]})
         return rules
 
     async def on_start(self) -> None:
         if self.ctx.symbol != NIFTY_SPOT:
-            raise ValueError("The 11:00 breakout requires the FYERS NIFTY 50 spot symbol")
+            raise ValueError("The 11:00 breakout requires the NIFTY 50 spot symbol")
         self.day: date | None = None
         self.legs: dict[str, Leg] = {}
         self.recovery = False
@@ -194,7 +194,7 @@ class Nifty1100CEPEBreakout(Strategy):
             if candle is None:
                 continue
             if premium_ticks(candle.open) != premium_ticks(opens[contract.symbol]):
-                raise OrderError(f"FYERS opening quote and 09:15 candle disagree for {contract.symbol}")
+                raise OrderError(f"Broker opening quote and 09:15 candle disagree for {contract.symbol}")
             return contract
         raise OrderError(f"No nearest-expiry {kind} with a 09:15 opening premium")
 
@@ -235,7 +235,7 @@ class Nifty1100CEPEBreakout(Strategy):
             history = await self.ctx.history("1", days=0, symbol=symbol)
         if candle := session_candle(history, day, REFERENCE_START):
             return candle
-        raise OrderError(f"FYERS has no completed 11:00 reference candle for {symbol}")
+        raise OrderError(f"Broker has no completed 11:00 reference candle for {symbol}")
 
     async def on_stop(self) -> None:
         tasks = list(self.reference_tasks.values())

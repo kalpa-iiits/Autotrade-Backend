@@ -32,7 +32,7 @@ from app.brokers import OrderError
 from app.brokers.base import Candle, OptionContract
 from app.orders.schemas import Product
 from app.strategies.base import ENTRY_LEDGER_PAUSED, MARKET_OPEN, TIMEFRAMES, OptionEntryLimits, Strategy, Tick
-from app.strategies.instruments import NIFTY_OPTION_SYMBOL
+from app.strategies.instruments import NIFTY_OPTION_SYMBOL, option_side
 
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -172,7 +172,7 @@ class ATMOptionLegs:
     def position(self) -> int:
         units = int(self._ctx.position)
         held = self._refresh_held()
-        return -units if not self.signal_option and units and held and held.endswith("PE") else units
+        return -units if not self.signal_option and units and held and option_side(held) == "PE" else units
 
     @property
     def actual_units(self) -> int:
@@ -191,7 +191,7 @@ class ATMOptionLegs:
         candidates = [
             symbol
             for symbol, quantity in positions.items()
-            if quantity > 0 and symbol != primary and symbol.endswith(("CE", "PE"))
+            if quantity > 0 and symbol != primary and option_side(symbol) is not None
         ]
         if len(candidates) == 1:
             self.held = candidates[0]
@@ -658,9 +658,9 @@ class NiftyPreviousCandleReversalATMOptions(Strategy):
         expected_quantity = getattr(self.ctx, "expected_quantity", None)
         direction = self._pending_direction
         matching_leg = False
-        if isinstance(held, str) and held.endswith(("CE", "PE")):
+        if isinstance(held, str) and option_side(held) is not None:
             matching_leg = (held == self._signal_option if self._signal_option
-                            else (-1 if held.endswith("PE") else 1) == direction)
+                            else (-1 if option_side(held) == "PE" else 1) == direction)
         before = self._entry_position_before
         positions_match = (
             bool(self._signal_option and before * direction < 0 and self.ctx.positions == {held: before})

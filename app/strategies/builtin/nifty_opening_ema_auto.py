@@ -1,4 +1,4 @@
-"""Live FYERS legs for the paired opening EMA strategy."""
+"""Live legs for the paired opening EMA strategy."""
 
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -7,7 +7,8 @@ from time import monotonic_ns
 
 from app.core.db import utcnow
 from app.orders.schemas import Order, OrderStatus, Side
-from app.strategies.base import MARKET_OPEN, OptionEntryLimits, Tick
+from app.strategies.instruments import option_side
+from app.strategies.base import OPENING_EXECUTION_BROKERS, MARKET_OPEN, OptionEntryLimits, Tick
 from app.strategies.builtin.nifty_open_reference_futures import (
     IST, MAX_OPTION_BOOK_AGE_MS, MAX_ENTRY_TICK_AGE_NS, PRODUCT, NiftyOpenReferenceFutures,
 )
@@ -150,7 +151,7 @@ class NiftyAutoOpeningEmaLeg(NiftyOpenReferenceFutures):
     target_points = TRADE_TARGET
     square_off_time = EXIT_AT
     ema_seed_period = 1
-    required_execution_broker = "fyers"
+    required_execution_brokers = OPENING_EXECUTION_BROKERS
     allow_recovery_with_invalid_size = True
     low_latency_order_submission = False
     description = (
@@ -168,7 +169,7 @@ class NiftyAutoOpeningEmaLeg(NiftyOpenReferenceFutures):
             {"kind": "filter", "title": f"{ARM_AT:%H:%M} IST option selection", "conditions": [
                 "Select a call and put on the nearest expiry using 100-point strikes, each more than 100 points in the money.",
                 f"Update each leg’s EMA({EMA_LENGTH}) using completed one-minute candles.",
-                "Require a fresh two-sided FYERS WebSocket book on both contracts for entries and reversals.",
+                "Require a fresh two-sided broker WebSocket book on both contracts for entries and reversals.",
                 f"Evaluate closes from {SIGNALS_FROM:%H:%M:%S} IST. An equal close or a missing second resets confirmation.",
             ]},
             {"kind": "entry_long", "title": "Long entry", "conditions": [
@@ -207,7 +208,9 @@ class NiftyAutoOpeningEmaLeg(NiftyOpenReferenceFutures):
         self._entry_transition: tuple[int, int] | None = None
         self._pending_direction = 0
         self._dropped_second: datetime | None = None
-        self.side = self.ctx.symbol[-2:]
+        self.side = option_side(self.ctx.symbol)
+        if self.side is None:
+            raise ValueError("The selected contract is not a call or put")
         self.points = PremiumPoints(await self.ctx.opening_ema_fills(self._selection_day))
         self.basket = self.ctx.live_ema_basket(self._selection_day)
         self.basket.legs[self.side] = self

@@ -16,6 +16,7 @@ from app.strategies.builtin import nifty_opening_close_reversal_atm_options as o
 from app.strategies.builtin.nifty_opening_close_reversal_atm_options import (
     NiftyOpeningCloseReversalATMOptions,
 )
+from app.strategies.instruments import option_side
 from app.strategies.runner import StrategyContext, StrategyRunner
 from tests.conftest import ACCOUNT, AUTH, runtime
 
@@ -101,7 +102,7 @@ class OptionContext:
                            START.date() + timedelta(days=7), LOT),
         ]
 
-    async def fyers_position_quantity(self, symbol, product):
+    async def broker_position_quantity(self, symbol, product):
         assert symbol == self.held_symbol and product == Product.INTRADAY
         return self.position if self.reported_position is None else self.reported_position
 
@@ -202,7 +203,7 @@ class DirectContext(OptionContext):
     def _enter(self, side, quantity, symbol, product, limits):
         assert self.position == 0 and not self.order_pending
         assert symbol == self.symbol and quantity == self.quantity and product == Product.INTRADAY
-        assert (limits is not None) == symbol.endswith("CE")
+        assert (limits is not None) == (option_side(symbol) is not None)
         self.held_symbol = symbol
         self.position = quantity if side == "BUY" else -quantity
         self.orders.append((side, symbol, quantity))
@@ -216,7 +217,9 @@ class DirectContext(OptionContext):
             self.complete_close()
 
 
-@pytest.mark.parametrize(("symbol", "lot", "quantity"), [("NSE:RELIANCE-EQ", 1, 17), ("NSE:RELIANCE26DEC1400CE", 500, 500)])
+@pytest.mark.parametrize(("symbol", "lot", "quantity"), [("NSE:RELIANCE-EQ", 1, 17), ("NSE:RELIANCE26DEC1400CE", 500, 500),
+    ("NFO:NIFTY29DEC26C24000", 65, 65),
+])
 def test_opening_close_trades_the_selected_instrument_and_waits_until_flat(symbol, lot, quantity):
     async def scenario():
         ctx = DirectContext(symbol, lot, quantity)
@@ -484,8 +487,8 @@ def test_zero_fill_first_entry_waits_for_a_new_cross(first_outcome, terminal_on)
 def test_crossing_during_pending_entry_invalidates_the_working_entry(filled_units):
     async def scenario():
         ctx = OptionContext(defer_entry=True)
-        position_quantity = AsyncMock(wraps=ctx.fyers_position_quantity)
-        ctx.fyers_position_quantity = position_quantity
+        position_quantity = AsyncMock(wraps=ctx.broker_position_quantity)
+        ctx.broker_position_quantity = position_quantity
 
         async def request_entry_cancellation(reason):
             assert ctx.entry_order_pending
@@ -970,8 +973,8 @@ def exit_wall_clock(monkeypatch):
 def test_recent_fill_with_zero_fyers_position_can_reverse_after_confirmation(exit_wall_clock, retry_via_clock):
     async def scenario():
         ctx = OptionContext()
-        position_quantity = AsyncMock(wraps=ctx.fyers_position_quantity)
-        ctx.fyers_position_quantity = position_quantity
+        position_quantity = AsyncMock(wraps=ctx.broker_position_quantity)
+        ctx.broker_position_quantity = position_quantity
         strategy = NiftyOpeningCloseReversalATMOptions(NiftyOpeningCloseReversalATMOptions.Params(), ctx)
         await strategy.on_start()
         try:
@@ -1088,4 +1091,4 @@ def test_deployment_rejects_other_brokers_before_resync(client, monkeypatch):
         monkeypatch.setattr(service, "name", broker)
         blocked = client.post(start, headers=AUTH)
         assert blocked.status_code == 409, blocked.text
-        assert blocked.json()["detail"] == "This strategy requires a live FYERS account"
+        assert blocked.json()["detail"] == "This strategy requires a live FYERS or ARROW account"

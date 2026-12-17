@@ -3,11 +3,30 @@
 import re
 from datetime import date
 from heapq import nsmallest
+from typing import Literal
 
 from app.brokers.base import Instrument, OptionContract
 
-NIFTY_OPTION_SYMBOL = re.compile(r"^(?:NSE|NFO):NIFTY\d.*\d(?:CE|PE)$")
-OPTION_SYMBOL = re.compile(r"\d(CE|PE)$")
+# Arrow names NSE F&O as NFO:<root><DD><MON><YY><C|P><strike> or ...<YY>F.
+_ARROW_EXPIRY = r"\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}"
+_ARROW_OPTION_TAIL = rf"{_ARROW_EXPIRY}(?P<arrow_side>[CP])\d+(?:\.\d+)?"
+_ARROW_OPTION = rf"^(?:NFO|BFO|MCXFO):[A-Z0-9&_-]+?{_ARROW_OPTION_TAIL}$"
+NIFTY_OPTION_SYMBOL = re.compile(rf"^(?:(?:NSE|NFO):NIFTY\d.*\d(?:CE|PE)|NFO:NIFTY{_ARROW_OPTION_TAIL})$")
+OPTION_SYMBOL = re.compile(rf"\d(?:CE|PE)$|{_ARROW_OPTION}")
+ARROW_FUTURE = re.compile(rf"^(?:NFO|BFO|MCXFO):[A-Z0-9&_-]+?{_ARROW_EXPIRY}F$")
+
+
+def option_side(symbol: str) -> Literal["CE", "PE"] | None:
+    if match := OPTION_SYMBOL.search(symbol):
+        if side := match.group("arrow_side"):
+            return "CE" if side == "C" else "PE"
+    # Existing FYERS exercises and recovered symbols can expose only the side suffix.
+    if symbol.partition(":")[0] not in {"BSE", "BFO", "MCXFO"}:
+        if symbol.endswith("CE"):
+            return "CE"
+        if symbol.endswith("PE"):
+            return "PE"
+    return None
 
 
 def _normalise(value: str) -> str:

@@ -10,8 +10,8 @@ from zoneinfo import ZoneInfo
 
 from app.core.db import utcnow
 from app.orders.schemas import Product
-from app.strategies.base import MARKET_OPEN, OptionEntryLimits, Strategy, Tick
-from app.strategies.instruments import OPTION_SYMBOL
+from app.strategies.base import OPENING_EXECUTION_BROKERS, MARKET_OPEN, OptionEntryLimits, Strategy, Tick
+from app.strategies.instruments import ARROW_FUTURE, OPTION_SYMBOL
 
 IST = ZoneInfo("Asia/Kolkata")
 REFERENCE_TIME = time(9, 20)
@@ -66,7 +66,7 @@ class NiftyOpenReferenceFutures(Strategy):
     def uses_instrument_lot(cls, symbol: str) -> bool:
         exchange, _, code = symbol.rpartition(":")
         return exchange in ("", "NSE", "NFO") and bool(
-            FUTURE.fullmatch(code) or OPTION_SYMBOL.search(code)
+            FUTURE.fullmatch(code) or ARROW_FUTURE.fullmatch(symbol) or OPTION_SYMBOL.search(symbol)
         )
 
     @classmethod
@@ -100,7 +100,7 @@ class NiftyOpenReferenceFutures(Strategy):
                 raise ValueError("Configure a whole-lot quantity within the selected contract's order limits")
             self.ctx.log("Entry quantity is invalid for the selected contract", level=logging.WARNING)
         self._is_option = OPTION_SYMBOL.search(self.ctx.symbol) is not None
-        self._require_trade_epoch = self.ctx.broker_name == "fyers"
+        self._require_trade_epoch = self.ctx.broker_name in OPENING_EXECUTION_BROKERS
         if self._is_option and self._require_trade_epoch:
             self.best_option_quote_age_ms = MAX_OPTION_BOOK_AGE_MS
             self.low_latency_option_pricing = True
@@ -390,7 +390,7 @@ class NiftyPreopenOptionReference(NiftyOpenReferenceFutures):
     name = "nifty_preopen_option_reference"
     square_off_time = time(15, 29, 30)
     description = f"Trade this option's own 1-minute EMA({EMA_PERIOD}) after the 09:14 NIFTY strike selection."
-    required_execution_broker = "fyers"
+    required_execution_brokers = OPENING_EXECUTION_BROKERS
     allow_recovery_with_invalid_size = True
 
     async def on_start(self) -> None:
