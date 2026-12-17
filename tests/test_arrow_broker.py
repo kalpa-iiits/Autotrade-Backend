@@ -82,7 +82,8 @@ def test_standalone_arrow_login_and_orders(client, monkeypatch):
     monkeypatch.setattr(ArrowOrderSocket, "disconnect", lambda socket: None)
     assert sign_in(client).status_code == 303
     catalogue = client.get("/api/accounts/brokers").json()
-    assert set(catalogue["arrow"]["credentials"]) == set(CREDENTIALS)
+    assert set(catalogue["arrow"]["credentials"]) == set(CREDENTIALS) | {"arrow_password", "totp_secret"}
+    assert set(catalogue["arrow"]["optional_credentials"]) == {"arrow_password", "totp_secret"}
     response = client.post("/api/accounts", json={"broker": "arrow", "label": "Arrow", "credentials": CREDENTIALS})
     assert response.status_code == 201, response.text
     account_id = response.json()["id"]

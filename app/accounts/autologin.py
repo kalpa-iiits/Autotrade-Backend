@@ -1,5 +1,5 @@
-"""Broker auto-login: each morning, log every Fyers and Zerodha account that has its login
-details stored in without a browser, save the day's access token and reconnect the account.
+"""Broker auto-login: log in configured Fyers, Zerodha and Arrow accounts each morning,
+save the day's access token and reconnect the account.
 
 Fyers (user id, PIN, TOTP secret): the flow Fyers' own web login uses (vagator API): send login
 OTP -> verify the TOTP -> verify the PIN -> ask the token API for an auth code for our app ->
@@ -11,8 +11,8 @@ redirect URL with a request token (read from the redirect, never followed) -> ex
 an access token exactly like the browser callback does. The Kite app must have been authorized
 once by a browser login, and the Kite account must use TOTP (external 2FA).
 
-None of these endpoints are part of the brokers' documented APIs and they may change; when
-they fail, the manual broker login (/api/accounts/<id>/broker-login) still works.
+Arrow uses the Python SDK's documented password and TOTP login. Manual broker login
+(/api/accounts/<id>/broker-login) is available for every live broker.
 
 Runs at AUTOTRADE_FYERS_AUTO_LOGIN_TIME (IST; despite the name, for every broker), makes one
 more pass at AUTOTRADE_FYERS_AUTO_LOGIN_RETRY_TIME for accounts still not logged in, and runs
@@ -211,10 +211,80 @@ async def zerodha_login(creds: dict, http: httpx.AsyncClient | None = None) -> s
     return await asyncio.to_thread(_exchange_request_token, creds, request_token)
 
 
+# ---------- Arrow ----------
+
+def _arrow_login(creds: dict) -> str:
+    from pyarrow_client import ArrowClient
+    from pyarrow_client.exceptions import ArrowException
+
+    class LoginClient(ArrowClient):
+        def _request(self, *args, **kwargs):
+            # SDK auto_login logs request failures. Surface only the HTTP status so provider
+            # error bodies, session tokens, and other login material stay out of logs.
+            try:
+                return super()._request(*args, **kwargs)
+            except ArrowException as error:
+                raise ArrowException("Arrow authentication request failed", code=error.code) from None
+            except Exception:
+                raise ConnectionError("Arrow authentication endpoint unavailable") from None
+
+    client = LoginClient(app_id=creds["app_id"], pool_config={"max_retries": 0})
+    client.req_session.max_redirects = 0
+    try:
+        with client.req_session:
+            result = client.auto_login(
+                user_id=creds["arrow_user_id"], password=creds["arrow_password"],
+                app_secret=creds["app_secret"], totp_secret=creds["totp_secret"],
+            )
+            if str(result.get("userID") or "").upper() != creds["arrow_user_id"].upper():
+                raise AutoLoginRefused("Arrow returned a different user ID")
+            if token := client.get_token():
+                return token
+    except ArrowException as error:
+        if error.code in {400, 401, 403, 422}:
+            raise AutoLoginRefused("Arrow rejected the login. Check the password, TOTP key, and developer app.") from None
+        raise AutoLoginError("Arrow authentication endpoint unavailable") from None
+    except (KeyError, TypeError, ValueError):
+        raise AutoLoginRefused("Arrow returned an incomplete login response. Check your Arrow 2FA setup.") from None
+    raise AutoLoginError("Arrow did not return an access token")
+
+
+async def arrow_login(creds: dict) -> str:
+    return await asyncio.to_thread(_arrow_login, creds)
+
+
+async def arrow_token_valid(creds: dict, token: str) -> bool:
+    from pyarrow_client.exceptions import ArrowException
+
+    from app.brokers.arrow import check_identity, new_client
+    from app.brokers.base import MissingCredentials
+
+    def verify() -> bool:
+        client = new_client(creds["app_id"], token)
+        with client.req_session:
+            try:
+                check_identity(client, creds["arrow_user_id"])
+            except MissingCredentials:
+                return False
+            except ArrowException as error:
+                if error.code in {401, 403}:
+                    return False
+                raise AutoLoginError("Arrow could not verify the saved session") from None
+            except Exception:
+                raise AutoLoginError("Arrow could not verify the saved session") from None
+        return True
+
+    return await asyncio.to_thread(verify)
+
+
 # ---------- scheduling ----------
 
-BROKER_TITLES = {"fyers": "Fyers", "zerodha": "Zerodha"}
-DETAILS = {"fyers": "Fyers user id, PIN and TOTP secret", "zerodha": "Kite user id, password and TOTP secret"}
+BROKER_TITLES = {"fyers": "Fyers", "zerodha": "Zerodha", "arrow": "Arrow"}
+DETAILS = {
+    "fyers": "Fyers user id, PIN and TOTP secret",
+    "zerodha": "Kite user id, password and TOTP secret",
+    "arrow": "Arrow password and TOTP key",
+}
 
 
 class AutoLogin:
@@ -227,14 +297,29 @@ class AutoLogin:
         self.retry_delay = RETRY_DELAY
         self.last: dict[int, dict] = {}  # account id -> {"at", "ok", "error"} of the last attempt
         self._task: asyncio.Task | None = None
+        self._arrow_logins: set[int] = set()
 
     async def _token(self, broker: str, creds: dict) -> str:
         if broker == "fyers":
             return await fyers_login(creds, self.settings.fyers_redirect_uri)
+        if broker == "arrow":
+            return await arrow_login(creds)
         return await zerodha_login(creds)
 
     # One account, now (also used by POST /api/accounts/<id>/auto-login).
     async def login(self, account: BrokerAccount, attempts: int = ATTEMPTS) -> None:
+        if account.broker != "arrow":
+            await self._login(account, attempts)
+            return
+        if account.id in self._arrow_logins:
+            raise AutoLoginRefused("Arrow login is already running")
+        self._arrow_logins.add(account.id)
+        try:
+            await self._login(account, attempts)
+        finally:
+            self._arrow_logins.discard(account.id)
+
+    async def _login(self, account: BrokerAccount, attempts: int) -> None:
         title = BROKER_TITLES.get(account.broker, account.broker)
         if account.broker not in AUTO_LOGIN_FIELDS:
             raise AutoLoginRefused(f"{title} accounts have no auto-login")
@@ -257,8 +342,22 @@ class AutoLogin:
         if token is None:
             self.last[account.id] = {"at": datetime.now(IST).isoformat(), "ok": False, "error": str(error)}
             raise error if isinstance(error, AutoLoginError) else AutoLoginError(str(error))
-        await store.save_token(account.id, token)
-        await self.accounts.reconnect(account.id)
+        if account.broker == "arrow":
+            try:
+                await store.save_arrow_token(account, token)
+            except store.AccountError as e:
+                raise AutoLoginRefused(str(e)) from None
+            try:
+                runtime = await self.accounts.reconnect(account.id)
+            except Exception:
+                runtime = None
+            if runtime is None or not runtime.service.connected:
+                error = "Arrow login was saved, but the account could not connect"
+                self.last[account.id] = {"at": datetime.now(IST).isoformat(), "ok": False, "error": error}
+                raise AutoLoginError(error)
+        else:
+            await store.save_token(account.id, token)
+            await self.accounts.reconnect(account.id)
         self.last[account.id] = {"at": datetime.now(IST).isoformat(), "ok": True, "error": None}
         log.info("%s auto-login for account %s succeeded", title, account.id)
 
@@ -275,6 +374,14 @@ class AutoLogin:
                 token = store.token_of(account)
                 if token is None:
                     due.append(account)
+                elif account.broker == "arrow":
+                    if not await arrow_token_valid(creds, token):
+                        due.append(account)
+                    elif (runtime := self.accounts.get(account.id)) is not None and not runtime.service.connected:
+                        try:
+                            await self.accounts.reconnect(account.id)
+                        except Exception:
+                            raise AutoLoginError("Arrow could not reconnect with the saved session") from None
                 elif account.broker == "fyers":
                     try:
                         await validate_fyers_token(creds, token)
@@ -284,7 +391,7 @@ class AutoLogin:
                         await store.clear_token(account.id)
                         await self.accounts.disconnect(account.id, "Stored Fyers token was rejected")
                         due.append(account)
-            except VaultError as e:
+            except (AutoLoginError, VaultError) as e:
                 log.warning("Auto-login skipped for account %s: %s", account.id, e)
         results = await asyncio.gather(*(self.login(a, attempts=attempts) for a in due), return_exceptions=True)
         for account, result in zip(due, results):

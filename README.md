@@ -156,7 +156,10 @@ In **Accounts → Add account → Arrow**, enter the Arrow app ID, app secret, c
 Arrow user ID from your developer app. Register the redirect URL, private Postback URL, and
 backend's outbound static IP with Arrow. Each postback prompts AutoTrade to check the signed-in
 account's Arrow order book. **Save & log in to Arrow** completes browser login
-and stores the token encrypted. Sign in again on the next trading day.
+and stores the token encrypted. For morning auto-login, open the Arrow account's **Edit** form
+and save both your Arrow login password and base32 TOTP key. Arrow shares the existing morning
+schedule (08:45 IST, with a 09:10 retry by default). **Auto-login now** can verify your setup
+immediately.
 
 Select the Arrow account to see live bid and ask on Market and Orders. Watched NSE and BSE
 equity and derivatives use the Arrow HFT stream at a requested 50 ms interval. Orders go to

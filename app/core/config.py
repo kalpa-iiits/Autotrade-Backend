@@ -79,8 +79,8 @@ class Settings(BaseSettings):
     arrow_app_id: str = ""
     arrow_access_token: SecretStr = SecretStr("")
     # IST time (HH:MM) to log in, each day, every Fyers account that has its user id, PIN and
-    # TOTP secret stored, and every Zerodha account that has its user id, password and TOTP
-    # secret stored (app/accounts/autologin.py). Despite the name, it is for both brokers.
+    # TOTP secret stored, and every Zerodha or Arrow account with its login credentials stored.
+    # The legacy setting name applies to all three brokers (app/accounts/autologin.py).
     # Empty: no auto-login.
     fyers_auto_login_time: str = Field("08:45", pattern=r"^(([01]\d|2[0-3]):[0-5]\d)?$")
     # One more morning pass for accounts that still have no valid token. Empty disables it.
