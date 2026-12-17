@@ -58,6 +58,14 @@ def create_broker(
             access_token=access_token or "",
             product=options.get("product", "MIS"),
         )
+    if broker == "arrow":
+        from app.brokers.arrow import ArrowBroker
+
+        creds = credentials or {}
+        if not creds.get("app_id") or not creds.get("arrow_user_id"):
+            raise MissingCredentials("Add this account's Arrow developer app credentials")
+        return ArrowBroker(creds["app_id"], access_token or "", creds["arrow_user_id"],
+                           default_product=options.get("product", "INTRADAY"))
     raise ValueError(f"Unsupported broker: {broker!r}")
 
 

@@ -5,7 +5,7 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from app.accounts.models import BrokerAccount
 from app.accounts.specs import SPECS, masked_credentials
@@ -154,6 +154,20 @@ async def save_token(account_id: int, access_token: str) -> None:
         account = await s.get(BrokerAccount, account_id)
         account.access_token = vault().encrypt(access_token.encode(), _context(account_id, "access_token"))
         account.token_date = today_ist()
+
+
+async def save_arrow_token(account: BrokerAccount, access_token: str) -> None:
+    """Bind a verified Arrow token to the credentials that initiated the login."""
+    async with db.session() as s, s.begin():
+        changed = await s.execute(update(BrokerAccount).where(
+            BrokerAccount.id == account.id, BrokerAccount.broker == "arrow",
+            BrokerAccount.status == "active", BrokerAccount.credentials == account.credentials,
+        ).values(
+            access_token=vault().encrypt(access_token.encode(), _context(account.id, "access_token")),
+            token_date=today_ist(),
+        ))
+        if not changed.rowcount:
+            raise AccountError("Arrow account changed during login. Start again.")
 
 
 async def clear_token(account_id: int) -> None:

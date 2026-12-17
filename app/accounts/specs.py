@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.core.config import settings
 
-BrokerName = Literal["paper", "fyers", "zerodha"]
+BrokerName = Literal["paper", "fyers", "zerodha", "arrow"]
 # Optional credential fields (all or none) that let the server log an account in each morning
 # by itself (app.accounts.autologin) instead of the daily browser login.
 AUTO_LOGIN_FIELDS: dict[str, tuple[str, ...]] = {
@@ -86,6 +86,17 @@ class ZerodhaOptions(_Strict):
     product: Literal["MIS", "CNC", "NRML"] = "MIS"
 
 
+class ArrowCredentials(_Strict):
+    app_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
+    app_secret: str = Field(min_length=1, max_length=256)
+    checksum_id: str = Field(min_length=1, max_length=256)
+    arrow_user_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+
+
+class ArrowOptions(_Strict):
+    product: Literal["INTRADAY", "DELIVERY"] = "INTRADAY"
+
+
 class PaperOptions(_Strict):
     starting_cash: float = Field(default_factory=lambda: settings.paper_starting_cash, gt=0, le=1e12)
 
@@ -107,6 +118,7 @@ SPECS: dict[str, BrokerSpec] = {
                         optional=AUTO_LOGIN_FIELDS["fyers"]),
     "zerodha": BrokerSpec(ZerodhaCredentials, ZerodhaOptions, identifiers=("api_key", "user_id"), daily_login=True,
                           optional=AUTO_LOGIN_FIELDS["zerodha"]),
+    "arrow": BrokerSpec(ArrowCredentials, ArrowOptions, identifiers=("app_id", "arrow_user_id"), daily_login=True),
 }
 
 

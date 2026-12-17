@@ -1,0 +1,509 @@
+"""Standalone Arrow brokerage through the official Python SDK."""
+
+import asyncio
+import csv
+import io
+import logging
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from time import monotonic_ns
+from zoneinfo import ZoneInfo
+
+from pyarrow_client import (
+    ArrowClient, ConnectionConfig, Exchange, OrderStream, OrderType as ArrowOrderType,
+    ProductType, QuoteMode, Retention, TransactionType, Variety,
+)
+from pyarrow_client.exceptions import DataException, GeneralException
+
+from app.brokers.arrow_depth import ArrowDepthFeed, VerifiedArrowSocket
+from app.brokers.base import Broker, Candle, Depth, Instrument, MissingCredentials, OptionContract, OrderError, Resolution
+from app.core.ratelimit import RateLimiter
+from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Position, Product, Side, _now
+
+log = logging.getLogger(__name__)
+IST = ZoneInfo("Asia/Kolkata")
+SEGMENTS = {
+    "NSECM": (Exchange.NSE, 0),
+    "NSEFO": (Exchange.NFO, 1),
+    "BSECM": (Exchange.BSE, 2),
+    "BSEFO": (Exchange.BFO, 3),
+    "MCXFO": (Exchange.MCXFO, None),
+    "NSEIDX": (Exchange.INDEX, 1),
+    "BSEIDX": (Exchange.INDEX, 2),
+}
+ORDER_TYPES = {
+    OrderType.MARKET: ArrowOrderType.MARKET,
+    OrderType.LIMIT: ArrowOrderType.LIMIT,
+    OrderType.SL: ArrowOrderType.STOP_LOSS_LIMIT,
+    OrderType.SL_M: ArrowOrderType.STOP_LOSS_MARKET,
+}
+ORDER_TYPES_FROM_ARROW = {str(value): key for key, value in ORDER_TYPES.items()}
+PRODUCTS = {"I": Product.INTRADAY, "C": Product.DELIVERY, "M": Product.DELIVERY}
+STATUSES = {
+    "PENDING": OrderStatus.OPEN, "OPEN": OrderStatus.OPEN,
+    "TRIGGER_PENDING": OrderStatus.OPEN, "PARTIALLY_FILLED": OrderStatus.OPEN,
+    "COMPLETE": OrderStatus.FILLED, "FILLED": OrderStatus.FILLED,
+    "CANCELLED": OrderStatus.CANCELLED, "CANCELED": OrderStatus.CANCELLED,
+    "REJECTED": OrderStatus.REJECTED, "EXPIRED": OrderStatus.CANCELLED,
+}
+
+
+class ArrowOrderSocket(VerifiedArrowSocket, OrderStream):
+    pass
+
+
+@dataclass(frozen=True)
+class Contract:
+    instrument: Instrument
+    exchange: Exchange
+    segment: str
+    hft_segment: int | None
+    exchange_id: int
+    root: str
+    lot: int
+    tick: float
+    expiry: date | None
+    option_type: str
+    strike: float
+
+
+def parse_contracts(raw: bytes | str) -> dict[str, Contract]:
+    text = raw.decode("utf-8-sig") if isinstance(raw, bytes) else raw.lstrip("\ufeff")
+    result = {}
+    for row in csv.DictReader(io.StringIO(text)):
+        segment = row["ExchSeg"]
+        if segment not in SEGMENTS:
+            continue
+        exchange, hft_segment = SEGMENTS[segment]
+        native = row["TradingSymbol"] or row["Symbol"]
+        option_type = row["OptionType"]
+        kind = ("index" if exchange == Exchange.INDEX else "option" if option_type in {"CE", "PE"}
+                else "future" if row["Segment"] == "FO" else "stock")
+        if not native:
+            continue
+        # Keep the app's existing NIFTY spot symbol usable on Arrow accounts.
+        if segment == "NSEIDX" and native.upper() == "NIFTY 50":
+            symbol = "NSE:NIFTY50-INDEX"
+        elif kind == "index":
+            symbol = f"{row['Exchange']}:{native.upper().replace(' ', '')}-INDEX"
+        else:
+            symbol = f"{exchange}:{native}"
+        root = row["Underlying"] or ("NIFTY" if symbol == "NSE:NIFTY50-INDEX" else row["Symbol"])
+        try:
+            expiry = datetime.strptime(row["Expiry"], "%d-%b-%Y").date() if row["Expiry"] else None
+            name = f"{root} Futures {expiry:%d %b %Y}" if kind == "future" and expiry else row["FullName"] or native
+            result[symbol] = Contract(
+                Instrument(symbol, native, name, kind),
+                exchange, segment, hft_segment, int(row["ExchangeID"]), root,
+                int(row["LotSize"] or 0), float(row["TickSize"] or 0),
+                expiry,
+                option_type, float(row["StrikePrice"] or 0),
+            )
+        except (TypeError, ValueError):
+            continue
+    if not result:
+        raise OrderError("Arrow returned an empty instrument catalogue")
+    return result
+
+
+def new_client(app_id: str, token: str = "") -> ArrowClient:
+    client = ArrowClient(app_id=app_id, pool_config={"max_retries": 0})
+    if token:
+        client.set_token(token)
+    return client
+
+
+def check_identity(client: ArrowClient, user_id: str) -> None:
+    profile = client.get_user_details()
+    if str(profile.get("id") or profile.get("userID") or "").upper() != user_id.upper():
+        raise MissingCredentials("This Arrow login belongs to a different user ID")
+
+
+def timestamp(value) -> datetime | None:
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value, tz=IST)
+    if not value:
+        return None
+    dt = datetime.fromisoformat(value)
+    return dt if dt.tzinfo else dt.replace(tzinfo=IST)
+
+
+def parse_order(row: dict) -> Order:
+    status = STATUSES[str(row["orderStatus"]).upper().replace(" ", "_")]
+    kind = ORDER_TYPES_FROM_ARROW[row["order"]]
+    filled = int(row["cumulativeFillQty"])
+    price = float(row.get("price") or 0)
+    trigger = float(row.get("orderTriggerPrice") or 0)
+    stamp = timestamp(row.get("requestTime") or row.get("timeStamp") or row.get("orderTime"))
+    if filled and not float(row.get("averagePrice") or 0) > 0:
+        raise ValueError("Arrow reported a fill without an average price")
+    return Order(
+        id=str(row["id"]), client_order_id=row.get("remarks") or None,
+        symbol=f"{row['exchange']}:{row['symbol']}",
+        side={"B": Side.BUY, "S": Side.SELL}[row["transactionType"]], quantity=int(row["quantity"]),
+        status=status, order_type=kind, limit_price=(price or None) if kind in {OrderType.LIMIT, OrderType.SL} else None,
+        trigger_price=(trigger or None) if kind in {OrderType.SL, OrderType.SL_M} else None,
+        product=PRODUCTS[row["product"]], filled_quantity=filled,
+        filled_price=float(row["averagePrice"]) if filled else None, reason=row.get("rejectReason") or None,
+        created_at=stamp or _now(), broker_event_at=timestamp(row.get("exchangeUpdateTime")),
+        exchange_order_id=row.get("exchangeOrderID") or None,
+    )
+
+
+class ArrowBroker(Broker):
+    reports_position_products = True
+    client_order_id_length = 16
+    check_broker_order_tags = True
+
+    def __init__(self, app_id: str, token: str, user_id: str, *, default_product: str = "INTRADAY") -> None:
+        super().__init__()
+        if not token:
+            raise MissingCredentials("Log in to Arrow for this account")
+        self._client = new_client(app_id, token)
+        self._user_id = user_id
+        self._default_product = Product(default_product)
+        self._catalogue: dict[str, Contract] = {}
+        self._catalogue_session = None
+        self._catalogue_lock = asyncio.Lock()
+        self._market_limit = RateLimiter(8, rolling_limits=((1, 10, 0),))
+        self._history_limit = RateLimiter(4, rolling_limits=((1, 5, 0),))
+        self._order_limit = RateLimiter(10, rolling_limits=((1, 10, 0),))
+        self._symbols: set[str] = set()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._updates: asyncio.Queue[dict] = asyncio.Queue()
+        self._ticks: asyncio.Queue[tuple[str, float, int, int | None]] = asyncio.Queue(maxsize=2048)
+        self._dropped_ticks = 0
+        self._tasks: list[asyncio.Task] = []
+        self._order_connected = False
+        self._depth = ArrowDepthFeed(app_id, token, self._resolve, self._on_tick)
+        self._socket = ArrowOrderSocket(ConnectionConfig(appID=app_id, token=token))
+        self._socket.on_order_update = lambda row: self._schedule(self._updates.put_nowait, row)
+        self._socket.on_connect = lambda: self._schedule(self._order_connection, True)
+        self._socket.on_disconnect = lambda: self._schedule(self._order_connection, False)
+        self._socket.on_error = lambda _: self._schedule(self._order_connection, False)
+        self._ever_connected = False
+        self._resync_task: asyncio.Task | None = None
+        self._unknown_tags: set[str] = set()
+
+    def _schedule(self, callback, *args) -> None:
+        if self._loop is not None:
+            self._loop.call_soon_threadsafe(callback, *args)
+
+    async def _read(self, method, *args, **kwargs):
+        try:
+            return await asyncio.to_thread(method, *args, **kwargs)
+        except Exception:
+            raise OrderError("Arrow could not complete this lookup") from None
+
+    async def _write(self, method, **kwargs):
+        await self._order_limit.acquire()
+        try:
+            return await asyncio.to_thread(method, **kwargs)
+        except GeneralException as error:
+            if getattr(error, "code", 0) in {400, 401, 403, 404, 422, 429}:
+                if "unregistered ip" in error.message.lower():
+                    raise OrderError("Arrow requires the backend's outbound static IP on your developer app") from None
+                raise OrderError("Arrow refused the order request. Check its fields and your session.") from None
+            raise ConnectionError("Arrow order outcome is unknown. Check the order book before retrying.") from None
+        except Exception:
+            raise ConnectionError("Arrow order outcome is unknown. Check the order book before retrying.") from None
+
+    async def start(self) -> None:
+        try:
+            await asyncio.to_thread(check_identity, self._client, self._user_id)
+        except MissingCredentials:
+            self._client.req_session.close()
+            raise
+        except Exception:
+            self._client.req_session.close()
+            raise MissingCredentials("Arrow could not validate your session. Log in again.") from None
+        self._loop = asyncio.get_running_loop()
+        self._tasks = [asyncio.create_task(self._consume_orders()), asyncio.create_task(self._consume_ticks())]
+        self._socket.connect()
+
+    async def stop(self) -> None:
+        self._loop = None
+        self._symbols.clear()
+        await self._depth.stop()
+        await asyncio.to_thread(self._socket.disconnect)
+        # Apply received order updates before surrendering this account's ledger.
+        await self._drain_order_updates(timeout=5)
+        try:
+            await asyncio.wait_for(self._updates.join(), timeout=5)
+        except TimeoutError:
+            log.warning("Timed out draining Arrow order updates")
+        tasks = self._tasks + ([self._resync_task] if self._resync_task is not None else [])
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.to_thread(self._client.req_session.close)
+
+    def _order_connection(self, connected: bool) -> None:
+        if self._loop is None:
+            return
+        self._order_connected = connected
+        self.stream_error = None if connected else "Arrow order updates disconnected"
+        if connected:
+            if self._ever_connected and (self._resync_task is None or self._resync_task.done()):
+                self._resync_task = asyncio.create_task(self._emit_reconnect())
+            self._ever_connected = True
+
+    async def _consume_orders(self) -> None:
+        while True:
+            row = await self._updates.get()
+            try:
+                await self._record(parse_order(row))
+            except (KeyError, TypeError, ValueError):
+                log.warning("Arrow order update could not be interpreted; order book reconciliation required")
+            except Exception:
+                log.exception("Could not apply an Arrow order update")
+            finally:
+                self._updates.task_done()
+
+    def _on_tick(self, symbol: str, price: float, received: int, traded: int | None) -> None:
+        self._schedule(self._dispatch_tick, symbol, price, received, traded)
+
+    def _dispatch_tick(self, symbol: str, price: float, received: int, traded: int | None) -> None:
+        if self._loop is None or symbol not in self._symbols:
+            return
+        if self._ticks.full():
+            self._ticks.get_nowait()
+            self._ticks.task_done()
+            self._dropped_ticks += 1
+        self._ticks.put_nowait((symbol, price, received, traded))
+
+    async def _consume_ticks(self) -> None:
+        while True:
+            symbol, price, received, traded = await self._ticks.get()
+            try:
+                if symbol in self._symbols and monotonic_ns() - received <= 1_000_000_000:
+                    await self._emit_tick(symbol, price, received_ns=received, traded_epoch=traded)
+            except Exception:
+                log.exception("Could not dispatch Arrow tick")
+            finally:
+                self._ticks.task_done()
+
+    async def subscribe(self, symbols: list[str]) -> None:
+        self._symbols.update(symbols)
+        self._depth.watch(self._symbols)
+
+    async def unsubscribe(self, symbols: list[str]) -> None:
+        self._symbols.difference_update(symbols)
+        self._depth.watch(self._symbols)
+
+    def health(self) -> dict:
+        return super().health() | {"arrow_depth": self._depth.health(), "order_stream_connected": self._order_connected,
+                                   "dropped_ticks": self._dropped_ticks}
+
+    def _download_catalogue(self):
+        try:
+            return self._client.get_instruments()
+        except DataException as error:
+            if not error.message.startswith("Unknown Content-Type (text/"):
+                raise
+            # SDK 1.10.0 rejects CSV served with a text content type.
+            response = self._client.req_session.get(
+                "https://edge.arrow.trade/all", timeout=self._client.timeout, allow_redirects=False,
+                headers={"appID": self._client.app_id, "token": self._client.get_token()},
+            )
+            response.raise_for_status()
+            return response.content
+
+    async def _contracts(self) -> dict[str, Contract]:
+        session = (datetime.now(IST) - timedelta(hours=8)).date()
+        async with self._catalogue_lock:
+            if self._catalogue_session != session:
+                raw = await self._read(self._download_catalogue)
+                self._catalogue = await asyncio.to_thread(parse_contracts, raw)
+                self._catalogue_session = session
+            return self._catalogue
+
+    async def _resolve(self, symbols: set[str]) -> dict[str, tuple[int, int]]:
+        if not symbols:
+            return {}
+        contracts = await self._contracts()
+        return {
+            symbol: (contract.hft_segment, contract.exchange_id)
+            for symbol in symbols if (contract := contracts.get(symbol)) is not None
+            and contract.hft_segment is not None and contract.exchange_id > 0
+        }
+
+    async def _instrument(self, symbol: str) -> Contract:
+        contract = (await self._contracts()).get(symbol)
+        if contract is None:
+            raise OrderError(f"Unknown Arrow instrument {symbol}")
+        return contract
+
+    async def get_instruments(self, exchange: str = "NSE") -> list[Instrument]:
+        return [row.instrument for row in (await self._contracts()).values()
+                if (row.segment.startswith(exchange.upper()) or exchange == "NSE" and row.segment.startswith("BSE"))
+                and row.instrument.kind in {"stock", "index"}]
+
+    async def get_future_instruments(self) -> list[Instrument]:
+        return [row.instrument for row in (await self._contracts()).values() if row.instrument.kind == "future"]
+
+    async def get_option_catalogue(self) -> dict[str, list[OptionContract]]:
+        out: dict[str, list[OptionContract]] = {}
+        for row in (await self._contracts()).values():
+            if row.instrument.kind == "option" and row.expiry is not None:
+                out.setdefault(row.root, []).append(
+                    OptionContract(row.instrument.symbol, row.option_type, row.strike, row.expiry, row.lot))
+        return out
+
+    async def get_option_contracts(self, underlying: str) -> list[OptionContract]:
+        row = await self._instrument(underlying)
+        return (await self.get_option_catalogue()).get(row.root, [])
+
+    async def get_tick_size(self, symbol: str) -> float | None:
+        return (await self._instrument(symbol)).tick or None
+
+    async def get_lot_size(self, symbol: str) -> int | None:
+        return (await self._instrument(symbol)).lot or None
+
+    def stream_depth_snapshot(self, symbol: str, *, max_age: float | None = None) -> Depth | None:
+        return self._depth.snapshot(symbol, min(1.0, max_age) if max_age is not None else 1.0)
+
+    async def _quote(self, contract: Contract, mode: QuoteMode) -> dict:
+        await self._market_limit.acquire()
+        return await self._read(self._client.get_quote, mode, contract.instrument.ticker, contract.exchange)
+
+    async def get_depth(self, symbol: str, *, stream_max_age: float | None = None) -> Depth | None:
+        if depth := self.stream_depth_snapshot(symbol, max_age=stream_max_age):
+            return depth
+        quote = await self._quote(await self._instrument(symbol), QuoteMode.FULL)
+        bid = next((level for level in quote.get("bids", []) if float(level["price"]) > 0), {})
+        ask = next((level for level in quote.get("asks", []) if float(level["price"]) > 0), {})
+        if not bid and not ask:
+            return None
+        return Depth(float(bid.get("price", 0)) / 100, float(ask.get("price", 0)) / 100, source="rest",
+                     bid_quantity=bid.get("quantity"), ask_quantity=ask.get("quantity"))
+
+    async def _prices(self, symbols: list[str], *, key: str, mode: QuoteMode) -> dict[str, float]:
+        contracts = await self._contracts()
+        found = {}
+        for symbol in dict.fromkeys(symbols):
+            if contract := contracts.get(symbol):
+                quote = await self._quote(contract, mode)
+                if price := float(quote.get(key) or 0):
+                    found[symbol] = price / 100
+        return found
+
+    async def get_quotes(self, symbols: list[str]) -> dict[str, float]:
+        return await self._prices(symbols, key="ltp", mode=QuoteMode.LTP)
+
+    async def get_session_opens(self, symbols: list[str]) -> dict[str, float]:
+        return await self._prices(symbols, key="open", mode=QuoteMode.OHLCV)
+
+    async def get_history(self, symbol: str, resolution: Resolution, start: date, end: date) -> list[Candle]:
+        row = await self._instrument(symbol)
+        query = {"symbol": row.instrument.ticker if row.exchange == Exchange.INDEX else row.root}
+        if row.expiry is not None:
+            query = {"underlying": row.root, "expiry": row.expiry.strftime("%d-%b-%Y"),
+                     "option_type": row.option_type or "XX"}
+            if row.instrument.kind == "option":
+                query["strike"] = round(row.strike * 100)
+        await self._history_limit.acquire()
+        rows = await self._read(
+            self._client.historical_data, row.segment, "day" if resolution == "D" else "min",
+            f"{start}T00:00:00", f"{end}T23:59:59", **query,
+        )
+        candles = rows.get("candles", []) if isinstance(rows, dict) else rows
+        return sorted(
+            (Candle(timestamp(t), o / 100, h / 100, l / 100, c / 100, v)
+             for t, o, h, l, c, v, *_ in candles),
+            key=lambda candle: candle.start,
+        )
+
+    async def place_order(self, req: PlaceOrder) -> Order:
+        contract = await self._instrument(req.symbol)
+        if contract.exchange == Exchange.INDEX:
+            raise OrderError("Arrow indices cannot be traded")
+        if contract.lot < 1 or req.quantity % contract.lot:
+            raise OrderError(f"Arrow requires a quantity in multiples of {contract.lot} for {req.symbol}")
+        tag = req.client_order_id
+        if tag is not None and len(tag) > self.client_order_id_length:
+            raise OrderError("Arrow client order IDs can contain up to 16 letters or digits")
+        if tag and tag in self._unknown_tags:
+            raise ConnectionError("A previous Arrow submission with this ID is still unconfirmed")
+        product = req.product or self._default_product
+        arrow_product = (ProductType.MIS if product == Product.INTRADAY else
+                         ProductType.NRML if contract.expiry is not None else ProductType.CNC)
+        if tag:
+            self._unknown_tags.add(tag)
+        try:
+            order_id = await self._write(
+                self._client.place_order, exchange=contract.exchange, symbol=contract.instrument.ticker,
+                quantity=req.quantity, disclosed_quantity=0, product=arrow_product,
+                order_type=ORDER_TYPES[req.order_type], variety=Variety.REGULAR,
+                transaction_type=TransactionType.BUY if req.side == Side.BUY else TransactionType.SELL,
+                price=req.limit_price or 0, trigger_price=req.trigger_price, validity=Retention.DAY,
+                remarks=tag, mpp=req.order_type == OrderType.MARKET,
+            )
+        except OrderError:
+            self._unknown_tags.discard(tag)
+            raise
+        if not order_id:
+            raise ConnectionError("Arrow acknowledged the request without an order ID. Check the order book.")
+        self._unknown_tags.discard(tag)
+        return await self._record(Order(
+            id=str(order_id), client_order_id=tag, symbol=req.symbol, side=req.side, quantity=req.quantity,
+            order_type=req.order_type, product=product, limit_price=req.limit_price, trigger_price=req.trigger_price,
+            broker_response_at=_now(), broker_response_ns=monotonic_ns(),
+        ))
+
+    @staticmethod
+    def _validate_order_id(order_id: str) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", order_id):
+            raise OrderError("Invalid Arrow order ID")
+
+    async def _order_row(self, order_id: str) -> dict:
+        self._validate_order_id(order_id)
+        await self._order_limit.acquire()
+        rows = await self._read(self._client.get_order_details, order_id)
+        if not rows:
+            raise OrderError("Arrow order not found")
+        # Arrow returns the order's event history newest first.
+        return rows[0]
+
+    async def cancel_order(self, order_id: str) -> Order:
+        self._validate_order_id(order_id)
+        await self._write(self._client.cancel_order, order_id=order_id)
+        return await self._record(parse_order(await self._order_row(order_id)))
+
+    async def modify_order(self, order_id: str, limit_price: float) -> Order:
+        row = await self._order_row(order_id)
+        order = parse_order(row)
+        if order.order_type not in {OrderType.LIMIT, OrderType.SL} or order.status != OrderStatus.OPEN:
+            raise OrderError("Only an open Arrow limit or stop-limit order can be repriced")
+        await self._write(
+            self._client.modify_order, order_id=order_id, exchange=Exchange(row["exchange"]),
+            quantity=order.quantity, symbol=row["symbol"], price=limit_price,
+            disclosed_qty=int(row.get("disclosedQty") or 0), product=ProductType(row["product"]),
+            transaction_type=TransactionType(row["transactionType"]), order_type=ORDER_TYPES[order.order_type],
+            validity=Retention(row["validity"]), remarks=order.client_order_id, trigger_price=order.trigger_price,
+        )
+        return await self._record(parse_order(await self._order_row(order_id)))
+
+    async def get_orders(self) -> list[Order]:
+        await self._order_limit.acquire()
+        rows = await self._read(self._client.get_order_book)
+        try:
+            orders = [parse_order(row) for row in rows]
+        except (KeyError, TypeError, ValueError):
+            raise OrderError("Arrow sent an unrecognized order book response") from None
+        self._unknown_tags.difference_update(order.client_order_id for order in orders)
+        return orders
+
+    async def get_positions(self) -> list[Position]:
+        rows = await self._read(self._client.get_positions)
+        return [Position(symbol=f"{row['exchange']}:{row['symbol']}", quantity=int(row["qty"]),
+                         avg_price=float(row["avgPrice"] or 0), product=PRODUCTS[row["product"]])
+                for row in rows if int(row["qty"])]
+
+    async def get_funds(self) -> dict:
+        result = await self._read(self._client.get_user_limits)
+        margin = result.get("margin", {})
+        cash = margin.get("usableMargin")
+        return {"cash": float(cash) if cash not in (None, "") else None,
+                "limits": {key: float(value) for key, value in margin.items() if value not in (None, "")}}

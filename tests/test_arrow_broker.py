@@ -1,0 +1,129 @@
+import asyncio
+import hashlib
+from contextlib import nullcontext
+
+from app.accounts import registry, store
+from app.brokers import create_broker
+from app.brokers.arrow import ArrowBroker, ArrowOrderSocket, parse_contracts
+from app.core.config import settings
+from tests.conftest import run, runtime, sign_in
+
+CATALOGUE = """Exchange,Segment,ExchSeg,Token,FullName,Symbol,TradingSymbol,Series,ISIN,LotSize,TickSize,PricePrecision,OptionType,Underlying,UnderlyingToken,StrikePrice,Expiry,FreezeQty,Lower Band,Upper Band,SurCodes,Events,ExchangeID,Multiplier,SettlementType
+NSE,CM,NSECM,3045,STATE BANK OF INDIA,SBIN,SBIN-EQ,EQ,INE002,1,0.05,2,,,0,0.00,,100,0,0,,,3045,1,
+NSE,FO,NSEFO,48704,NIFTY,NIFTY,NIFTY29DEC26C24000,XX,,65,0.05,2,CE,NIFTY,26000,24000,29-Dec-2026,3510,0,0,,,48704,1,C
+NSE,INDEX,NSEIDX,26000,,Nifty 50,,,,,1,,,,,,,,,,,,26000,,
+BSE,CM,BSECM,1499112,STATE BANK OF INDIA,SBIN,SBIN,EQ:A,INE002,1,0.05,2,,,0,0.00,,100,0,0,,,500112,1,
+"""
+
+CREDENTIALS = {"app_id": "arrow-app", "app_secret": "local-test-secret",
+               "checksum_id": "local-checksum", "arrow_user_id": "TRADER1"}
+
+
+class FakeArrow:
+    def __init__(self):
+        self.req_session = nullcontext()
+        self.req_session.close = lambda: None
+        self.orders = []
+        self.calls = []
+        self.exchanges = 0
+        self.token = ""
+
+    def login_url(self):
+        return "https://app.arrow.trade/app/login?appID=arrow-app"
+
+    def login(self, request_token, *, app_secret):
+        assert (request_token, app_secret) == ("request-1", CREDENTIALS["app_secret"])
+        self.exchanges += 1
+        self.token = "arrow-access-token"
+        return {"userID": "TRADER1"}
+
+    def get_token(self):
+        return self.token
+
+    def get_user_details(self):
+        return {"id": "TRADER1"}
+
+    def get_instruments(self):
+        return CATALOGUE.encode()
+
+    def get_order_book(self):
+        return list(self.orders)
+
+    def place_order(self, **kwargs):
+        self.calls.append(kwargs)
+        self.orders.append({
+            "id": "20261217001", "symbol": kwargs["symbol"], "exchange": str(kwargs["exchange"]),
+            "orderStatus": "OPEN", "transactionType": "B", "order": str(kwargs["order_type"]),
+            "quantity": str(kwargs["quantity"]), "price": str(kwargs["price"]), "product": str(kwargs["product"]),
+            "cumulativeFillQty": "0", "averagePrice": "0", "remarks": kwargs["remarks"], "validity": "DAY",
+        })
+        return self.orders[-1]["id"]
+
+    def get_order_details(self, order_id):
+        assert order_id == self.orders[-1]["id"]
+        return [self.orders[-1], self.orders[-1] | {"orderStatus": "PENDING"}]
+
+    def cancel_order(self, order_id):
+        assert order_id == self.orders[-1]["id"]
+        self.orders[-1] |= {"orderStatus": "CANCELLED"}
+
+
+def test_standalone_arrow_login_and_orders(client, monkeypatch):
+    sdk = FakeArrow()
+    guarded = registry.create_broker
+    monkeypatch.setattr("app.brokers.arrow.new_client", lambda *args: sdk)
+    monkeypatch.setattr(registry, "create_broker", lambda settings_, broker, *args, **kwargs:
+                        (create_broker if broker == "arrow" else guarded)(settings_, broker, *args, **kwargs))
+    monkeypatch.setattr(ArrowOrderSocket, "connect", lambda socket: socket.on_connect())
+    monkeypatch.setattr(ArrowOrderSocket, "disconnect", lambda socket: None)
+    assert sign_in(client).status_code == 303
+    catalogue = client.get("/api/accounts/brokers").json()
+    assert set(catalogue["arrow"]["credentials"]) == set(CREDENTIALS)
+    response = client.post("/api/accounts", json={"broker": "arrow", "label": "Arrow", "credentials": CREDENTIALS})
+    assert response.status_code == 201, response.text
+    account_id = response.json()["id"]
+    endpoint = f"/api/accounts/{account_id}"
+    assert CREDENTIALS["app_secret"] not in response.text
+    assert client.get(endpoint + "/broker-login?redirect=false").json()["url"] == sdk.login_url()
+    callback = "/auth/arrow/callback"
+    assert client.get(callback, params={"request-token": "request-1", "checksum": "bad"}).status_code == 400
+    assert sdk.exchanges == 0
+    client.get(endpoint + "/broker-login?redirect=false")
+    proof = hashlib.sha256(b"local-checksum:arrow-app:request-1").hexdigest()
+    params = {"request-token": "request-1", "checksum": proof}
+    assert client.get(callback, params=params).status_code == 200
+    assert client.get(callback, params=params).status_code == 400
+    assert sdk.exchanges == 1
+    row = run(client, store.get_account, account_id)
+    assert sdk.token not in row.access_token
+    assert client.get(endpoint).json()["connection"]["broker"]["connected"]
+    assert isinstance(runtime(client, account_id).service.broker, ArrowBroker)
+
+    order = {"symbol": "NFO:NIFTY29DEC26C24000", "side": "BUY", "quantity": 65,
+             "order_type": "LIMIT", "limit_price": 100.25, "product": "DELIVERY"}
+    placed = client.post(endpoint + "/orders", json=order)
+    assert placed.status_code == 201, placed.text
+    placed = placed.json()
+    assert len(placed["client_order_id"]) == 16
+    assert sdk.calls[0]["price"] == 100.25
+    assert str(sdk.calls[0]["exchange"]) == "NFO"
+    assert str(sdk.calls[0]["product"]) == "M"
+    assert sdk.calls[0]["remarks"] == placed["client_order_id"]
+    duplicate = client.post(endpoint + "/orders", json=order | {"client_order_id": placed["client_order_id"]})
+    assert duplicate.json()["id"] == placed["id"]
+    assert len(sdk.calls) == 1
+    assert client.post(endpoint + "/orders", json=order | {"quantity": 1}).status_code == 422
+    cancelled = client.delete(endpoint + f"/orders/{placed['id']}")
+    assert cancelled.json()["status"] == "CANCELLED"
+
+
+def test_arrow_hft_resolves_its_own_exchange_ids(monkeypatch):
+    sdk = FakeArrow()
+    monkeypatch.setattr("app.brokers.arrow.new_client", lambda *args: sdk)
+    broker = ArrowBroker("app", "token", "TRADER1")
+    symbols = {"NSE:SBIN-EQ", "NFO:NIFTY29DEC26C24000", "NSE:NIFTY50-INDEX", "BSE:SBIN"}
+    assert asyncio.run(broker._resolve(symbols)) == {
+        "NSE:SBIN-EQ": (0, 3045), "NFO:NIFTY29DEC26C24000": (1, 48704),
+        "NSE:NIFTY50-INDEX": (1, 26000), "BSE:SBIN": (2, 500112),
+    }
+    assert parse_contracts(CATALOGUE)["NFO:NIFTY29DEC26C24000"].strike == 24_000

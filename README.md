@@ -150,7 +150,19 @@ page), up to `AUTOTRADE_MAX_ACCOUNTS_PER_USER` (10). Each has a label unique to 
   every route and socket. Each account has its own broker connection, rate limit, ledger,
   resync and WebSocket channels: one account's broker or ledger failing never affects another.
 
-### Arrow HFT best bid and offer
+### Standalone Arrow accounts
+
+In **Accounts → Add account → Arrow**, enter the Arrow app ID, app secret, checksum ID, and
+Arrow user ID from your developer app. Register the callback shown in the form and the
+backend's outbound static IP with Arrow. **Save & log in to Arrow** completes browser login
+and stores the token encrypted. Sign in again on the next trading day.
+
+Select the Arrow account to see live bid and ask on Market and Orders. Watched NSE and BSE
+equity and derivatives use the Arrow HFT stream at a requested 50 ms interval. Orders go to
+Arrow directly. Market-style orders use Arrow's price-band limit and may remain open. The
+order ticket defaults to a limit order.
+
+### Arrow HFT best bid and offer on FYERS
 
 One AutoTrade FYERS account can use Arrow's Python SDK for its watched NSE equities, futures,
 and options. The SDK requests HFT full depth at a 50 ms interval. AutoTrade uses the best bid,
