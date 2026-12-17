@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 from contextlib import nullcontext
+from datetime import datetime
 
 from app.accounts import registry, store
 from app.brokers import create_broker
@@ -56,6 +57,9 @@ class FakeArrow:
             "orderStatus": "OPEN", "transactionType": "B", "order": str(kwargs["order_type"]),
             "quantity": str(kwargs["quantity"]), "price": str(kwargs["price"]), "product": str(kwargs["product"]),
             "cumulativeFillQty": "0", "averagePrice": "0", "remarks": kwargs["remarks"], "validity": "DAY",
+            # The SDK turns exchangeUpdateTime into a datetime on REST reads and
+            # leaves it as a string on the order WebSocket.
+            "exchangeUpdateTime": datetime(2026, 12, 17, 10, 5, 30),
         })
         return self.orders[-1]["id"]
 
