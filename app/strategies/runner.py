@@ -5829,6 +5829,10 @@ class StrategyRunner:
                 "Strategy %s: could not unsubscribe replaced options %s",
                 inst.id, removed, exc_info=True,
             )
+            if not selected:
+                # An explicit release must remain retryable until the broker accepts it.
+                inst.preselected_option_symbols.update(removed)
+                return False
         return True
 
     async def _option_price(

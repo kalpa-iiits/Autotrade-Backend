@@ -1271,6 +1271,22 @@ def test_preselected_option_streams_are_rotated_and_kept_in_watcher(options, mon
     assert OPT not in runtime(quiet).service.watched_symbols()
 
 
+def test_option_stream_release_retries_after_a_broker_failure(options, monkeypatch):
+    quiet, inst = options()
+    runner = quiet.app.state.strategy_runner
+    running = runner.running[inst["id"]]
+    service = runtime(quiet).service
+    unsubscribe = AsyncMock(side_effect=[RuntimeError("temporary socket failure"), None])
+    monkeypatch.setattr(service.broker, "unsubscribe", unsubscribe)
+
+    assert run(quiet, runner.set_preselected_option_symbols, running, {OPT})
+    assert run(quiet, runner.set_preselected_option_symbols, running, set()) is False
+    assert OPT in service.watched_symbols()
+    assert run(quiet, runner.set_preselected_option_symbols, running, set())
+    assert OPT not in service.watched_symbols()
+    assert [call.args for call in unsubscribe.call_args_list] == [([OPT],), ([OPT],)]
+
+
 def test_option_entry_price_guard_clamps_order_and_chase(options):
     quiet, inst = options()
     # The book ask is 200 and the normal entry buffer would submit 201. The strategy-level

@@ -114,6 +114,7 @@ class Nifty0922AutoOptionBreakout(Nifty0922RangeBreakoutOptions):
                 "From 09:22 IST, pin one call and one put on the nearest listed expiry within seven days",
                 "Both strikes must be at least 200 points ITM, preferring strikes divisible by 100",
                 "Use NIFTY spot to measure moneyness when selecting the strikes",
+                "Release both option streams after 15:10 once the position and all pending orders are cleared",
             ]},
             *super()._entry_rules(p),
         ]
@@ -126,6 +127,7 @@ class Nifty0922AutoOptionBreakout(Nifty0922RangeBreakoutOptions):
         if not hasattr(self.ctx, "option_contracts"):
             raise ValueError("Select a NIFTY CE or PE to backtest its own premium chart")
         self._legs: dict[str, Nifty0922RangeBreakoutOptions] = {}
+        self._charts_subscribed = False
         self._selection_day: date | None = None
         self._lots: dict[str, int] = {}
         self._leg_checkpoints: dict[str, dict] = {}
@@ -139,7 +141,10 @@ class Nifty0922AutoOptionBreakout(Nifty0922RangeBreakoutOptions):
             self._lots = dict(saved["lots"])
             self._leg_checkpoints = dict(saved["charts"])
         owned = set(self.ctx.positions) | self.ctx.pending_order_symbols
-        if owned or self._selection_day == datetime.now(IST).date():
+        now = datetime.now(IST)
+        if owned or self.ctx.order_pending or (
+            self._selection_day == now.date() and now.time() < TRADING_CUTOFF
+        ):
             # An unexpected owned leg can still use the existing containment and reduce-only exits.
             self._lots.update({symbol: 0 for symbol in owned - self._lots.keys()})
             try:
@@ -148,9 +153,10 @@ class Nifty0922AutoOptionBreakout(Nifty0922RangeBreakoutOptions):
                 self.ctx.log(f"09:22 option subscriptions pending: {exc}")
 
     async def _start_charts(self) -> None:
-        if not await self.ctx.preselect_option_symbols(set(self._lots)):
-            if not (self.ctx.positions or self.ctx.order_pending):
-                raise OrderError("Could not subscribe to the 09:22 option charts")
+        if await self.ctx.preselect_option_symbols(set(self._lots)):
+            self._charts_subscribed = bool(self._lots)
+        elif not (self.ctx.positions or self.ctx.order_pending):
+            raise OrderError("Could not subscribe to the 09:22 option charts")
         for symbol, lot in self._lots.items():
             if symbol not in self._legs:
                 chart = Nifty0922RangeBreakoutOptions(
@@ -201,8 +207,13 @@ class Nifty0922AutoOptionBreakout(Nifty0922RangeBreakoutOptions):
         now = now.astimezone(IST)
         for chart in self._legs.values():
             await chart.on_clock(now)
+        if now.time() >= TRADING_CUTOFF:
+            if self._charts_subscribed and not (self.ctx.positions or self.ctx.order_pending):
+                if await self.ctx.preselect_option_symbols(set()):
+                    self._charts_subscribed = False
+            return
         if (
-            now.weekday() >= 5 or not self.reference_minute <= now.time() < TRADING_CUTOFF
+            now.weekday() >= 5 or now.time() < self.reference_minute
             or self.ctx.positions or self.ctx.order_pending
             or (self._retry_selection_at is not None and now < self._retry_selection_at)
         ):

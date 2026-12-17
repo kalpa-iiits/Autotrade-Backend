@@ -1647,7 +1647,7 @@ def test_0922_only_buys_the_selected_option_above_its_own_high(symbol):
     asyncio.run(scenario())
 
 
-def test_0922_auto_selects_both_charts_and_only_buys_one_premium_breakout():
+def test_0922_auto_selects_both_charts_and_releases_them_only_after_square_off(monkeypatch):
     expiry = DAY
     call = OptionContract("NSE:NIFTY2610224700CE", "CE", 24_700, expiry, 65)
     put = OptionContract("NSE:NIFTY2610225300PE", "PE", 25_300, expiry, 65)
@@ -1664,6 +1664,8 @@ def test_0922_auto_selects_both_charts_and_only_buys_one_premium_breakout():
             self.orders = []
             self.submitted_states = []
             self.subscriptions = set()
+            self.release_attempts = 0
+            self.defer_square_off = False
 
         async def quote(self, symbol):
             self.quotes.append(symbol)
@@ -1678,6 +1680,10 @@ def test_0922_auto_selects_both_charts_and_only_buys_one_premium_breakout():
             ]
 
         async def preselect_option_symbols(self, symbols):
+            if not symbols:
+                self.release_attempts += 1
+                if self.release_attempts == 1:
+                    return False
             self.subscriptions = symbols
             return True
 
@@ -1704,8 +1710,13 @@ def test_0922_auto_selects_both_charts_and_only_buys_one_premium_breakout():
             self.orders.append(("BUY", symbol, quantity))
 
         async def close_position(self, symbol, quantity, reason, *, product):
-            assert self.positions.pop(symbol) == quantity
+            assert self.positions[symbol] == quantity
             self.orders.append(("CLOSE", symbol, quantity))
+            if self.defer_square_off:
+                self.pending_order_symbols.add(symbol)
+                self.order_pending = True
+            else:
+                self.positions.pop(symbol)
 
     ctx = BrokerCtx()
     strategy = Nifty0922AutoOptionBreakout(Nifty0922AutoOptionBreakout.Params(), ctx)
@@ -1740,8 +1751,46 @@ def test_0922_auto_selects_both_charts_and_only_buys_one_premium_breakout():
         await strategy.on_tick(Tick(call.symbol, 112, minute.replace(second=6)))
         assert ctx.orders[-1] == ("BUY", call.symbol, 65)
         assert ctx.quotes == [ctx.symbol]
+        ctx.defer_square_off = True
         await strategy.on_clock(at("15:10"))
         assert ctx.orders[-1] == ("CLOSE", call.symbol, 65)
+        assert ctx.subscriptions == {call.symbol, put.symbol}
+        assert ctx.release_attempts == 0
+
+        ctx.pending_order_symbols.clear()
+        ctx.order_pending = False
+        await strategy.on_clock(at("15:10").replace(second=1))
+        assert ctx.positions == {call.symbol: 65} and ctx.release_attempts == 0
+
+        ctx.positions.clear()
+        ctx.pending_order_symbols.add(call.symbol)
+        ctx.order_pending = True
+        await strategy.on_clock(at("15:10").replace(second=2))
+        assert ctx.release_attempts == 0
+        ctx.pending_order_symbols.clear()  # An unresolved submission still blocks cleanup.
+        await strategy.on_clock(at("15:10").replace(second=3))
+        assert ctx.release_attempts == 0
+
+        ctx.order_pending = False
+        await strategy.on_clock(at("15:10").replace(second=4))
+        assert ctx.release_attempts == 1 and ctx.subscriptions == {call.symbol, put.symbol}
+        await strategy.on_clock(at("15:10").replace(second=5))
+        assert ctx.release_attempts == 2 and not ctx.subscriptions
+        await strategy.on_clock(at("15:10").replace(second=6))
+        assert ctx.release_attempts == 2
+        await strategy.on_stop()
+
+        class AfterCutoff(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return at("15:11").astimezone(tz)
+
+        monkeypatch.setattr(
+            "app.strategies.builtin.nifty_0922_auto_options.datetime", AfterCutoff,
+        )
+        strategy = Nifty0922AutoOptionBreakout(Nifty0922AutoOptionBreakout.Params(), ctx)
+        await strategy.on_start()
+        assert not ctx.subscriptions
         await strategy.on_stop()
 
     asyncio.run(scenario())
