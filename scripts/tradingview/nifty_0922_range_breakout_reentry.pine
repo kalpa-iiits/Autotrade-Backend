@@ -1,10 +1,10 @@
 //@version=6
-strategy("ORB 9:22",
+strategy("09:22 Option Premium Breakout · Buy Only",
      overlay = true, pyramiding = 0, initial_capital = 500000, currency = currency.INR,
      margin_long = 0, margin_short = 0, calc_on_every_tick = true,
      calc_on_order_fills = true, process_orders_on_close = false)
 
-// Apply to the standard NSE:NIFTY one-minute spot chart.
+// Apply to the selected NIFTY call or put on a standard one-minute chart.
 const string TZ = "Asia/Kolkata"
 const int REFERENCE_MINUTE = 9 * 60 + 22
 const int FIRST_ENTRY_MINUTE = REFERENCE_MINUTE + 1
@@ -16,16 +16,16 @@ const float LOCK_TRIGGER = 80.0
 const float LOCKED_POINTS = 50.0
 const float SECOND_LOCK_TRIGGER = 150.0
 const float SECOND_LOCKED_POINTS = 100.0
-int units = input.int(65, "Simulated spot units", minval = 1, display = display.none)
+int units = input.int(65, "Simulated option units", minval = 1, display = display.none)
 
-if not (chart.is_standard and timeframe.isminutes and timeframe.multiplier == 1)
-    runtime.error("Use a standard one-minute NIFTY 50 spot chart.")
+if not (chart.is_standard and syminfo.type == "option" and timeframe.isminutes and timeframe.multiplier == 1)
+    runtime.error("Use a standard one-minute NIFTY option chart.")
 
 int minuteIST = hour(time, TZ) * 60 + minute(time, TZ)
 int dayIST = year(time, TZ) * 10000 + month(time, TZ) * 100 + dayofmonth(time, TZ)
 int cutoff = timestamp(TZ, year(time, TZ), month(time, TZ), dayofmonth(time, TZ), 15, 10)
 bool entryWindow = minuteIST >= FIRST_ENTRY_MINUTE and minuteIST <= LAST_ENTRY_MINUTE
-int direction = strategy.position_size > 0 ? 1 : strategy.position_size < 0 ? -1 : 0
+int direction = strategy.position_size > 0 ? 1 : 0
 
 varip int sessionDay = na
 varip float rangeHigh = na
@@ -33,8 +33,8 @@ varip float rangeLow = na
 varip int previousDirection = 0
 varip int previousClosedTrades = 0
 varip int entryBar = na
-varip float pendingSpot = na
-varip float entrySpot = na
+varip float pendingPremium = na
+varip float entryPremium = na
 varip float stopOffset = -INITIAL_STOP
 varip bool awaitingInside = false
 
@@ -49,7 +49,7 @@ if newSession
     sessionDay := dayIST
     rangeHigh := na
     rangeLow := na
-    pendingSpot := na
+    pendingPremium := na
     awaitingInside := false
     strategy.cancel_all()
 
@@ -63,9 +63,9 @@ if tradeClosed
 
 // Historical fill callbacks can see a future close. Use the actual exit fill
 // on those callbacks and the close on a regular historical calculation.
-float observedSpot = barstate.isrealtime or closeExecution ? close :
+float observedPremium = barstate.isrealtime or closeExecution ? close :
      tradeClosed ? strategy.closedtrades.exit_price(strategy.closedtrades - 1) : na
-if direction == 0 and awaitingInside and rangeReady and observedSpot > rangeLow and observedSpot < rangeHigh
+if direction == 0 and awaitingInside and rangeReady and observedPremium > rangeLow and observedPremium < rangeHigh
     awaitingInside := false
 
 bool squareOff = minuteIST >= CUTOFF_MINUTE or (minuteIST == LAST_ENTRY_MINUTE and
@@ -76,71 +76,60 @@ bool historyEntryWindow = rangeReady and ((minuteIST == REFERENCE_MINUTE and clo
 bool overnight = newSession and direction != 0
 if squareOff or overnight
     strategy.cancel_all()
-    pendingSpot := na
+    pendingPremium := na
     if direction != 0
         strategy.close_all(immediately = true)
 else if direction == 0
     entryBar := na
-    entrySpot := na
+    entryPremium := na
     stopOffset := -INITIAL_STOP
 
     if barstate.isrealtime
         strategy.cancel("History long")
-        strategy.cancel("History short")
         if not entryWindow
             strategy.cancel("Live long")
-            strategy.cancel("Live short")
-            pendingSpot := na
-        else if rangeReady and not awaitingInside and na(pendingSpot) and not (minuteIST == LAST_ENTRY_MINUTE and closeExecution)
+            pendingPremium := na
+        else if rangeReady and not awaitingInside and na(pendingPremium) and not (minuteIST == LAST_ENTRY_MINUTE and closeExecution)
             // Live ticks can return inside and then break out in the same minute.
             if close > rangeHigh
-                pendingSpot := close
+                pendingPremium := close
                 strategy.entry("Live long", strategy.long, qty = units)
-            else if close < rangeLow
-                pendingSpot := close
-                strategy.entry("Live short", strategy.short, qty = units)
     else if historyEntryWindow and not awaitingInside
-        // Historical stop entries let the emulator choose the side on its next fillable tick.
+        // The emulator can fill a historical buy stop on the next eligible tick.
         float buyLevel = math.round_to_mintick(rangeHigh + syminfo.mintick)
-        float sellLevel = math.round_to_mintick(rangeLow - syminfo.mintick)
-        strategy.entry("History long", strategy.long, qty = units, stop = buyLevel,
-             oca_name = "Range entry", oca_type = strategy.oca.cancel)
-        strategy.entry("History short", strategy.short, qty = units, stop = sellLevel,
-             oca_name = "Range entry", oca_type = strategy.oca.cancel)
+        strategy.entry("History long", strategy.long, qty = units, stop = buyLevel)
     else
         strategy.cancel("History long")
-        strategy.cancel("History short")
 else
     strategy.cancel("History long")
-    strategy.cancel("History short")
     string entryId = strategy.opentrades.entry_id(0)
-    if positionChanged or na(entrySpot)
+    if positionChanged or na(entryPremium)
         entryBar := bar_index
-        entrySpot := na(pendingSpot) ? strategy.position_avg_price : pendingSpot
-        pendingSpot := na
+        entryPremium := na(pendingPremium) ? strategy.position_avg_price : pendingPremium
+        pendingPremium := na
         stopOffset := -INITIAL_STOP
 
-    // Live close is the current spot tick. Historical fill callbacks can see the
+    // Live close is the current premium tick. Historical fill callbacks can see the
     // completed OHLC bar, so only inspect historical prices on their regular close.
     // On the entry bar, the close avoids counting an extreme before the trade.
     if stopOffset < SECOND_LOCKED_POINTS and (barstate.isrealtime or closeExecution)
         float favorablePrice = barstate.isrealtime or entryBar == bar_index
-             ? close : direction > 0 ? high : low
-        float favorableMove = direction * (favorablePrice - entrySpot)
+             ? close : high
+        float favorableMove = direction * (favorablePrice - entryPremium)
         if favorableMove >= SECOND_LOCK_TRIGGER
             stopOffset := SECOND_LOCKED_POINTS
         else if favorableMove >= LOCK_TRIGGER
             stopOffset := LOCKED_POINTS
 
-    float stop = math.round_to_mintick(entrySpot + direction * stopOffset)
-    float target = math.round_to_mintick(entrySpot + direction * TARGET)
-    strategy.exit("Spot protection", from_entry = entryId, stop = stop, limit = target)
+    float stop = math.round_to_mintick(entryPremium + direction * stopOffset)
+    float target = math.round_to_mintick(entryPremium + direction * TARGET)
+    strategy.exit("Premium protection", from_entry = entryId, stop = stop, limit = target)
 
-float plottedStop = direction == 0 or na(entrySpot) ? na :
-     math.round_to_mintick(entrySpot + direction * stopOffset)
-float plottedTarget = direction == 0 or na(entrySpot) ? na :
-     math.round_to_mintick(entrySpot + direction * TARGET)
+float plottedStop = direction == 0 or na(entryPremium) ? na :
+     math.round_to_mintick(entryPremium + direction * stopOffset)
+float plottedTarget = direction == 0 or na(entryPremium) ? na :
+     math.round_to_mintick(entryPremium + direction * TARGET)
 plot(rangeHigh, "09:22 high", color = color.teal, style = plot.style_linebr, display = display.pane)
 plot(rangeLow, "09:22 low", color = color.orange, style = plot.style_linebr, display = display.pane)
-plot(plottedStop, "Spot stop", color = color.red, style = plot.style_linebr, display = display.pane)
-plot(plottedTarget, "Spot target", color = color.green, style = plot.style_linebr, display = display.pane)
+plot(plottedStop, "Premium stop", color = color.red, style = plot.style_linebr, display = display.pane)
+plot(plottedTarget, "Premium target", color = color.green, style = plot.style_linebr, display = display.pane)

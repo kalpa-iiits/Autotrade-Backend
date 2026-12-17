@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -359,8 +360,7 @@ def test_opening_close_tester_replays_the_selected_chart(deploy, monkeypatch, sy
 
 
 def test_breakout_options_reports_premium_fills_through_the_tester(deploy, monkeypatch):
-    keys = {"nifty-second-candle-breakout-options", "nifty-0922-range-breakout-options"}
-    deployments = [dep for dep in DEPLOYMENTS if dep.key in keys]
+    deployments = [dep for dep in DEPLOYMENTS if dep.key == "nifty-second-candle-breakout-options"]
     client = deploy(*deployments)
     broker = client.app.state.accounts.get(ACCOUNT).service.broker
     symbol = deployments[0].symbol
@@ -430,6 +430,49 @@ def test_breakout_options_reports_premium_fills_through_the_tester(deploy, monke
     response = client.get(url, params={**query, "option_lots": 1}, headers=AUTH)
     assert response.status_code == 422
     assert "Missing premium candle for NFO:PUT at 2026-10-26 15:09 IST" in response.json()["detail"]
+
+
+def test_0922_tester_replays_only_the_selected_options_premium(deploy, monkeypatch):
+    dep = next(dep for dep in DEPLOYMENTS if dep.key == "nifty-0922-range-breakout-options")
+    symbol = "NFO:NIFTY26OCT26000PE"
+    client = deploy(replace(dep, symbol=symbol))
+    broker = client.app.state.accounts.get(ACCOUNT).service.broker
+    day = date(2026, 10, 26)
+
+    async def history(instrument, resolution, start, end):
+        assert instrument == symbol
+        if resolution == "D":
+            return []
+        return [
+            Candle(datetime.combine(day, time(9, minute), IST), opened, high, low, closed)
+            for minute, opened, high, low, closed in (
+                (22, 100, 105, 95, 100),
+                (23, 94, 99, 90, 96),
+                (24, 100, 110, 99, 109),
+                (25, 109, 114, 99, 102),
+            )
+        ]
+
+    async def contracts(*args):
+        pytest.fail("A selected-option replay must not request an option chain")
+
+    monkeypatch.setattr(broker, "get_history", history)
+    monkeypatch.setattr(broker, "get_option_contracts", contracts)
+    response = client.get(f"/api/strategies/catalog/{dep.key}/performance", params={
+        "account_id": ACCOUNT, "symbol": symbol, "timeframe": "1m", "start": day, "end": day,
+    }, headers=AUTH)
+
+    assert response.is_success, response.text
+    report = response.json()
+    assert report["symbol"] == symbol
+    assert [(trade["direction"], trade["exit_reason"]) for trade in report["trades"]] == [
+        ("LONG", "initial SL"),
+    ]
+    rejected = client.get(f"/api/strategies/catalog/{dep.key}/performance", params={
+        "account_id": ACCOUNT, "symbol": "NSE:NIFTY50-INDEX", "timeframe": "1m", "start": day, "end": day,
+    }, headers=AUTH)
+    assert rejected.status_code == 422
+    assert "Select a NIFTY CE or PE" in rejected.json()["detail"]
 
 
 @pytest.mark.parametrize("symbol", [

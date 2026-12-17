@@ -29,7 +29,7 @@ from app.strategies.backtest import DEFAULT_CAPITAL, DEFAULT_SIZE_PCT, DEPLOYMEN
 from app.strategies.base import OPENING_EXECUTION_BROKERS
 from app.strategies.builtin.nifty_opening_ema_auto import BREAKOUT_FROM, BREAKOUT_REFERENCE, BREAKOUT_STOP_POINTS
 from app.strategies.deployment import Deployment
-from app.strategies.instruments import search_future_instruments, search_instruments, search_option_instruments
+from app.strategies.instruments import option_side, search_future_instruments, search_instruments, search_option_instruments
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.strategies.opening_ema_basket import ARM_AT, EXIT_AT, TRADE_TARGET
 from app.strategies.opening_option_pairs import (
@@ -425,6 +425,10 @@ async def _backtest(request: Request, user: User, key: str, account_id: int, sym
         symbol = dep.strategy.backtest_symbol
         if symbol == "NSE:NIFTY50-INDEX" and account.broker == "zerodha":
             symbol = "NSE:NIFTY 50"
+    try:
+        dep.strategy.check_symbol(symbol.strip())
+    except ValueError as e:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
     if size_mode == "fixed" and not quantity:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "A fixed order size needs a quantity")
     fixed = quantity if size_mode == "fixed" else None if size_mode == "pct" else DEPLOYMENT_SIZE
@@ -674,11 +678,12 @@ async def second_candle_bbo(
     legs: dict[str, dict | None] = {"CE": None, "PE": None}
     if live is not None:
         selected = getattr(getattr(strategy, "ctx", None), "selected_entry_symbols", None)
-        symbols = live.preselected_option_symbols
+        symbols = ({live.symbol} if row.deployment_key == "nifty-0922-range-breakout-options"
+                   else live.preselected_option_symbols)
         if selected is not None:
             symbols = symbols & selected
         for symbol in sorted(symbols):
-            kind = symbol[-2:]
+            kind = option_side(symbol)
             if kind not in legs:
                 continue
             depth = await broker.get_stream_depth(symbol) if broker is not None else None
@@ -705,7 +710,7 @@ async def second_candle_bbo(
         "reference_high": reference_high,
         "reference_low": reference_low,
         "long_armed": entry_armed if strategy is not None else None,
-        "short_armed": entry_armed if strategy is not None else None,
+        "short_armed": entry_armed and getattr(strategy, "allow_short_entries", True) if strategy is not None else None,
         "last_price": live.last_price if live is not None else None,
         "position": live.position if live is not None else None,
         "order_pending": bool(live.pending_order_ids or live.unknown_submission_ids) if live is not None else None,

@@ -449,6 +449,8 @@ class NiftySecondCandleBreakoutOptions(Strategy):
     legacy_checkpoint_versions = (PREVIOUS_CHECKPOINT_VERSION,)
     second_lock_trigger = SECOND_LOCK_TRIGGER
     second_lock_points = SECOND_LOCK_POINTS
+    allow_short_entries = True
+    signal_price = "spot"
     name = "nifty_second_candle_breakout_options"
     reference_minute = time(9, 16)
     entries_from = time(9, 17)
@@ -501,7 +503,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
     def rules(cls, p: "NiftySecondCandleBreakoutOptions.SpotParams") -> list[dict]:
         return [
             {"kind": "filter", "title": "Freeze the reference candle", "conditions": [
-                f"Use the completed {cls.reference_minute:%H:%M} IST one-minute NIFTY spot candle",
+                f"Use the completed {cls.reference_minute:%H:%M} IST one-minute NIFTY {cls.signal_price} candle",
                 "A missing, duplicate, or invalid reference candle disables that session",
                 "Freeze its high and low for the whole session",
                 f"Entries are allowed from {cls.entries_from:%H:%M} through 15:09; only one breakout leg may be open",
@@ -509,15 +511,15 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             *cls._entry_rules(p),
             {"kind": "risk", "title": "Live in-memory stop and profit locks", "conditions": [
                 f"Initial NIFTY stop is {p.stop_points:g} points from the logical breakout entry",
-                f"After {STOP_LOCK_TRIGGER} favorable NIFTY points from entry, "
+                f"After {STOP_LOCK_TRIGGER} favorable NIFTY {cls.signal_price} points from entry, "
                 f"move the stop to lock {STOP_LOCK_POINTS} points",
-                f"After {cls.second_lock_trigger} favorable NIFTY points from entry, "
+                f"After {cls.second_lock_trigger} favorable NIFTY {cls.signal_price} points from entry, "
                 f"move the stop to lock {cls.second_lock_points} points",
                 "The stop stays at the final lock for the remainder of the trade",
                 "The stop only tightens; each ratchet is checkpointed and sends no "
                 "broker order",
                 f"NIFTY target is {p.target_points:g} points from the logical breakout entry",
-                "Evaluate the stop, profit locks, and target on live NIFTY spot ticks",
+                f"Evaluate the stop, profit locks, and target on live NIFTY {cls.signal_price} ticks",
                 "CloudTrader sends only the eventual option exit; no broker bracket/GTT/OCO",
                 "No partial exit, daily P&L cap, or strategy trade-count cap",
             ]},
@@ -530,7 +532,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 "If that post-open stop is unreachable but TP is reachable, exit at TP before "
                 "traversing the remaining OHLC path",
                 "A profit-lock stop can activate and exit within the current minute",
-                "After an exit, wait for a spot price strictly inside the range before re-entering on a fresh breakout",
+                f"After an exit, wait for a {cls.signal_price} price strictly inside the range before re-entering on a fresh breakout",
                 "The return inside and fresh breakout may occur in the exit minute",
                 "At 15:10 IST, stop entering, cancel pending entries, and close the open breakout leg",
                 "Strategy Tester uses the 15:09 candle close for the 15:10 exit",
@@ -660,10 +662,10 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         )
 
     async def _contain_pending_entry(self, reason: str) -> None:
-        held = self.ctx._refresh_held() if isinstance(self.ctx, HalfDeltaOptionLegs) else None
+        held = self.ctx._refresh_held() if isinstance(self.ctx, HalfDeltaOptionLegs) else self._recovery_symbol()
         now = datetime.now(IST)
         if held and option_side(held) is not None:
-            self._direction = self.ctx.signal_direction(held)
+            self._direction = self._recovery_direction(held)
             self._entry_pending_direction = self._direction
         self._entry_minute = self._entry_minute or _minute_start(now)
         self._cancel_only = True
@@ -674,13 +676,13 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         await self._request_exit(now, self._exit_reason)
 
     async def _contain_uncheckpointed_position(self, reason: str) -> None:
-        held = self.ctx._refresh_held() if isinstance(self.ctx, HalfDeltaOptionLegs) else None
+        held = self.ctx._refresh_held() if isinstance(self.ctx, HalfDeltaOptionLegs) else self._recovery_symbol()
         if not held or option_side(held) is None:
             raise RuntimeError(
                 "broker option position exists but its contract symbol cannot be recovered safely"
             )
         now = datetime.now(IST)
-        self._direction = self.ctx.signal_direction(held)
+        self._direction = self._recovery_direction(held)
         filled_at = getattr(self.ctx, "entry_fill_at", None) or now
         self._entry_minute = self._entry_minute or _minute_start(filled_at)
         self._entry_filled_minute = self._entry_filled_minute or _minute_start(filled_at)
@@ -727,13 +729,19 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             "exit_sent_at": self._exit_sent_at.isoformat() if self._exit_sent_at else None,
             "exit_reason": self._exit_reason,
             "cancel_only": self._cancel_only,
-            "held_symbol": getattr(self.ctx, "held", None),
+            "held_symbol": self._recovery_symbol(),
         }
+
+    def _recovery_symbol(self) -> str | None:
+        return getattr(self.ctx, "held", None)
+
+    def _recovery_direction(self, symbol: str) -> int:
+        return self.ctx.signal_direction(symbol)
 
     def submission_recovery_state(self) -> dict | None:
         """Immutable pre-send state used to recover protection for this exact entry."""
         risk = (self.entry_price, self.stop, self.target, self.best_price)
-        held = getattr(self.ctx, "held", None)
+        held = self._recovery_symbol()
         if (
             self._direction not in (-1, 1)
             or self._entry_pending_direction != self._direction
@@ -747,7 +755,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             or self._cancel_only
             or not isinstance(held, str)
             or option_side(held) is None
-            or self.ctx.signal_direction(held) != self._direction
+            or self._recovery_direction(held) != self._direction
         ):
             raise RuntimeError("entry risk state is incomplete; refusing broker submission")
         return self._checkpoint()
@@ -835,14 +843,8 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 if trail_active != should_be_active:
                     return False
                 stored_stop = expected_stop
-                original_second_stop = entry_price + direction * SECOND_LOCK_POINTS
-                if version in self.legacy_checkpoint_versions and favorable >= STOP_LOCK_TRIGGER:
+                if version == PREVIOUS_CHECKPOINT_VERSION and favorable >= SECOND_LOCK_TRIGGER:
                     stored_stop = entry_price + direction * STOP_LOCK_POINTS
-                    if version == ORIGINAL_SECOND_LOCK_CHECKPOINT_VERSION and favorable >= SECOND_LOCK_TRIGGER:
-                        stored_stop = original_second_stop
-                elif favorable >= SECOND_LOCK_TRIGGER and abs(stop - original_second_stop) <= 1e-8:
-                    # An existing +120 lock stays in effect after upgrading and on later restarts.
-                    stored_stop = original_second_stop
                 expected_target = entry_price + direction * self.params.target_points
                 if abs(stop - stored_stop) > 1e-8 or abs(target - expected_target) > 1e-8:
                     return False
@@ -1285,7 +1287,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         missing = next((start for start in starts if start not in by_start), None)
         if missing is not None:
             self._history_retry_at = now + HISTORY_RETRY
-            self.ctx.log(f"completed NIFTY minute {missing:%H:%M} not published yet; retrying")
+            self.ctx.log(f"completed {self._tick_source} minute {missing:%H:%M} not published yet; retrying")
             return False
 
         for start in starts:
@@ -1302,7 +1304,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 # A re-entry can occur after either extreme. OHLC alone cannot safely
                 # reconstruct any unobserved part of this entry minute after a restart.
                 await self._request_exit(
-                    now, f"cannot recover intraminute entry from completed {start:%H:%M} NIFTY minute",
+                    now, f"cannot recover intraminute entry from completed {start:%H:%M} {self._tick_source} minute",
                     event_minute=start,
                 )
             elif logical_trade and start == self._entry_minute:
@@ -1323,7 +1325,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             if outcome is not None:
                 await self._request_exit(
                     now,
-                    f"{outcome.reason} {outcome.price:.2f} detected from completed {start:%H:%M} NIFTY minute",
+                    f"{outcome.reason} {outcome.price:.2f} detected from completed {start:%H:%M} {self._tick_source} minute",
                     event_minute=start,
                 )
             self._last_completed_minute = start
@@ -1366,13 +1368,10 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         self._entry_on_tick = True
         self._entry_pending_direction = direction
         reason = (
-            f"{'long' if direction > 0 else 'short'} outside range; spot tick entry "
+            f"{'long' if direction > 0 else 'short'} outside range; {self.signal_price} tick entry "
             f"{price:.2f}; in-memory stop {self.stop:.2f}; safety target {self.target:.2f}"
         )
-        if direction > 0:
-            await self.ctx.buy(reason=reason, product=Product.INTRADAY)
-        else:
-            await self.ctx.sell(reason=reason, product=Product.INTRADAY)
+        await self._submit_entry(direction, reason, now)
         if self.ctx.position or getattr(self.ctx, "order_pending", False):
             self._live_risk_minutes.add(minute)
         # Submit first. The runner separately persists the immutable order snapshot.
@@ -1380,9 +1379,22 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         await asyncio.sleep(0)
         await self._reconcile_transitions(now)
 
-    @staticmethod
-    def _outside_side(price: float, high: float, low: float) -> int:
-        return int(price > high) - int(price < low)
+    async def _submit_entry(self, direction: int, reason: str, now: datetime) -> None:
+        if direction > 0:
+            await self.ctx.buy(reason=reason, product=Product.INTRADAY)
+        else:
+            await self.ctx.sell(reason=reason, product=Product.INTRADAY)
+
+    async def _submit_exit(self, reason: str) -> None:
+        await self.ctx.exit(reason, product=Product.INTRADAY)
+
+    @classmethod
+    def _outside_side(cls, price: float, high: float, low: float) -> int:
+        return int(price > high) - int(cls.allow_short_entries and price < low)
+
+    @property
+    def _tick_source(self) -> str:
+        return "NIFTY" if self.signal_price == "spot" else self.signal_price
 
     @property
     def entry_armed(self) -> bool:
@@ -1408,11 +1420,11 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             return
         if self._direction * (price - self.stop) <= 0:
             await self._request_exit(
-                now, f"{self._stop_reason()} {self.stop:.2f} hit on live NIFTY tick {price:.2f}",
+                now, f"{self._stop_reason()} {self.stop:.2f} hit on live {self._tick_source} tick {price:.2f}",
             )
             return
         if self._direction * (price - self.target) >= 0:
-            await self._request_exit(now, f"TP {self.target:.2f} hit on live NIFTY tick {price:.2f}")
+            await self._request_exit(now, f"TP {self.target:.2f} hit on live {self._tick_source} tick {price:.2f}")
             return
         minute = _minute_start(now)
         new_minute = minute not in self._live_risk_minutes
@@ -1482,7 +1494,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 await self._save_checkpoint()
             return
         self._exit_sent_at = now
-        await self.ctx.exit(self._exit_reason, product=Product.INTRADAY)
+        await self._submit_exit(self._exit_reason)
         await self._save_checkpoint()
         await asyncio.sleep(0)  # broker is already live; start checkpoint I/O afterward
 
@@ -1569,7 +1581,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         for index, (start, end) in enumerate(zip(path, path[1:]), start=1):
             if start <= high < end:
                 return _Breakout(1, high, "boundary", (high,) + path[index:])
-            if end < low <= start:
+            if cls.allow_short_entries and end < low <= start:
                 return _Breakout(-1, low, "boundary", (low,) + path[index:])
         return None
 

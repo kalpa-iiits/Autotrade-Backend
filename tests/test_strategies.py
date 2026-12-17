@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from app.brokers.base import Depth, OptionContract
 from app.core.config import settings
+from app.core.preflight import check_0922_option_chart_migration
 from app.main import app
 from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Position, Product, Side
 from app.strategies import deployments
@@ -138,9 +139,8 @@ def instance(client, instance_id):
     return client.get(f"/api/strategies/{instance_id}", headers=AUTH).json()
 
 
-@pytest.mark.parametrize("key", ["nifty-second-candle-breakout-options", "nifty-0922-range-breakout-options"])
-def test_second_candle_reconciles_external_longs_without_adopting_their_orders(deploy, monkeypatch, key):
-    deployment = next(item for item in deployments.DEPLOYMENTS if item.key == key)
+def test_second_candle_reconciles_external_longs_without_adopting_their_orders(deploy, monkeypatch):
+    deployment = next(item for item in deployments.DEPLOYMENTS if item.key == "nifty-second-candle-breakout-options")
     client = deploy(deployment)
     row = start_strategy(client, deployment.key)
     runner = client.app.state.strategy_runner
@@ -250,8 +250,8 @@ def test_1100_breakout_starts_with_manual_fyers_hedges(deploy, monkeypatch):
     assert runner.running[row["id"]] is running
 
 
-@pytest.mark.parametrize("key", ["nifty-second-candle-breakout-options", "nifty-0922-range-breakout-options"])
-def test_second_candle_bbo_is_owner_scoped_and_reads_only_cached_stream_depth(deploy, monkeypatch, key):
+def test_second_candle_bbo_is_owner_scoped_and_reads_only_cached_stream_depth(deploy, monkeypatch):
+    key = "nifty-second-candle-breakout-options"
     client = deploy(dep(key), dep("other"))
     strategy = start_strategy(client, key)
     route = f"/api/strategies/{strategy['id']}/bbo"
@@ -354,6 +354,27 @@ def test_all_production_deployments_allow_the_shared_position_ceiling():
     assert deployments.DEPLOYMENTS
     assert all(d.max_position == 1_800 for d in deployments.DEPLOYMENTS)
     assert all((d.max_order_qty or d.quantity) >= 1_800 for d in deployments.DEPLOYMENTS)
+
+
+def test_0922_option_chart_migration_requires_legacy_strategy_to_be_flat(deploy):
+    key = "nifty-0922-range-breakout-options"
+    client = deploy(dep(key, label="NIFTY 09:22 Range Breakout · 200+ ITM Shorts"))
+    outside_session = datetime(2026, 12, 18, 8, tzinfo=IST)
+    run(client, check_0922_option_chart_migration, outside_session)
+
+    async def update_checkpoint(direction):
+        from app.core import db
+        from app.strategies.models import StrategyInstance
+
+        async with db.session() as session, session.begin():
+            row = await session.scalar(select(StrategyInstance).where(StrategyInstance.deployment_key == key))
+            row.strategy_state = {"direction": direction}
+
+    run(client, update_checkpoint, -1)
+    with pytest.raises(RuntimeError, match="09:22 option chart release blocked"):
+        run(client, check_0922_option_chart_migration, outside_session)
+    run(client, update_checkpoint, 0)
+    run(client, check_0922_option_chart_migration, outside_session)
 
 
 def test_changed_settings_come_back_stopped(deploy):

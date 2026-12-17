@@ -3543,8 +3543,9 @@ class StrategyRunner:
             raise StrategyError(f"{config.deployment_key!r} is not in deployments.py")
         try:
             dep.check_timeframe(config.timeframe)
+            dep.strategy.check_symbol(config.symbol)
         except ValueError as e:
-            raise StrategyError(str(e))
+            raise StrategyError(str(e)) from e
         service = self.service(config.account_id)
         if service is None:
             if dep.strategy.keep_running_on_reconciliation_error:

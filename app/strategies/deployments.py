@@ -168,8 +168,10 @@ DEPLOYMENTS: list[Deployment] = [
     replace(
         NIFTY_SECOND_CANDLE_BREAKOUT,
         key="nifty-0922-range-breakout-options",
-        label="NIFTY 09:22 Range Breakout · SL5/+80 Lock50/+150 Lock100/TP440 · 200+ ITM Shorts",
+        label="NIFTY 09:22 Option Premium Breakout · Buy Only · SL5/+80 Lock50/+150 Lock100/TP440",
         strategy=Nifty0922RangeBreakoutOptions,
+        symbol=None,
+        params=Nifty0922RangeBreakoutOptions.Params(),
     ),
     # Hedged current-month futures: buy the 500-point OTM option before opening/reversing the
     # future, so the broker can apply the lower hedged margin. Update the future at monthly roll.

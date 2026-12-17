@@ -7,14 +7,15 @@ from bisect import bisect_left
 from collections.abc import Iterator
 from datetime import datetime, time
 
+from pydantic import Field
+
 from app.brokers.base import OptionContract
 from app.orders.schemas import Product
-from app.strategies.instruments import option_side
-from app.strategies.base import OptionEntryLimits
+from app.strategies.instruments import NIFTY_OPTION_SYMBOL, option_side
+from app.strategies.base import OptionEntryLimits, Tick
 from app.strategies.builtin.nifty_second_candle_breakout_options import (
     IST,
     OPTION_BBO_MAX_AGE_SECONDS,
-    ORIGINAL_SECOND_LOCK_CHECKPOINT_VERSION,
     TRADING_CUTOFF,
     HalfDeltaOptionLegs,
     NiftySecondCandleBreakoutOptions,
@@ -207,18 +208,96 @@ class NiftySecondCandleITMOptions(NiftySecondCandleBreakoutOptions):
         return ShortITMOptionLegs(self.ctx)
 
 
-class Nifty0922RangeBreakoutOptions(NiftySecondCandleITMOptions):
+class Nifty0922RangeBreakoutOptions(NiftySecondCandleBreakoutOptions):
     name = "nifty_0922_range_breakout_options"
     reference_minute = time(9, 22)
     entries_from = time(9, 23)
-    checkpoint_version = 11
-    legacy_checkpoint_versions = (
-        *NiftySecondCandleITMOptions.legacy_checkpoint_versions,
-        ORIGINAL_SECOND_LOCK_CHECKPOINT_VERSION,
-    )
+    checkpoint_version = 12
+    legacy_checkpoint_versions = ()
     second_lock_trigger = 150
     second_lock_points = 100
-    description = NiftySecondCandleITMOptions.description.replace(
-        "09:16", "09:22",
-    ).replace("+190 Lock120", f"+{second_lock_trigger} Lock{second_lock_points}")
-    tags = ("NIFTY", "1-minute", "09:22 range", "200+ ITM", "Low latency")
+    allow_short_entries = False
+    signal_price = "option premium"
+    default_instrument_lot = True
+    primary_symbol_only = True
+    reconcile_option_positions = False
+    reconcile_closed_contract_history = False
+    best_option_quote_age_ms = OPTION_BBO_MAX_AGE_SECONDS * 1_000
+    description = (
+        "Buy the selected NIFTY CE or PE when its premium breaks its own 09:22 candle high. "
+        "Apply a 5-point stop, lock 50 at +80 and 100 at +150, and target +440 premium points."
+    )
+    tags = ("NIFTY options", "1-minute", "09:22 range", "Buy only")
+    backtest_note = "Select the option contract as the instrument. Signals and P&L use its premium candles."
+
+    class Params(NiftySecondCandleBreakoutOptions.SpotParams):
+        stop_points: float = Field(5, gt=0, description="Initial stop in option premium points")
+        target_points: float = Field(440, gt=0, description="Target in option premium points")
+
+    @classmethod
+    def _entry_rules(cls, p) -> list[dict]:
+        return [
+            {"kind": "entry_long", "title": "Buy the selected CE or PE", "conditions": [
+                "While flat, buy when the selected option's premium ticks strictly above its own range high",
+                "After an exit, the range low helps define the return inside required before another buy",
+            ]},
+        ]
+
+    @classmethod
+    def uses_instrument_lot(cls, symbol: str) -> bool:
+        return bool(NIFTY_OPTION_SYMBOL.fullmatch(symbol))
+
+    @classmethod
+    def check_symbol(cls, symbol: str) -> None:
+        if not cls.uses_instrument_lot(symbol):
+            raise ValueError("Select a NIFTY CE or PE contract for the 09:22 option chart breakout")
+
+    async def on_start(self) -> None:
+        self.check_symbol(self.ctx.symbol)
+        await super().on_start()
+
+    async def on_tick(self, tick: Tick) -> None:
+        if tick.symbol == self.ctx.symbol:
+            await super().on_tick(tick)
+
+    def _option_legs(self):
+        return self.ctx
+
+    def _recovery_symbol(self) -> str:
+        return self.ctx.symbol
+
+    def _recovery_direction(self, symbol: str) -> int:
+        return int(symbol == self.ctx.symbol)
+
+    def _restore_checkpoint(self, state: dict | None = None) -> bool:
+        state = getattr(self.ctx, "strategy_state", None) if state is None else state
+        return (
+            isinstance(state, dict)
+            and state.get("held_symbol") == self.ctx.symbol
+            and state.get("direction") in (0, 1)
+            and state.get("entry_pending_direction") in (0, 1)
+            and super()._restore_checkpoint(state)
+        )
+
+    async def _submit_entry(self, direction: int, reason: str, now: datetime) -> None:
+        if direction != 1:
+            raise RuntimeError("The 09:22 option chart breakout only opens long positions")
+        if not self.ctx.entry_orders_available:
+            return
+        lot = self.ctx.lot_size
+        quantity = self.ctx.quantity // lot * lot if lot > 0 else 0
+        if not quantity:
+            return
+        await self.ctx.buy(
+            quantity, reason=reason, product=Product.INTRADAY,
+            option_entry_limits=OptionEntryLimits(
+                max_quote_age_ms=OPTION_BBO_MAX_AGE_SECONDS * 1_000,
+                max_spread_pct=None,
+                submit_before=datetime.combine(now.date(), TRADING_CUTOFF, tzinfo=IST),
+                stream_only=True,
+            ),
+        )
+
+    async def _submit_exit(self, reason: str) -> None:
+        if self.ctx.position:
+            await self.ctx.close_position(self.ctx.symbol, self.ctx.position, reason, product=Product.INTRADAY)
