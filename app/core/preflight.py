@@ -74,10 +74,14 @@ async def check_0922_option_chart_migration(now: datetime | None = None) -> None
         StrategyInstance.label.endswith("200+ ITM Shorts"),
     )
     checkpoint = StrategyInstance.strategy_state
-    active = or_(
-        checkpoint["direction"].as_integer() != 0,
-        checkpoint["entry_pending_direction"].as_integer() != 0,
-        checkpoint["cancel_only"].as_boolean().is_(True),
+    # Archived or stopped strategies can retain a stale checkpoint after their ledger is flat.
+    active = and_(
+        StrategyInstance.status.in_(("running", "error")),
+        or_(
+            checkpoint["direction"].as_integer() != 0,
+            checkpoint["entry_pending_direction"].as_integer() != 0,
+            checkpoint["cancel_only"].as_boolean().is_(True),
+        ),
     )
     if now.weekday() < 5 and time(9, 23) <= now.time() < time(15, 10):
         active = or_(active, StrategyInstance.status == "running")

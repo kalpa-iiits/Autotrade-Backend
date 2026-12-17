@@ -362,18 +362,19 @@ def test_0922_option_chart_migration_requires_legacy_strategy_to_be_flat(deploy)
     outside_session = datetime(2026, 12, 18, 8, tzinfo=IST)
     run(client, check_0922_option_chart_migration, outside_session)
 
-    async def update_checkpoint(direction):
+    async def update_checkpoint(direction, status):
         from app.core import db
         from app.strategies.models import StrategyInstance
 
         async with db.session() as session, session.begin():
             row = await session.scalar(select(StrategyInstance).where(StrategyInstance.deployment_key == key))
             row.strategy_state = {"direction": direction}
+            row.status = status
 
-    run(client, update_checkpoint, -1)
+    run(client, update_checkpoint, -1, "running")
     with pytest.raises(RuntimeError, match="09:22 option chart release blocked"):
         run(client, check_0922_option_chart_migration, outside_session)
-    run(client, update_checkpoint, 0)
+    run(client, update_checkpoint, -1, "archived")
     run(client, check_0922_option_chart_migration, outside_session)
 
 
