@@ -119,7 +119,7 @@ def test_catalog_has_one_opening_reference_entry_and_keeps_direct_manual_access(
     assert {rule["kind"] for rule in auto["rules"]} == {"filter", "entry_long", "exit"}
     assert {param["name"]: param["value"] for param in auto["params"]} == {
         "selection_time": "09:20", "reference_candle": "09:22", "evaluation_start": "09:23:00 IST", "stop_offset": 5,
-        "trade_target": 50, "session_exit": "15:00",
+        "lock_80": 50, "lock_150": 100, "trade_target": 440, "session_exit": "15:00",
     }
     assert all(rule["kind"] != "entry_short" for rule in detail["rules"])
 
@@ -336,10 +336,15 @@ def test_selector_warms_provisional_option_books_before_0920_without_binding_str
     assert {row["symbol"] for row in instances} == {selected_call.symbol, selected_put.symbol}
 
 
-@pytest.mark.parametrize("ce_hits_target", [False, True])
+@pytest.mark.parametrize(("exit_kind", "expected_gain"), [
+    ("initial_stop", -7),
+    ("first_lock", 50),
+    ("second_lock", 100),
+    ("target", 440),
+])
 @pytest.mark.parametrize("broker_name", ["fyers", "arrow"])
 def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
-    client, monkeypatch, ce_hits_target, broker_name,
+    client, monkeypatch, exit_kind, expected_gain, broker_name,
 ):
     runner = client.app.state.strategy_runner
     service = runtime(client).service
@@ -407,20 +412,41 @@ def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
     unavailable_books.clear()
 
     run(client, trade, pe, 181, 195.05)
-    if ce_hits_target:
-        run(client, trade, ce, 181, 170)
-        assert ce.strategy.points.realized == pytest.approx(68)
-        run(client, trade, pe, 182, 240)
-        assert (ce.position, pe.position) == (0, 130)
-        assert ce.strategy.basket.halt_reason is None
-    else:
+    if exit_kind == "initial_stop":
         run(client, trade, ce, 181, 95.05)
         assert (ce.position, pe.position) == (65, 130)
         run(client, trade, ce, 181, 95)
-    run(client, trade, pe, 183, 195)
+    elif exit_kind == "first_lock":
+        run(client, trade, ce, 181, 181.95)
+        assert ce.strategy._active_stop() == 95
+        run(client, trade, ce, 182, 182)
+        assert ce.strategy._active_stop() == 152
+        run(client, trade, ce, 183, 152.05)
+        assert ce.position == 65
+        run(client, trade, ce, 184, 152)
+    elif exit_kind == "second_lock":
+        run(client, trade, ce, 181, 251.95)
+        assert ce.strategy._active_stop() == 152
+        run(client, trade, ce, 182, 252)
+        assert ce.strategy._active_stop() == 202
+        run(client, runner.stop, ce.id)
+        run(client, runner.start, ce.id)
+        ce = runner.running[ce.id]
+        assert ce.strategy._active_stop() == 202
+        run(client, trade, ce, 183, 202.05)
+        assert ce.position == 65
+        run(client, trade, ce, 184, 202)
+    else:
+        run(client, trade, ce, 181, 541.95)
+        assert ce.position == 65
+        run(client, trade, ce, 182, 542)
+    assert ce.strategy.points.realized == pytest.approx(expected_gain)
+    assert (ce.position, pe.position) == (0, 130)
+    assert ce.strategy.basket.halt_reason is None
+    run(client, trade, pe, 185, 195)
     assert (ce.position, pe.position) == (0, 0)
-    run(client, trade, ce, 184, 102)
-    run(client, trade, pe, 184, 205)
+    run(client, trade, ce, 186, 102)
+    run(client, trade, pe, 186, 205)
     assert len(broker.orders) == 4
 
 

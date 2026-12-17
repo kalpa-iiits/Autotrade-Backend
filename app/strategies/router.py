@@ -27,11 +27,13 @@ from app.core import db
 from app.core.http import broker_errors, broker_or_503
 from app.strategies.backtest import DEFAULT_CAPITAL, DEFAULT_SIZE_PCT, DEPLOYMENT_SIZE, Backtester, BacktestError, Run
 from app.strategies.base import OPENING_EXECUTION_BROKERS
-from app.strategies.builtin.nifty_opening_ema_auto import BREAKOUT_FROM, BREAKOUT_REFERENCE, BREAKOUT_STOP_POINTS
+from app.strategies.builtin.nifty_opening_ema_auto import (
+    BREAKOUT_FROM, BREAKOUT_LOCKS, BREAKOUT_REFERENCE, BREAKOUT_STOP_POINTS,
+)
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import option_side, search_future_instruments, search_instruments, search_option_instruments
 from app.strategies.models import StrategyInstance, StrategySignal
-from app.strategies.opening_ema_basket import ARM_AT, EXIT_AT, TRADE_TARGET
+from app.strategies.opening_ema_basket import ARM_AT, EXIT_AT
 from app.strategies.opening_option_pairs import (
     AUTO_OPTION_PAIR_KEY, OPEN_REFERENCE_KEY, PAIR_BY_LEG, PAIR_KEYS, RETIRED_AUTO_LEGS, SIDES,
     opening_lot_settings, opening_lot_size, opening_quantity_settings,
@@ -516,8 +518,9 @@ async def get_catalog(request: Request, key: str, user: User = Depends(require_u
             ("selection_time", "Option selection (IST)", ARM_AT.isoformat(timespec="minutes")),
             ("reference_candle", "Reference candle (IST)", f"{BREAKOUT_REFERENCE:%H:%M}"),
             ("evaluation_start", "First evaluation", f"{BREAKOUT_FROM:%H:%M:%S} IST"),
-            ("stop_offset", "Points below the reference high", BREAKOUT_STOP_POINTS),
-            ("trade_target", "Trade target (points)", TRADE_TARGET),
+            ("stop_offset", "Initial stop below 09:22 high (points)", BREAKOUT_STOP_POINTS),
+            *[(f"lock_{trigger}", f"Profit locked at +{trigger} points", lock) for trigger, lock in BREAKOUT_LOCKS],
+            ("trade_target", "Trade target from entry (points)", leg.strategy.target_points),
             ("session_exit", "Session exit (IST)", EXIT_AT.isoformat(timespec="minutes")),
         )
         catalog["opening_option_details"] = {

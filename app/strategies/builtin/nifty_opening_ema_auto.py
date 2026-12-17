@@ -26,8 +26,12 @@ REVERSAL_REASON = "Opposite one-second EMA confirmation"
 BREAKOUT_REFERENCE = time(9, 22)
 BREAKOUT_FROM = time(9, 23)
 BREAKOUT_STOP_POINTS = 5
+BREAKOUT_LOCKS = ((80, 50), (150, 100))
+BREAKOUT_TARGET_POINTS = 440
 BREAKOUT_ENTRY_REASON = "09:22 option high breakout"
 BREAKOUT_STOP_REASON = "09:22 option high minus 5-point stop"
+BREAKOUT_LOCK_REASON = "09:22 profit-lock stop"
+BREAKOUT_TARGET_REASON = f"{BREAKOUT_TARGET_POINTS}-point breakout target"
 
 
 @dataclass(frozen=True)
@@ -468,10 +472,12 @@ class NiftyAutoOpeningEmaLeg(NiftyOpenReferenceFutures):
 
 class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
     name = "nifty_preopen_option_reference_tp50"
+    target_points = BREAKOUT_TARGET_POINTS
     basket_target_enabled = False
     description = (
         "Buy each selected NIFTY option when its premium breaks the high of its own 09:22 IST one-minute candle. "
-        "The stop is 5 points below that candle's high."
+        "The initial stop is 5 points below that high. From the actual entry fill, lock 50 at +80, "
+        "lock 100 at +150 and take profit at +440 premium points."
     )
     tags = ("NIFTY Options", "Long only", "Live ticks")
     backtest_unavailable = "This strategy requires intraminute trade data for both selected option contracts."
@@ -491,8 +497,11 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
                 "Allow up to one filled entry per option per session.",
             ]},
             {"kind": "exit", "title": "Stop, target and square-off", "conditions": [
-                f"Exit when the option premium reaches or falls below its reference high minus {BREAKOUT_STOP_POINTS} points.",
-                f"Take profit at {TRADE_TARGET} premium points from the actual entry fill.",
+                f"The initial stop is {BREAKOUT_STOP_POINTS} premium points below the 09:22 candle high.",
+                *[f"At +{trigger} premium points from the actual entry fill, raise the stop to entry +{lock}."
+                  for trigger, lock in BREAKOUT_LOCKS],
+                "Exit when the option premium reaches or falls below the active stop. A raised stop never moves down.",
+                f"Take profit at +{cls.target_points} premium points from the actual entry fill.",
                 f"Exit remaining positions at or after {EXIT_AT:%H:%M} IST.",
             ]},
         ]
@@ -507,9 +516,16 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
         self._high_retry_at = self._breakout_from
         high = self.ctx.strategy_state.get("breakout_high")
         self.reference_high = high if type(high) in (float, int) and isfinite(high) and high > 0 else None
-        self._stop_hit = self.ctx.strategy_state.get("breakout_stop_hit") is True
-        if self._stop_hit:
-            self._exit_reason = BREAKOUT_STOP_REASON
+        stop = self.ctx.strategy_state.get("breakout_profit_stop")
+        self._profit_stop = stop if type(stop) in (float, int) and isfinite(stop) and stop > 0 else None
+        reason = self.ctx.strategy_state.get("breakout_exit_reason")
+        self._risk_exit_reason = reason if reason in (
+            BREAKOUT_STOP_REASON, BREAKOUT_LOCK_REASON, BREAKOUT_TARGET_REASON,
+        ) else None
+        if self._risk_exit_reason is None and self.ctx.strategy_state.get("breakout_stop_hit") is True:
+            self._risk_exit_reason = BREAKOUT_STOP_REASON
+        if self._risk_exit_reason:
+            self._exit_reason = self._risk_exit_reason
 
     async def _load_breakout_high(self) -> float | None:
         try:
@@ -555,31 +571,56 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
 
     def _basket_can_enter(self) -> bool:
         return (self.basket.halt_reason is None and self.ctx.auto_option_entry_enabled and self.priced
-                and not self._stop_hit and not self.points.has_entered)
+                and self._risk_exit_reason is None and not self.points.has_entered)
 
     def opening_ema_entry_allowed(self, side: Side, units: int) -> bool:
         return side == Side.BUY and not self.ctx.position and super().opening_ema_entry_allowed(side, units)
 
     def observe_target(self, price: float, second: datetime) -> None:
-        if (not self._stop_hit and self.reference_high is not None
-                and (self.ctx.position > 0 or self._entry_transition is not None or self.ctx.opening_ema_entry_pending)
-                and price <= round(self.reference_high - BREAKOUT_STOP_POINTS, 9)):
-            self._stop_hit = True
-            self._exit_reason = BREAKOUT_STOP_REASON
-            self.ctx.checkpoint_in_background({"breakout_stop_hit": True})
-        if self._stop_hit:
-            self._retry_breakout_stop(second)
-        else:
-            super().observe_target(price, second)
+        if self._risk_exit_reason:
+            self._retry_breakout_exit(second)
+            return
+        if not (self.ctx.position > 0 or self._entry_transition is not None or self.ctx.opening_ema_entry_pending):
+            return
 
-    def _retry_breakout_stop(self, second: datetime) -> None:
-        if not (self.ctx.position > 0 or self.ctx.opening_ema_entry_pending):
+        gain = None
+        if self.ctx.position > 0 and self.priced and self.points.units:
+            entry = self.points.entered_cost / self.points.units
+            gain = round(price - entry, 9)
+            for trigger, lock in reversed(BREAKOUT_LOCKS):
+                if gain >= trigger:
+                    stop = round(entry + lock, 9)
+                    if self._profit_stop is None or stop > self._profit_stop:
+                        self._profit_stop = stop
+                        self.ctx.checkpoint_in_background({"breakout_profit_stop": stop})
+                    break
+
+        stop = self._active_stop()
+        if stop is not None and price <= stop:
+            reason = BREAKOUT_LOCK_REASON if stop == self._profit_stop else BREAKOUT_STOP_REASON
+        elif gain is not None and gain >= self.target_points:
+            reason = BREAKOUT_TARGET_REASON
+        else:
+            return
+        self._risk_exit_reason = self._exit_reason = reason
+        self.ctx.checkpoint_in_background({"breakout_exit_reason": reason})
+        self._retry_breakout_exit(second)
+
+    def _active_stop(self) -> float | None:
+        if self.reference_high is None:
+            return self._profit_stop
+        initial = round(self.reference_high - BREAKOUT_STOP_POINTS, 9)
+        return initial if self._profit_stop is None else max(initial, self._profit_stop)
+
+    def _retry_breakout_exit(self, second: datetime) -> None:
+        reason = self._risk_exit_reason
+        if reason is None or not (self.ctx.position > 0 or self.ctx.opening_ema_entry_pending):
             return
         now = utcnow()
         if (not self.ctx.opening_exit_action_pending
                 and (self._exit_retry_at is None or now >= self._exit_retry_at)):
             self._exit_retry_at = now + EXIT_RETRY
-            self._route(0, BREAKOUT_STOP_REASON, second)
+            self._route(0, reason, second)
 
     async def on_tick(self, tick: Tick) -> None:
         if tick.symbol != self.ctx.symbol or tick.traded_epoch is None or not isfinite(tick.price) or tick.price <= 0:
@@ -624,8 +665,8 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
             if now.time() >= EXIT_AT:
                 self.basket.halt(SESSION_REASON)
                 self._route(0, self.basket.halt_reason, now)
-            elif self._stop_hit:
-                self._retry_breakout_stop(now)
+            elif self._risk_exit_reason:
+                self._retry_breakout_exit(now)
 
     async def on_stop(self) -> None:
         if self._high_task is not None:
@@ -636,8 +677,8 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
     def opening_status(self, now: datetime) -> str:
         if self.basket.halt_reason is not None or now.astimezone(IST).time() >= EXIT_AT:
             return self.basket.halt_reason or "Entry window closed"
-        if self._stop_hit:
-            return BREAKOUT_STOP_REASON
+        if self._risk_exit_reason:
+            return self._risk_exit_reason
         if self.reference_high is None:
             return "Waiting for the completed 09:22 IST option candle"
-        return f"09:22 high {self.reference_high:.2f} · Stop {self.reference_high - BREAKOUT_STOP_POINTS:.2f}"
+        return f"09:22 high {self.reference_high:.2f} · Stop {self._active_stop():.2f}"
