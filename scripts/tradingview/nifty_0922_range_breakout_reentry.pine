@@ -14,8 +14,8 @@ const float INITIAL_STOP = 5.0
 const float TARGET = 440.0
 const float LOCK_TRIGGER = 80.0
 const float LOCKED_POINTS = 50.0
-const float SECOND_LOCK_TRIGGER = 190.0
-const float SECOND_LOCKED_POINTS = 120.0
+const float SECOND_LOCK_TRIGGER = 150.0
+const float SECOND_LOCKED_POINTS = 100.0
 int units = input.int(65, "Simulated spot units", minval = 1, display = display.none)
 
 if not (chart.is_standard and timeframe.isminutes and timeframe.multiplier == 1)

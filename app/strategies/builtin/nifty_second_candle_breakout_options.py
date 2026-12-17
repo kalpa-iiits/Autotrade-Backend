@@ -33,6 +33,7 @@ STOP_LOCK_POINTS = 50
 SECOND_LOCK_TRIGGER = 190
 SECOND_LOCK_POINTS = 120
 PREVIOUS_CHECKPOINT_VERSION = 9
+ORIGINAL_SECOND_LOCK_CHECKPOINT_VERSION = 10
 TRADING_CUTOFF = time(15, 10)
 LAST_TRADING_MINUTE = time(15, 9)
 TIME_EXIT_REASON = "end-of-day exit at 15:10 IST"
@@ -444,7 +445,10 @@ class _PathExit:
 
 
 class NiftySecondCandleBreakoutOptions(Strategy):
-    checkpoint_version = 10
+    checkpoint_version = ORIGINAL_SECOND_LOCK_CHECKPOINT_VERSION
+    legacy_checkpoint_versions = (PREVIOUS_CHECKPOINT_VERSION,)
+    second_lock_trigger = SECOND_LOCK_TRIGGER
+    second_lock_points = SECOND_LOCK_POINTS
     name = "nifty_second_candle_breakout_options"
     reference_minute = time(9, 16)
     entries_from = time(9, 17)
@@ -507,8 +511,8 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 f"Initial NIFTY stop is {p.stop_points:g} points from the logical breakout entry",
                 f"After {STOP_LOCK_TRIGGER} favorable NIFTY points from entry, "
                 f"move the stop to lock {STOP_LOCK_POINTS} points",
-                f"After {SECOND_LOCK_TRIGGER} favorable NIFTY points from entry, "
-                f"move the stop to lock {SECOND_LOCK_POINTS} points",
+                f"After {cls.second_lock_trigger} favorable NIFTY points from entry, "
+                f"move the stop to lock {cls.second_lock_points} points",
                 "The stop stays at the final lock for the remainder of the trade",
                 "The stop only tightens; each ratchet is checkpointed and sends no "
                 "broker order",
@@ -621,7 +625,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 return
         elif restored and not pending_order:
             self._clear_trade()
-        if restored and stored_checkpoint and stored_checkpoint.get("version") == PREVIOUS_CHECKPOINT_VERSION:
+        if restored and stored_checkpoint and stored_checkpoint.get("version") in self.legacy_checkpoint_versions:
             self._queue_checkpoint()
         now = datetime.now(IST)
         if self.day == now.date() and self.entries_from <= now.time() < TRADING_CUTOFF and (
@@ -754,7 +758,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
         if not isinstance(state, dict) or not state:
             return False
         version = state.get("version")
-        if version not in (PREVIOUS_CHECKPOINT_VERSION, self.checkpoint_version):
+        if version not in (self.checkpoint_version, *self.legacy_checkpoint_versions):
             return False
         expected = {
             "strategy": self.name,
@@ -831,13 +835,19 @@ class NiftySecondCandleBreakoutOptions(Strategy):
                 if trail_active != should_be_active:
                     return False
                 stored_stop = expected_stop
-                if version == PREVIOUS_CHECKPOINT_VERSION and favorable >= SECOND_LOCK_TRIGGER:
+                original_second_stop = entry_price + direction * SECOND_LOCK_POINTS
+                if version in self.legacy_checkpoint_versions and favorable >= STOP_LOCK_TRIGGER:
                     stored_stop = entry_price + direction * STOP_LOCK_POINTS
+                    if version == ORIGINAL_SECOND_LOCK_CHECKPOINT_VERSION and favorable >= SECOND_LOCK_TRIGGER:
+                        stored_stop = original_second_stop
+                elif favorable >= SECOND_LOCK_TRIGGER and abs(stop - original_second_stop) <= 1e-8:
+                    # An existing +120 lock stays in effect after upgrading and on later restarts.
+                    stored_stop = original_second_stop
                 expected_target = entry_price + direction * self.params.target_points
                 if abs(stop - stored_stop) > 1e-8 or abs(target - expected_target) > 1e-8:
                     return False
-                # The saved best price proves whether the second lock was already reached.
-                if stored_stop != expected_stop:
+                # Use the saved best price to tighten under the new rules without loosening a stop.
+                if direction * (expected_stop - stored_stop) > 0:
                     stop = expected_stop
             elif trail_active:
                 return False
@@ -1591,8 +1601,8 @@ class NiftySecondCandleBreakoutOptions(Strategy):
 
     def _stop_for_best(self, direction: int, entry: float, best: float) -> tuple[float, bool]:
         favorable = direction * (best - entry)
-        if favorable >= SECOND_LOCK_TRIGGER:
-            return entry + direction * SECOND_LOCK_POINTS, True
+        if favorable >= self.second_lock_trigger:
+            return entry + direction * self.second_lock_points, True
         if favorable >= STOP_LOCK_TRIGGER:
             return entry + direction * STOP_LOCK_POINTS, True
         return entry - direction * self.params.stop_points, False

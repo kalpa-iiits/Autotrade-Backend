@@ -987,6 +987,11 @@ def test_0922_variant_replays_using_its_own_reference_and_entry_window():
     assert variant.strategy is Nifty0922RangeBreakoutOptions
     assert variant == replace(original, key=variant.key, label=variant.label, strategy=variant.strategy)
     assert "200+ ITM Shorts" in variant.label
+    assert "+150 Lock100" in variant.label and "+150 Lock100" in variant.strategy.description
+    conditions = " ".join(
+        text for rule in variant.strategy.rules(variant.params) for text in rule["conditions"]
+    )
+    assert "After 150 favorable NIFTY points from entry, move the stop to lock 100 points" in conditions
     assert variant.strategy.broker_dispatch_target_ms == 2.0
 
     ctx = ReplayCtx()
@@ -1004,6 +1009,10 @@ def test_0922_variant_replays_using_its_own_reference_and_entry_window():
     assert [event[:3] for event in ctx.entries] == [("BUY", 120, at("09:23"))]
     assert strategy.stop == 115 and strategy.target == 560
     assert strategy._checkpoint()["strategy"] != original.strategy.name
+
+    replay(strategy, candle("09:24", 229, 270, 219, 225))
+
+    assert ctx.exits == [(220, at("09:24"), "trailing SL")]
 
 
 @pytest.mark.parametrize("invalid_case", ["missing", "duplicate", "invalid"])
@@ -1570,11 +1579,9 @@ def test_live_entry_submits_before_checkpoint_persistence():
     assert ctx.events[:3] == ["trigger:entry", "submit", "checkpoint"]
 
 
-def make_live(ctx=None):
+def make_live(ctx=None, strategy_type=NiftySecondCandleBreakoutOptions):
     ctx = ctx or LiveStrategyCtx()
-    strategy = NiftySecondCandleBreakoutOptions(
-        NiftySecondCandleBreakoutOptions.Params(), ctx, 60,
-    )
+    strategy = strategy_type(strategy_type.Params(), ctx, 60)
     asyncio.run(strategy.on_start())
     return strategy, ctx
 
@@ -1683,26 +1690,32 @@ def test_stop_lock_thresholds_and_overshoots(
 
 
 @pytest.mark.parametrize("direction", [1, -1])
-def test_live_second_lock_tightens_only_at_190_and_exits_at_120(direction):
-    strategy, ctx = make_live()
+@pytest.mark.parametrize(("strategy_type", "trigger", "lock"), [
+    (NiftySecondCandleBreakoutOptions, 190, 120),
+    (Nifty0922RangeBreakoutOptions, 150, 100),
+])
+def test_live_second_lock_tightens_at_its_trigger_and_exits_at_its_lock(direction, strategy_type, trigger, lock):
+    strategy, ctx = make_live(strategy_type=strategy_type)
     entry = 25_000.0
     prime_live_trade(strategy, ctx, direction=direction, entry=entry, minute="09:59")
 
     async def scenario():
-        for second, favorable, locked in ((1, 80, 50), (2, 189.95, 50), (3, 190, 120), (4, 150, 120)):
+        for second, favorable, locked in (
+            (1, 80, 50), (2, trigger - 0.05, 50), (3, trigger, lock), (4, trigger - 40, lock),
+        ):
             moment = at("10:00").replace(second=second)
             await strategy.on_tick(Tick(ctx.symbol, entry + direction * favorable, moment))
             assert strategy.stop == entry + direction * locked
             assert ctx.exit_calls == []
         await strategy.on_tick(Tick(
-            ctx.symbol, entry + direction * 120, at("10:00").replace(second=5),
+            ctx.symbol, entry + direction * lock, at("10:00").replace(second=5),
         ))
 
     asyncio.run(scenario())
 
     assert ctx.position == 0
     assert len(ctx.exit_calls) == 1
-    assert f"trailing SL {entry + direction * 120:.2f}" in ctx.exit_calls[0][0]
+    assert f"trailing SL {entry + direction * lock:.2f}" in ctx.exit_calls[0][0]
 
 
 def live_entry(ctx):
@@ -1999,6 +2012,40 @@ def test_restart_restores_second_lock_at_the_saved_favorable_price(direction, le
     assert resumed.stop == entry + direction * 120
     assert restarted.strategy_state["version"] == resumed.checkpoint_version
     assert restarted.strategy_state["stop"] == entry + direction * 120
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize(("version", "favorable", "old_lock", "new_lock"), [
+    (9, 190, 50, 100),
+    (10, 149.95, 50, 50),
+    (10, 150, 50, 100),
+    (10, 190, 120, 120),
+])
+def test_0922_checkpoint_upgrade_tightens_or_preserves_the_existing_stop(
+    direction, version, favorable, old_lock, new_lock,
+):
+    strategy, ctx = make_live(strategy_type=Nifty0922RangeBreakoutOptions)
+    entry = 25_000.0
+    prime_live_trade(strategy, ctx, direction=direction, entry=entry)
+    checkpoint = strategy._checkpoint()
+    checkpoint.update(
+        version=version, best_price=entry + direction * favorable,
+        stop=entry + direction * old_lock, trail_active=True,
+    )
+
+    restarted = LiveStrategyCtx()
+    restarted.position = direction * restarted.quantity
+    restarted.strategy_state = checkpoint
+    resumed, _ = make_live(restarted, Nifty0922RangeBreakoutOptions)
+
+    assert not restarted.exit_calls
+    assert resumed.stop == entry + direction * new_lock
+    assert restarted.strategy_state["version"] == resumed.checkpoint_version
+    assert restarted.strategy_state["stop"] == resumed.stop
+
+    restored_again, _ = make_live(restarted, Nifty0922RangeBreakoutOptions)
+    assert restored_again.stop == resumed.stop
+    assert not restarted.exit_calls
 
 
 @pytest.mark.parametrize("direction", [1, -1])

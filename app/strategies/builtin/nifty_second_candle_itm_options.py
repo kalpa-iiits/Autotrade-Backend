@@ -14,6 +14,7 @@ from app.strategies.base import OptionEntryLimits
 from app.strategies.builtin.nifty_second_candle_breakout_options import (
     IST,
     OPTION_BBO_MAX_AGE_SECONDS,
+    ORIGINAL_SECOND_LOCK_CHECKPOINT_VERSION,
     TRADING_CUTOFF,
     HalfDeltaOptionLegs,
     NiftySecondCandleBreakoutOptions,
@@ -210,5 +211,14 @@ class Nifty0922RangeBreakoutOptions(NiftySecondCandleITMOptions):
     name = "nifty_0922_range_breakout_options"
     reference_minute = time(9, 22)
     entries_from = time(9, 23)
-    description = NiftySecondCandleITMOptions.description.replace("09:16", "09:22")
+    checkpoint_version = 11
+    legacy_checkpoint_versions = (
+        *NiftySecondCandleITMOptions.legacy_checkpoint_versions,
+        ORIGINAL_SECOND_LOCK_CHECKPOINT_VERSION,
+    )
+    second_lock_trigger = 150
+    second_lock_points = 100
+    description = NiftySecondCandleITMOptions.description.replace(
+        "09:16", "09:22",
+    ).replace("+190 Lock120", f"+{second_lock_trigger} Lock{second_lock_points}")
     tags = ("NIFTY", "1-minute", "09:22 range", "200+ ITM", "Low latency")
