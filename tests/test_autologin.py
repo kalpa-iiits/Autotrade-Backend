@@ -372,7 +372,7 @@ def test_arrow_uses_sdk_totp_flow_and_redacts_refusal(monkeypatch, caplog):
 
     monkeypatch.setattr(pyotp.TOTP, "now", lambda _: "123456")
     calls = []
-    reject = False
+    reject_at = None
 
     def reply(session, *, url, json, **kwargs):
         assert kwargs["verify"] and session.max_redirects == 0
@@ -382,7 +382,7 @@ def test_arrow_uses_sdk_totp_flow_and_redacts_refusal(monkeypatch, caplog):
         response.headers["Content-Type"] = "application/json"
         if url.endswith("/auth/app/login"):
             assert json["password"] == ARROW_AUTO["arrow_password"]
-            if reject:
+            if reject_at == "password":
                 response.status_code = 403
                 # Even a provider error that echoes the credentials must stay out of logs.
                 response._content = b'{"status":"failure","message":"example-arrow-password"}'
@@ -390,7 +390,11 @@ def test_arrow_uses_sdk_totp_flow_and_redacts_refusal(monkeypatch, caplog):
             response._content = b'{"data":{"requestId":"auth-request"}}'
         elif url.endswith("/auth/validate-2fa"):
             assert json == {"code": "123456", "requestId": "auth-request", "userID": "ARROW001"}
-            response._content = b'{"data":{"redirectUrl":"https://example.test/callback?request-token=one-use"}}'
+            if reject_at == "totp":
+                response.status_code = 400
+                response._content = b'{"status":"failure","message":"invalid code 123456"}'
+            else:
+                response._content = b'{"data":{"redirectUrl":"https://example.test/callback?request-token=one-use"}}'
         elif url.endswith("/auth/app/authenticate-token"):
             assert json["checkSum"] == sha256(b"arrow-app:arrow-app-secret:one-use").hexdigest()
             response._content = b'{"data":{"token":"arrow-day-token","userID":"ARROW001"}}'
@@ -401,10 +405,26 @@ def test_arrow_uses_sdk_totp_flow_and_redacts_refusal(monkeypatch, caplog):
     monkeypatch.setattr(requests.Session, "request", reply)
     assert autologin._arrow_login(ARROW_AUTO) == "arrow-day-token"
     assert len(calls) == 3
-    reject = True
-    with pytest.raises(AutoLoginRefused, match="Arrow rejected the login"):
+    reject_at = "password"
+    with pytest.raises(AutoLoginRefused, match="Arrow rejected password sign-in"):
         autologin._arrow_login(ARROW_AUTO)
     assert ARROW_AUTO["arrow_password"] not in caplog.text
+    reject_at = "totp"
+    with pytest.raises(AutoLoginRefused, match="Arrow rejected TOTP verification"):
+        autologin._arrow_login(ARROW_AUTO)
+    assert "123456" not in caplog.text
+
+
+def test_arrow_login_refusal_returns_actionable_client_error(client, monkeypatch):
+    account_id = add_arrow(client, "Refused Arrow").json()["id"]
+
+    async def refused(creds):
+        raise AutoLoginRefused("Arrow rejected TOTP verification. Enter your Arrow setup key.")
+
+    monkeypatch.setattr(autologin, "arrow_login", refused)
+    response = client.post(f"/api/accounts/{account_id}/auto-login", headers=AUTH)
+    assert response.status_code == 422
+    assert "Arrow rejected TOTP verification" in response.json()["detail"]
 
 
 def test_arrow_morning_job_refreshes_expired_tokens_and_manual_trigger_uses_same_flow(client, monkeypatch):

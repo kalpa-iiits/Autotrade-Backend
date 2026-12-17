@@ -11,7 +11,7 @@ from sqlalchemy import update
 
 from app.accounts import store
 from app.accounts.arrow_postback import postback_path
-from app.accounts.autologin import BROKER_TITLES, DETAILS, AutoLoginError, has_auto_login
+from app.accounts.autologin import BROKER_TITLES, DETAILS, AutoLoginError, AutoLoginRefused, has_auto_login
 from app.accounts.dependencies import owned_account
 from app.accounts.models import BrokerAccount
 from app.accounts.specs import AUTO_LOGIN_FIELDS, SPECS, BrokerName
@@ -165,7 +165,10 @@ async def auto_login_now(request: Request, account: BrokerAccount = Depends(owne
     except VaultError as e:
         raise _errors(e)
     except AutoLoginError as e:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY,
+        code = (status.HTTP_422_UNPROCESSABLE_CONTENT
+                if account.broker == "arrow" and isinstance(e, AutoLoginRefused)
+                else status.HTTP_502_BAD_GATEWAY)
+        raise HTTPException(code,
                             f"{BROKER_TITLES[account.broker]} auto-login failed: {e}")
     runtime = request.app.state.accounts.get(account.id)
     return {"connected": bool(runtime and runtime.service.connected),

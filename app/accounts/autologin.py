@@ -218,15 +218,36 @@ def _arrow_login(creds: dict) -> str:
     from pyarrow_client.exceptions import ArrowException
 
     class LoginClient(ArrowClient):
-        def _request(self, *args, **kwargs):
-            # SDK auto_login logs request failures. Surface only the HTTP status so provider
-            # error bodies, session tokens, and other login material stay out of logs.
+        def _request(self, method, route, *args, **kwargs):
+            stage, hint = {
+                self.DEFAULT_LOGIN_URL: (
+                    "password sign-in", "Check your Arrow user ID and the password you use on Arrow’s website.",
+                ),
+                self.VALIDATE_2FA_URL: (
+                    "TOTP verification", "Enter the base32 setup key from Arrow, rather than the six-digit code.",
+                ),
+            }.get(route, (
+                "developer app token exchange", "Check that your Arrow app ID and app secret are from the same app.",
+            ))
+            # The SDK logs exceptions. Use only fixed text here so provider content,
+            # session tokens, and login material stay out of logs and error responses.
             try:
-                return super()._request(*args, **kwargs)
+                return super()._request(method, route, *args, **kwargs)
             except ArrowException as error:
-                raise ArrowException("Arrow authentication request failed", code=error.code) from None
+                message = error.message.lower()
+                if "captcha" in message:
+                    raise AutoLoginRefused("Arrow requires a CAPTCHA. Log in through the Arrow website.") from None
+                if "ip address" in message or "unregistered ip" in message:
+                    raise AutoLoginRefused("Arrow refused the server IP. Check the static IP in your Arrow developer app.") from None
+                if error.code == 404:
+                    raise AutoLoginRefused(f"Arrow returned HTTP 404 during {stage}. Check that the developer app is active.") from None
+                if error.code in {200, 400, 401, 403, 422}:
+                    raise AutoLoginRefused(f"Arrow rejected {stage}. {hint}") from None
+                if error.code == 429:
+                    raise AutoLoginError(f"Arrow rate-limited {stage}. Try again later.") from None
+                raise AutoLoginError(f"Arrow was unavailable during {stage}.") from None
             except Exception:
-                raise ConnectionError("Arrow authentication endpoint unavailable") from None
+                raise AutoLoginError(f"Could not reach Arrow for {stage}.") from None
 
     client = LoginClient(app_id=creds["app_id"], pool_config={"max_retries": 0})
     client.req_session.max_redirects = 0
@@ -240,10 +261,6 @@ def _arrow_login(creds: dict) -> str:
                 raise AutoLoginRefused("Arrow returned a different user ID")
             if token := client.get_token():
                 return token
-    except ArrowException as error:
-        if error.code in {400, 401, 403, 422}:
-            raise AutoLoginRefused("Arrow rejected the login. Check the password, TOTP key, and developer app.") from None
-        raise AutoLoginError("Arrow authentication endpoint unavailable") from None
     except (KeyError, TypeError, ValueError):
         raise AutoLoginRefused("Arrow returned an incomplete login response. Check your Arrow 2FA setup.") from None
     raise AutoLoginError("Arrow did not return an access token")
