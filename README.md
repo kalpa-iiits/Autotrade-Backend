@@ -153,8 +153,9 @@ page), up to `AUTOTRADE_MAX_ACCOUNTS_PER_USER` (10). Each has a label unique to 
 ### Standalone Arrow accounts
 
 In **Accounts → Add account → Arrow**, enter the Arrow app ID, app secret, checksum ID, and
-Arrow user ID from your developer app. Register the callback shown in the form and the
-backend's outbound static IP with Arrow. **Save & log in to Arrow** completes browser login
+Arrow user ID from your developer app. Register the redirect URL, private Postback URL, and
+backend's outbound static IP with Arrow. Each postback prompts AutoTrade to check the signed-in
+account's Arrow order book. **Save & log in to Arrow** completes browser login
 and stores the token encrypted. Sign in again on the next trading day.
 
 Select the Arrow account to see live bid and ask on Market and Orders. Watched NSE and BSE

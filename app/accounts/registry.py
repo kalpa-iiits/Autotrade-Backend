@@ -116,6 +116,8 @@ class AccountRegistry:
         self.runner: "StrategyRunner | None" = None
         self._runtimes: dict[int, AccountRuntime] = {}
         self._locks: dict[int, asyncio.Lock] = {}
+        self._arrow_postbacks: dict[int, asyncio.Task] = {}
+        self._arrow_pending: set[int] = set()
 
     def get(self, account_id: int) -> AccountRuntime | None:
         return self._runtimes.get(account_id)
@@ -170,7 +172,33 @@ class AccountRegistry:
     async def resync_all(self) -> None:
         await asyncio.gather(*(r.service.resync() for r in self))
 
+    def notify_arrow_postback(self, user_id: int) -> None:
+        if not self._connected_arrow_accounts(user_id):
+            return
+        self._arrow_pending.add(user_id)
+        if user_id not in self._arrow_postbacks:
+            self._arrow_postbacks[user_id] = asyncio.create_task(self._reconcile_arrow_postbacks(user_id))
+
+    def _connected_arrow_accounts(self, user_id: int) -> list[AccountRuntime]:
+        return [r for r in self if r.user_id == user_id and r.broker == "arrow" and r.service.connected]
+
+    async def _reconcile_arrow_postbacks(self, user_id: int) -> None:
+        try:
+            while user_id in self._arrow_pending:
+                # Let closely spaced callbacks coalesce and give the order book time to catch up.
+                await asyncio.sleep(1)
+                self._arrow_pending.discard(user_id)
+                await asyncio.gather(*(r.service.resync() for r in self._connected_arrow_accounts(user_id)))
+                await asyncio.sleep(5)
+        finally:
+            self._arrow_pending.discard(user_id)
+            self._arrow_postbacks.pop(user_id, None)
+
     async def stop_all(self) -> None:
+        tasks = list(self._arrow_postbacks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await asyncio.gather(*(r.stop() for r in self), return_exceptions=True)
         self._runtimes.clear()
 
