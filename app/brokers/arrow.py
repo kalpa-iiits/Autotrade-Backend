@@ -125,7 +125,7 @@ def timestamp(value) -> datetime | None:
         return datetime.fromtimestamp(value, tz=IST)
     if not value:
         return None
-    dt = datetime.fromisoformat(value)
+    dt = value if isinstance(value, datetime) else datetime.fromisoformat(value)
     return dt if dt.tzinfo else dt.replace(tzinfo=IST)
 
 
