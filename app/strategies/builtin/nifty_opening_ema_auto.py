@@ -1,7 +1,9 @@
 """Live legs for the paired opening EMA strategy."""
 
+import asyncio
+import logging
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time
 from math import fsum, isfinite
 from time import monotonic_ns
 
@@ -10,16 +12,22 @@ from app.orders.schemas import Order, OrderStatus, Side
 from app.strategies.instruments import option_side
 from app.strategies.base import OPENING_EXECUTION_BROKERS, MARKET_OPEN, OptionEntryLimits, Tick
 from app.strategies.builtin.nifty_open_reference_futures import (
-    IST, MAX_OPTION_BOOK_AGE_MS, MAX_ENTRY_TICK_AGE_NS, PRODUCT, NiftyOpenReferenceFutures,
+    EXIT_RETRY, IST, MAX_OPTION_BOOK_AGE_MS, MAX_ENTRY_TICK_AGE_NS, PRODUCT, NiftyOpenReferenceFutures,
 )
 from app.strategies.opening_ema_basket import (
     ARM_AT, BASKET_TARGET, EMA_LENGTH, EXIT_AT, MINUTE, SECOND, SIGNALS_FROM, TRADE_TARGET, SecondConfirmation,
 )
+from app.strategies.opening_option_pairs import STRIKE_OFFSET, STRIKE_STEP
 
 TP_REASON = "50-point EMA leg target"
 BASKET_REASON = "100-point EMA basket target"
 SESSION_REASON = "15:00 IST EMA basket square-off"
 REVERSAL_REASON = "Opposite one-second EMA confirmation"
+BREAKOUT_REFERENCE = time(9, 22)
+BREAKOUT_FROM = time(9, 23)
+BREAKOUT_STOP_POINTS = 5
+BREAKOUT_ENTRY_REASON = "09:22 option high breakout"
+BREAKOUT_STOP_REASON = "09:22 option high minus 5-point stop"
 
 
 @dataclass(frozen=True)
@@ -95,7 +103,7 @@ class LiveEmaBasket:
                 leg.ctx.checkpoint_in_background({"ema_basket_halt": reason})
 
     def check_target(self) -> None:
-        if len(self.legs) != 2 or not all(leg.priced for leg in self.legs.values()):
+        if len(self.legs) != 2 or not all(leg.basket_target_enabled and leg.priced for leg in self.legs.values()):
             return
         points = fsum(leg.points.points_at(self.marks.get(side, 0.0)) for side, leg in self.legs.items())
         if all(not leg.ctx.position or side in self.marks for side, leg in self.legs.items()):
@@ -149,6 +157,7 @@ class LiveEmaBasket:
 class NiftyAutoOpeningEmaLeg(NiftyOpenReferenceFutures):
     name = "nifty_preopen_option_reference"
     target_points = TRADE_TARGET
+    basket_target_enabled = True
     square_off_time = EXIT_AT
     ema_seed_period = 1
     required_execution_brokers = OPENING_EXECUTION_BROKERS
@@ -214,7 +223,8 @@ class NiftyAutoOpeningEmaLeg(NiftyOpenReferenceFutures):
         self.points = PremiumPoints(await self.ctx.opening_ema_fills(self._selection_day))
         self.basket = self.ctx.live_ema_basket(self._selection_day)
         self.basket.legs[self.side] = self
-        if (halt := state.get("ema_basket_halt")) is not None:
+        halt = state.get("ema_basket_halt")
+        if halt is not None and (self.basket_target_enabled or halt != BASKET_REASON):
             self.basket.halt(halt)
         elif self.basket.halt_reason is not None:
             self.ctx.checkpoint_in_background({"ema_basket_halt": self.basket.halt_reason})
@@ -391,7 +401,7 @@ class NiftyAutoOpeningEmaLeg(NiftyOpenReferenceFutures):
         )
         self.ctx.start_execution_trace("entry")
         order = self.ctx.buy if desired > 0 else self.ctx.sell
-        self._submitted_reason = reason if position else "Two one-second EMA closes"
+        self._submitted_reason = reason if position or reason == BREAKOUT_ENTRY_REASON else "Two one-second EMA closes"
         self._entry_transition = (position, target)
         self._pending_direction = desired
         try:
@@ -458,3 +468,176 @@ class NiftyAutoOpeningEmaLeg(NiftyOpenReferenceFutures):
 
 class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
     name = "nifty_preopen_option_reference_tp50"
+    basket_target_enabled = False
+    description = (
+        "Buy each selected NIFTY option when its premium breaks the high of its own 09:22 IST one-minute candle. "
+        "The stop is 5 points below that candle's high."
+    )
+    tags = ("NIFTY Options", "Long only", "Live ticks")
+    backtest_unavailable = "This strategy requires intraminute trade data for both selected option contracts."
+    backtest_note = backtest_unavailable
+
+    @classmethod
+    def rules(cls, params) -> list[dict]:
+        return [
+            {"kind": "filter", "title": "09:20 IST option selection", "conditions": [
+                f"Round NIFTY spot to the nearest {STRIKE_STEP} points to set ATM, rounding halfway values up.",
+                f"Select the nearest-expiry CE at ATM minus {STRIKE_OFFSET} and PE at ATM plus {STRIKE_OFFSET}.",
+                "Use each selected option’s completed 09:22 IST one-minute candle.",
+            ]},
+            {"kind": "entry_long", "title": "09:22 high breakout", "conditions": [
+                "From 09:23 IST, submit a buy on the first trade tick strictly above this option’s reference high.",
+                "Price the order using this option’s own fresh FYERS quote.",
+                "Allow up to one filled entry per option per session.",
+            ]},
+            {"kind": "exit", "title": "Stop, target and square-off", "conditions": [
+                f"Exit when the option premium reaches or falls below its reference high minus {BREAKOUT_STOP_POINTS} points.",
+                f"Take profit at {TRADE_TARGET} premium points from the actual entry fill.",
+                f"Exit remaining positions at or after {EXIT_AT:%H:%M} IST.",
+            ]},
+        ]
+
+    async def on_start(self) -> None:
+        await super().on_start()
+        self._breakout_start = datetime.combine(self._selection_day, BREAKOUT_REFERENCE, IST)
+        self._breakout_from = self._breakout_start + MINUTE
+        self._capture_breakout = utcnow() <= self._breakout_start
+        self._capture_high: float | None = None
+        self._high_task: asyncio.Task[float | None] | None = None
+        self._high_retry_at = self._breakout_from
+        high = self.ctx.strategy_state.get("breakout_high")
+        self.reference_high = high if type(high) in (float, int) and isfinite(high) and high > 0 else None
+        self._stop_hit = self.ctx.strategy_state.get("breakout_stop_hit") is True
+        if self._stop_hit:
+            self._exit_reason = BREAKOUT_STOP_REASON
+
+    async def _load_breakout_high(self) -> float | None:
+        try:
+            async with asyncio.timeout(5):
+                candles = await self.ctx.history("1", days=0)
+        except Exception as error:
+            self.ctx.log(f"09:22 reference candle unavailable: {error}", level=logging.WARNING)
+            return None
+        return next((candle.high for candle in candles
+                     if candle.start == self._breakout_start and isfinite(candle.high) and candle.high > 0), None)
+
+    def _refresh_breakout_high(self, now: datetime, *, trade: bool = False) -> None:
+        if self.reference_high is not None or now < self._breakout_from:
+            return
+        if self._capture_breakout and self._capture_high is not None:
+            # Let the first post-reference trade seal the live candle.
+            if not trade:
+                return
+            high = self._capture_high
+        else:
+            high = None
+            if self._high_task is not None:
+                if not self._high_task.done():
+                    return
+                high = self._high_task.result()
+                self._high_task = None
+            if high is None:
+                if now >= self._high_retry_at and (now < self._entry_deadline or self.ctx.position):
+                    self._high_retry_at = now + 5 * SECOND
+                    self._high_task = asyncio.create_task(self._load_breakout_high())
+                return
+        self.reference_high = high
+        self.ctx.checkpoint_in_background({"breakout_high": high})
+
+    def _entry_tick_fresh(self, second: datetime, tick: Tick, now: datetime) -> bool:
+        return (now < min(second + SECOND, self._entry_deadline)
+                and tick.received_ns is not None and monotonic_ns() < tick.received_ns + MAX_ENTRY_TICK_AGE_NS)
+
+    async def _execute(self, desired: int, reason: str, second: datetime, tick: Tick | None) -> None:
+        if desired and self.ctx.position:
+            return
+        await super()._execute(desired, reason, second, tick)
+
+    def _basket_can_enter(self) -> bool:
+        return (self.basket.halt_reason is None and self.ctx.auto_option_entry_enabled and self.priced
+                and not self._stop_hit and not self.points.has_entered)
+
+    def opening_ema_entry_allowed(self, side: Side, units: int) -> bool:
+        return side == Side.BUY and not self.ctx.position and super().opening_ema_entry_allowed(side, units)
+
+    def observe_target(self, price: float, second: datetime) -> None:
+        if (not self._stop_hit and self.reference_high is not None
+                and (self.ctx.position > 0 or self._entry_transition is not None or self.ctx.opening_ema_entry_pending)
+                and price <= round(self.reference_high - BREAKOUT_STOP_POINTS, 9)):
+            self._stop_hit = True
+            self._exit_reason = BREAKOUT_STOP_REASON
+            self.ctx.checkpoint_in_background({"breakout_stop_hit": True})
+        if self._stop_hit:
+            self._retry_breakout_stop(second)
+        else:
+            super().observe_target(price, second)
+
+    def _retry_breakout_stop(self, second: datetime) -> None:
+        if not (self.ctx.position > 0 or self.ctx.opening_ema_entry_pending):
+            return
+        now = utcnow()
+        if (not self.ctx.opening_exit_action_pending
+                and (self._exit_retry_at is None or now >= self._exit_retry_at)):
+            self._exit_retry_at = now + EXIT_RETRY
+            self._route(0, BREAKOUT_STOP_REASON, second)
+
+    async def on_tick(self, tick: Tick) -> None:
+        if tick.symbol != self.ctx.symbol or tick.traded_epoch is None or not isfinite(tick.price) or tick.price <= 0:
+            return
+        second = datetime.fromtimestamp(tick.traded_epoch, IST)
+        if second.date() > self._selection_day and second.time() >= MARKET_OPEN:
+            if not await self._waiting_on_legacy_stops(second):
+                self._route(0, SESSION_REASON, second)
+            return
+        if second.date() != self._selection_day or second.time() < ARM_AT or tick.traded_epoch < self._last_trade_epoch:
+            return
+        self._last_trade_epoch = tick.traded_epoch
+        if self.ctx.dropped_ticks != self._dropped_ticks:
+            self._dropped_ticks = self.ctx.dropped_ticks
+            if self.reference_high is None:
+                self._capture_breakout = False
+        if self._breakout_start <= second < self._breakout_from and self._capture_breakout:
+            self._capture_high = max(self._capture_high or 0, tick.price)
+        self._refresh_breakout_high(second, trade=True)
+        if await self._waiting_on_legacy_stops(second):
+            return
+        if second.time() >= EXIT_AT:
+            self.basket.halt(SESSION_REASON)
+        if self.basket.halt_reason is not None:
+            self._route(0, self.basket.halt_reason, second)
+            return
+        self.observe_target(tick.price, second)
+        if (self.reference_high is not None and tick.price > self.reference_high
+                and self._breakout_from <= second < self._entry_deadline
+                and not (self.ctx.position or self.ctx.order_pending)
+                and self._entry_tick_fresh(second, tick, utcnow()) and self._basket_can_enter()):
+            self._route(1, BREAKOUT_ENTRY_REASON, second, tick)
+
+    async def on_clock(self, now: datetime) -> None:
+        now = now.astimezone(IST)
+        if await self._waiting_on_legacy_stops(now):
+            return
+        if now.date() > self._selection_day and now.time() >= MARKET_OPEN:
+            self._route(0, SESSION_REASON, now)
+        elif now.date() == self._selection_day:
+            self._refresh_breakout_high(now)
+            if now.time() >= EXIT_AT:
+                self.basket.halt(SESSION_REASON)
+                self._route(0, self.basket.halt_reason, now)
+            elif self._stop_hit:
+                self._retry_breakout_stop(now)
+
+    async def on_stop(self) -> None:
+        if self._high_task is not None:
+            self._high_task.cancel()
+            await asyncio.gather(self._high_task, return_exceptions=True)
+        await super().on_stop()
+
+    def opening_status(self, now: datetime) -> str:
+        if self.basket.halt_reason is not None or now.astimezone(IST).time() >= EXIT_AT:
+            return self.basket.halt_reason or "Entry window closed"
+        if self._stop_hit:
+            return BREAKOUT_STOP_REASON
+        if self.reference_high is None:
+            return "Waiting for the completed 09:22 IST option candle"
+        return f"09:22 high {self.reference_high:.2f} · Stop {self.reference_high - BREAKOUT_STOP_POINTS:.2f}"

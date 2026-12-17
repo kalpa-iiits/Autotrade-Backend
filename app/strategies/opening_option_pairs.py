@@ -5,7 +5,7 @@ import logging
 from collections import defaultdict
 from contextlib import AsyncExitStack
 from datetime import date, datetime, time, timedelta
-from math import isfinite
+from math import floor, isfinite
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select
@@ -40,6 +40,7 @@ SELECT_AT = ARM_AT
 SELECTION_END = time(9, 21)
 RELEASE_AT = time(15, 30)
 STRIKE_STEP = 100
+STRIKE_OFFSET = 200
 
 
 def opening_lot_size(row: StrategyInstance, live_lot: int = 0) -> int:
@@ -65,13 +66,21 @@ def opening_quantity_settings(row: StrategyInstance, units: int | None, live_lot
             "fixed_quantity": units, "capital_per_trade": None}
 
 
-def select_pair(chain: list[OptionContract], spot: float, day: date) -> dict[str, OptionContract]:
+def select_pair(chain: list[OptionContract], spot: float, day: date, *,
+                legacy: bool = False) -> dict[str, OptionContract]:
     expiry = min((c.expiry for c in chain if c.expiry >= day), default=None)
     eligible = [c for c in chain if c.expiry == expiry and c.strike % STRIKE_STEP == 0]
-    call = min((c for c in eligible if c.kind == "CE" and spot - c.strike > STRIKE_STEP),
-               key=lambda c: (-c.strike, c.symbol), default=None)
-    put = min((c for c in eligible if c.kind == "PE" and c.strike - spot > STRIKE_STEP),
-              key=lambda c: (c.strike, c.symbol), default=None)
+    if legacy:
+        call = min((c for c in eligible if c.kind == "CE" and spot - c.strike > STRIKE_STEP),
+                   key=lambda c: (-c.strike, c.symbol), default=None)
+        put = min((c for c in eligible if c.kind == "PE" and c.strike - spot > STRIKE_STEP),
+                  key=lambda c: (c.strike, c.symbol), default=None)
+    else:
+        atm = STRIKE_STEP * floor((spot + STRIKE_STEP / 2) / STRIKE_STEP)
+        call = min((c for c in eligible if c.kind == "CE" and c.strike == atm - STRIKE_OFFSET),
+                   key=lambda c: c.symbol, default=None)
+        put = min((c for c in eligible if c.kind == "PE" and c.strike == atm + STRIKE_OFFSET),
+                  key=lambda c: c.symbol, default=None)
     if call is None or put is None:
         raise OrderError("No eligible CE and PE on the nearest NIFTY expiry")
     return {"CE": call, "PE": put}
@@ -87,7 +96,7 @@ class OpeningOptionPairs:
         self._chains: dict[int, tuple[Broker, list[OptionContract]]] = {}
         self._prepared: dict[int, Broker] = {}
         self._warm_options: dict[int, set[str]] = {}
-        self._selections: dict[int, tuple[dict[str, OptionContract], tuple[float, int]]] = {}
+        self._selection_snapshots: dict[int, tuple[float, int]] = {}
         self._started_accounts: set[int] = set()
         self.ema_baskets: dict[tuple[int, str, date], "LiveEmaBasket"] = {}
         self.hedge_armed_units: dict[int, dict[str, int]] = {}
@@ -362,7 +371,7 @@ class OpeningOptionPairs:
         if self._day != now.date():
             await self._release_spot_watches()
             self._chains.clear()
-            self._selections.clear()
+            self._selection_snapshots.clear()
             self._started_accounts.clear()
             self.ema_baskets = {key: value for key, value in self.ema_baskets.items() if key[-1] == now.date()}
             self._day = now.date()
@@ -396,7 +405,10 @@ class OpeningOptionPairs:
                     if pending:
                         await self._warm_spot(account_id, broker)
                         chain = await self._chain(account_id, broker)
-                        await self._warm_option_books(account_id, broker, chain, now.date())
+                        await self._warm_option_books(
+                            account_id, broker, chain, now.date(),
+                            legacy=all(row.deployment_key in RETIRED_AUTO_LEGS for row in pending),
+                        )
                     return
                 if pending:
                     ready.extend(await self._select_unbound(account_id, broker, pending, bound, now.date()))
@@ -413,7 +425,7 @@ class OpeningOptionPairs:
                 else:
                     log.debug("Prewarming NIFTY options for %s: %s", account_id, exc)
             finally:
-                if not armed or account_id in self._selections or not pending:
+                if not armed or account_id in self._selection_snapshots or not pending:
                     if prepared := self._prepared.pop(account_id, None):
                         await self._release_prepared(account_id, prepared)
 
@@ -441,14 +453,15 @@ class OpeningOptionPairs:
             raise
         self._prepared[account_id] = broker
 
-    async def _warm_option_books(self, account_id: int, broker: Broker, chain: list[OptionContract], day: date) -> None:
+    async def _warm_option_books(self, account_id: int, broker: Broker, chain: list[OptionContract],
+                                 day: date, *, legacy: bool) -> None:
         now = db.utcnow().astimezone(IST)
         remaining = (datetime.combine(day, SELECT_AT, IST) - now).total_seconds()
         snapshot = broker.stream_index_snapshot(NIFTY_SPOT)
         if (remaining <= 1 or snapshot is None or not isfinite(snapshot[0]) or snapshot[0] <= 0
                 or not 0 <= now.timestamp() - snapshot[1] <= 15):
             return
-        pair = select_pair(chain, snapshot[0], day)
+        pair = select_pair(chain, snapshot[0], day, legacy=legacy)
         wanted = {contract.symbol for contract in pair.values()}
         previous = self._warm_options.get(account_id, set())
         unconfirmed = getattr(broker, "unconfirmed_subscriptions", None)
@@ -475,8 +488,8 @@ class OpeningOptionPairs:
     async def _select_unbound(self, account_id: int, broker: Broker, rows: list[StrategyInstance],
                               bound: list[StrategyInstance], day: date) -> list[StrategyInstance]:
         try:
-            selection = self._selections.get(account_id)
-            if selection is None:
+            snapshot = self._selection_snapshots.get(account_id)
+            if snapshot is None:
                 # If the app restarted mid-selection, finish from the snapshot already saved by
                 # an eligible peer so a later tick cannot change the counterpart's contract.
                 for row in bound:
@@ -488,26 +501,30 @@ class OpeningOptionPairs:
                 else:
                     await self._warm_spot(account_id, broker)
                     snapshot = await self._snapshot(broker, day)
-                contracts = await self._chain(account_id, broker)
-                try:
-                    pair = select_pair(contracts, snapshot[0], day)
-                except OrderError:
-                    self._chains.pop(account_id, None)
-                    raise
-                selection = self._selections[account_id] = (pair, snapshot)
+            contracts = await self._chain(account_id, broker)
         except Exception as exc:
             await self._selection_failed(rows, str(exc) or type(exc).__name__)
             return []
 
-        pair, snapshot = selection
-        ready = []
+        groups = defaultdict(list)
         for row in rows:
+            groups[PAIR_BY_LEG[row.deployment_key]].append(row)
+        ready = []
+        for parent, legs in groups.items():
             try:
-                await self._bind(row, pair[SIDES[row.deployment_key]], day.isoformat(), snapshot)
-            except Exception as exc:
-                await self._selection_failed([row], str(exc) or type(exc).__name__)
-            else:
-                ready.append(row)
+                pair = select_pair(contracts, snapshot[0], day, legacy=parent != AUTO_OPTION_PAIR_KEY)
+            except OrderError as exc:
+                self._chains.pop(account_id, None)
+                await self._selection_failed(legs, str(exc))
+                continue
+            self._selection_snapshots[account_id] = snapshot
+            for row in legs:
+                try:
+                    await self._bind(row, pair[SIDES[row.deployment_key]], day.isoformat(), snapshot)
+                except Exception as exc:
+                    await self._selection_failed([row], str(exc) or type(exc).__name__)
+                else:
+                    ready.append(row)
         return ready
 
     async def _chain(self, account_id: int, broker: Broker) -> list[OptionContract]:

@@ -10,8 +10,9 @@ from app.brokers import OrderError
 from app.brokers.base import Depth, OptionContract
 from app.core import broker_service, db
 from app.core.preflight import check_opening_strategy_restart
-from app.orders.schemas import OrderType, Side
+from app.orders.schemas import OrderStatus, OrderType, Side
 from app.strategies import runner as runner_module
+from app.strategies.builtin import nifty_opening_ema_auto as ema_live
 from app.strategies.builtin import nifty_open_reference_futures as opening
 from app.strategies.opening_option_pairs import (
     LEG_KEYS, NIFTY_SPOT, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, RELEASE_AT, SIDES, select_pair,
@@ -29,11 +30,18 @@ def option(strike, kind, expiry=EXPIRY):
     return OptionContract(f"NSE:NIFTY26DEC{strike}{kind}", kind, strike, expiry, 65)
 
 
-def test_strikes_are_on_grid_strictly_over_100_itm_for_same_expiry():
+def test_strikes_are_200_itm_from_nearest_100_atm_for_same_expiry():
     chain = [option(strike, kind) for strike in range(24_100, 24_601, 50) for kind in LEG_KEYS]
-    chain.append(option(24_300, "CE", EXPIRY + timedelta(days=7)))
-    assert select_pair(chain, 24_342, SELECTION.date()) == {"CE": option(24_200, "CE"), "PE": option(24_500, "PE")}
-    assert select_pair(chain, 24_300, SELECTION.date()) == {"CE": option(24_100, "CE"), "PE": option(24_500, "PE")}
+    chain.append(option(24_100, "CE", EXPIRY + timedelta(days=7)))
+    assert select_pair(chain, 24_349.99, SELECTION.date()) == {
+        "CE": option(24_100, "CE"), "PE": option(24_500, "PE"),
+    }
+    assert select_pair(chain, 24_350, SELECTION.date()) == {
+        "CE": option(24_200, "CE"), "PE": option(24_600, "PE"),
+    }
+    chain.remove(option(24_100, "CE"))
+    with pytest.raises(OrderError, match="nearest NIFTY expiry"):
+        select_pair(chain, 24_349.99, SELECTION.date())
 
 
 def test_release_restart_leaves_armed_strategies_online_in_session(client, monkeypatch):
@@ -107,11 +115,11 @@ def test_catalog_has_one_opening_reference_entry_and_keeps_direct_manual_access(
     assert client.get(f"{url}/{OPEN_REFERENCE_KEY}", headers=AUTH).json()["key"] == OPEN_REFERENCE_KEY
     detail = client.get(f"{url}/{OPEN_REFERENCE_TP50_KEY}", headers=AUTH).json()
     auto = detail["opening_option_details"]
-    assert "long or short" in auto["description"]
-    assert {rule["kind"] for rule in auto["rules"]} >= {"entry_long", "entry_short", "exit"}
+    assert "09:22 IST" in auto["description"]
+    assert {rule["kind"] for rule in auto["rules"]} == {"filter", "entry_long", "exit"}
     assert {param["name"]: param["value"] for param in auto["params"]} == {
-        "selection_time": "09:20", "ema_length": 100, "evaluation_start": "09:20:01 IST",
-        "trade_target": 50, "basket_target": 100, "session_exit": "15:00",
+        "selection_time": "09:20", "reference_candle": "09:22", "evaluation_start": "09:23:00 IST", "stop_offset": 5,
+        "trade_target": 50, "session_exit": "15:00",
     }
     assert all(rule["kind"] != "entry_short" for rule in detail["rules"])
 
@@ -126,7 +134,8 @@ def test_target_variants_share_preopen_snapshot_but_keep_separate_settings(clien
     monkeypatch.setattr(broker, "subscribe", AsyncMock())
     monkeypatch.setattr(broker, "unsubscribe", AsyncMock())
     call, put = option(24_200, "CE"), option(24_500, "PE")
-    chain = AsyncMock(return_value=[call, put])
+    active_call = option(24_100, "CE")
+    chain = AsyncMock(return_value=[call, put, active_call])
     snapshot = Mock(return_value=(24_342, int((SELECTION - timedelta(seconds=6)).timestamp())))
     monkeypatch.setattr(broker, "get_option_contracts", chain)
     monkeypatch.setattr(broker, "stream_index_snapshot", snapshot)
@@ -137,11 +146,11 @@ def test_target_variants_share_preopen_snapshot_but_keep_separate_settings(clien
     snapshot.assert_called_once_with(NIFTY_SPOT)
     chain.assert_awaited_once_with(NIFTY_SPOT)
     assert {request.args[0] for request in runner.start.await_args_list} == {row.id for row in original + copy}
-    for rows, ce_units in ((original, 65), (copy, 130)):
+    for rows, ce_units, expected_call in ((original, 65, call), (copy, 130, active_call)):
         instances = [client.get(f"/api/strategies/{row.id}", headers=AUTH).json() for row in rows]
         legs = {leg["opening_option"]["side"]: leg for leg in instances}
         assert legs["CE"]["fixed_quantity"] == ce_units
-        assert (legs["CE"]["symbol"], legs["PE"]["symbol"]) == (call.symbol, put.symbol)
+        assert (legs["CE"]["symbol"], legs["PE"]["symbol"]) == (expected_call.symbol, put.symbol)
 
 
 @pytest.mark.parametrize("failure", ["connection", "spot subscription", "snapshot", "chain", "option subscription"])
@@ -150,9 +159,9 @@ def test_transient_preopen_selection_failure_retries_both_variants(client, monke
     service = runtime(client).service
     broker = service.broker
     now = [SELECTION]
-    call, put = option(24_200, "CE"), option(24_500, "PE")
+    call, put = option(24_100, "CE"), option(24_500, "PE")
     chain = AsyncMock(return_value=[call, put])
-    snapshot = Mock(return_value=(24_342, int(SELECTION.timestamp())))
+    snapshot = Mock(return_value=(24_300, int(SELECTION.timestamp())))
     rejected = False
 
     async def subscribe(symbols):
@@ -203,8 +212,8 @@ def test_preopen_retries_one_unsettled_leg_without_restarting_ready_legs(client,
     for module in (db, opening, runner_module):
         monkeypatch.setattr(module, "utcnow", lambda: now[0])
     monkeypatch.setattr(service, "name", "fyers")
-    call, put = option(24_200, "CE"), option(24_500, "PE")
-    snapshot = Mock(return_value=(24_342, int(SELECTION.timestamp())))
+    call, put = option(24_100, "CE"), option(24_500, "PE")
+    snapshot = Mock(return_value=(24_300, int(SELECTION.timestamp())))
     subscribe = AsyncMock()
     monkeypatch.setattr(broker, "stream_index_snapshot", snapshot)
     monkeypatch.setattr(broker, "get_option_contracts", AsyncMock(return_value=[call, put]))
@@ -232,7 +241,7 @@ def test_preopen_retries_one_unsettled_leg_without_restarting_ready_legs(client,
 
     # Simulate loss of the in-memory selection cache. The successful sibling's persisted
     # snapshot supplies the same strike for the previously blocked leg.
-    runner.opening_options._selections.clear()
+    runner.opening_options._selection_snapshots.clear()
     unsettled.clear()
     start.reset_mock()
     subscribe.reset_mock()
@@ -251,7 +260,7 @@ def test_selector_does_not_launch_workers_after_option_subscription_crosses_open
     service = runtime(client).service
     broker = service.broker
     now = [SELECTION]
-    call, put = option(24_200, "CE"), option(24_500, "PE")
+    call, put = option(24_100, "CE"), option(24_500, "PE")
     monkeypatch.setattr(db, "utcnow", lambda: now[0])
     monkeypatch.setattr(service, "name", "fyers")
     monkeypatch.setattr(broker, "get_option_contracts", AsyncMock(return_value=[call, put]))
@@ -275,7 +284,7 @@ def test_selector_retries_unconfirmed_subscription_even_with_another_watcher(cli
     runner = client.app.state.strategy_runner
     service = runtime(client).service
     broker = service.broker
-    call, put = option(24_200, "CE"), option(24_500, "PE")
+    call, put = option(24_100, "CE"), option(24_500, "PE")
     monkeypatch.setattr(db, "utcnow", lambda: SELECTION)
     monkeypatch.setattr(service, "name", "fyers")
     service.add_watcher(lambda: {call.symbol, put.symbol})
@@ -300,8 +309,8 @@ def test_selector_warms_provisional_option_books_before_0920_without_binding_str
     broker = service.broker
     now = [SELECTION - timedelta(seconds=10)]
     spot = [24_342]
-    call, put = option(24_200, "CE"), option(24_500, "PE")
-    selected_call, selected_put = option(24_300, "CE"), option(24_600, "PE")
+    call, put = option(24_100, "CE"), option(24_500, "PE")
+    selected_call, selected_put = option(24_200, "CE"), option(24_600, "PE")
     monkeypatch.setattr(db, "utcnow", lambda: now[0])
     monkeypatch.setattr(service, "name", "fyers")
     monkeypatch.setattr(broker, "get_option_contracts", AsyncMock(return_value=[call, put, selected_call, selected_put]))
@@ -327,7 +336,95 @@ def test_selector_warms_provisional_option_books_before_0920_without_binding_str
     assert {row["symbol"] for row in instances} == {selected_call.symbol, selected_put.symbol}
 
 
-@pytest.mark.parametrize("deployment_key", [OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY])
+@pytest.mark.parametrize("ce_hits_target", [False, True])
+@pytest.mark.parametrize("broker_name", ["fyers", "arrow"])
+def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
+    client, monkeypatch, ce_hits_target, broker_name,
+):
+    runner = client.app.state.strategy_runner
+    service = runtime(client).service
+    broker = service.broker
+    now = [SELECTION]
+    for module in (db, opening, runner_module, broker_service, ema_live):
+        monkeypatch.setattr(module, "utcnow", lambda: now[0])
+    receipt = monotonic_ns()
+    for module in (runner_module, ema_live):
+        monkeypatch.setattr(module, "monotonic_ns", lambda: receipt)
+    monkeypatch.setattr(service, "name", broker_name)
+    monkeypatch.setattr(service._orders_limit, "acquire", AsyncMock())
+    call, put = option(24_100, "CE"), option(24_500, "PE")
+    if broker_name == "arrow":
+        call = replace(call, symbol="NFO:NIFTY15DEC26C24100")
+        put = replace(put, symbol="NFO:NIFTY15DEC26P24500")
+    monkeypatch.setattr(broker, "get_option_contracts", AsyncMock(return_value=[call, put]))
+    monkeypatch.setattr(broker, "get_lot_size", AsyncMock(return_value=65))
+    monkeypatch.setattr(broker, "get_tick_size", AsyncMock(return_value=0.05))
+    monkeypatch.setattr(broker, "stream_index_snapshot", Mock(return_value=(24_342, int(SELECTION.timestamp()))))
+
+    unavailable_books = set()
+
+    def book(symbol, **kwargs):
+        if symbol in unavailable_books:
+            return None
+        price = broker.prices[symbol]
+        return Depth(bid=price, ask=price, source="stream", age_ms=0)
+
+    monkeypatch.setattr(broker, "stream_depth_snapshot", book)
+    broker.prices.update({call.symbol: 100, put.symbol: 200})
+    rows = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 65, "PE": 130})
+    run(client, runner.opening_options.prepare, SELECTION)
+    ce, pe = (runner.running[row.id] for row in rows)
+
+    async def trade(inst, offset, price):
+        now[0] = SELECTION + timedelta(seconds=offset)
+        broker.prices[inst.symbol] = price
+        await runner.on_tick(ACCOUNT, inst.symbol, price, at=now[0], received_ns=receipt,
+                             traded_epoch=int(now[0].timestamp()))
+        async with asyncio.timeout(2):
+            await inst.ticks.join()
+            if action := inst.strategy.ctx.opening_exit_action:
+                await asyncio.shield(action)
+        await broker._drain_order_updates()
+        await runner.drain()
+
+    run(client, trade, ce, 119, 150)
+    run(client, trade, ce, 120, 100)
+    run(client, trade, pe, 121, 200)
+    run(client, trade, ce, 179, 99)
+    assert not broker.orders
+
+    run(client, trade, ce, 180, 100)
+    run(client, trade, pe, 180, 180)
+    assert not broker.orders
+    unavailable_books.add(put.symbol)
+    run(client, trade, ce, 180, 102)
+    assert (ce.position, pe.position) == (65, 0)
+    unavailable_books.clear()
+    unavailable_books.add(call.symbol)
+    run(client, trade, pe, 180, 205)
+    assert (ce.position, pe.position) == (65, 130)
+    assert [order.side for order in broker.orders.values()] == [Side.BUY, Side.BUY]
+    unavailable_books.clear()
+
+    run(client, trade, pe, 181, 195.05)
+    if ce_hits_target:
+        run(client, trade, ce, 181, 170)
+        assert ce.strategy.points.realized == pytest.approx(68)
+        run(client, trade, pe, 182, 240)
+        assert (ce.position, pe.position) == (0, 130)
+        assert ce.strategy.basket.halt_reason is None
+    else:
+        run(client, trade, ce, 181, 95.05)
+        assert (ce.position, pe.position) == (65, 130)
+        run(client, trade, ce, 181, 95)
+    run(client, trade, pe, 183, 195)
+    assert (ce.position, pe.position) == (0, 0)
+    run(client, trade, ce, 184, 102)
+    run(client, trade, pe, 184, 205)
+    assert len(broker.orders) == 4
+
+
+@pytest.mark.parametrize("deployment_key", [OPEN_REFERENCE_KEY])
 @pytest.mark.parametrize("direction", [1, -1])
 @pytest.mark.parametrize("broker_name", ["fyers", "arrow"])
 def test_auto_basket_reverses_and_halts_at_combined_target(client, monkeypatch, deployment_key, direction, broker_name):
