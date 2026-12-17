@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta
 from math import isfinite
 
 from app.brokers.base import OptionContract
+from app.strategies.instruments import option_side
 from app.strategies.base import OptionEntryLimits
 from app.strategies.builtin.nifty_trailing_reversal_itm_option_seller import (
     EXPIRY_EXIT_TIME,
@@ -397,7 +398,7 @@ class SyntheticWeeklyOptionLegs(ShortWeeklyOptionLegs):
     def _option_positions(self) -> dict[str, int]:
         return {
             symbol: quantity for symbol, quantity in self._ctx.positions.items()
-            if quantity and symbol.endswith(("CE", "PE"))
+            if quantity and option_side(symbol) is not None
         }
 
     def _actual_direction(self) -> int:
@@ -405,16 +406,16 @@ class SyntheticWeeklyOptionLegs(ShortWeeklyOptionLegs):
         quantity = self.option_quantity
         if (
             len(positions) == 3
-            and sum(q == quantity and s.endswith("CE") for s, q in positions.items()) == 1
-            and sum(q == -quantity and s.endswith("PE") for s, q in positions.items()) == 1
-            and sum(q == quantity and s.endswith("PE") for s, q in positions.items()) == 1
+            and sum(q == quantity and option_side(s) == "CE" for s, q in positions.items()) == 1
+            and sum(q == -quantity and option_side(s) == "PE" for s, q in positions.items()) == 1
+            and sum(q == quantity and option_side(s) == "PE" for s, q in positions.items()) == 1
         ):
             return 1
         if (
             len(positions) == 3
-            and sum(q == -quantity and s.endswith("CE") for s, q in positions.items()) == 1
-            and sum(q == quantity and s.endswith("PE") for s, q in positions.items()) == 1
-            and sum(q == quantity and s.endswith("CE") for s, q in positions.items()) == 1
+            and sum(q == -quantity and option_side(s) == "CE" for s, q in positions.items()) == 1
+            and sum(q == quantity and option_side(s) == "PE" for s, q in positions.items()) == 1
+            and sum(q == quantity and option_side(s) == "CE" for s, q in positions.items()) == 1
         ):
             return -1
         return 0
@@ -482,11 +483,11 @@ class SyntheticWeeklyOptionLegs(ShortWeeklyOptionLegs):
             }
             if any(value is not None and not isinstance(value, str) for value in symbols.values()):
                 return None
-            if symbols["CE"] is not None and not symbols["CE"].endswith("CE"):
+            if symbols["CE"] is not None and option_side(symbols["CE"]) != "CE":
                 return None
-            if symbols["PE"] is not None and not symbols["PE"].endswith("PE"):
+            if symbols["PE"] is not None and option_side(symbols["PE"]) != "PE":
                 return None
-            if symbols["HEDGE"] is not None and not symbols["HEDGE"].endswith(("CE", "PE")):
+            if symbols["HEDGE"] is not None and option_side(symbols["HEDGE"]) is None:
                 return None
             obsolete = state.get("obsolete_hedge_symbol")
             if obsolete is not None and not isinstance(obsolete, str):
@@ -552,7 +553,7 @@ class SyntheticWeeklyOptionLegs(ShortWeeklyOptionLegs):
                     pe_symbol, "PE", self.active_strike, self.active_expiry, lot,
                 )
             if hedge_symbol:
-                hedge_kind = "CE" if hedge_symbol.endswith("CE") else "PE"
+                hedge_kind = "CE" if option_side(hedge_symbol) == "CE" else "PE"
                 hedge_strike = self.active_strike + (
                     self.hedge_points if hedge_kind == "CE" else -self.hedge_points
                 )
@@ -585,7 +586,7 @@ class SyntheticWeeklyOptionLegs(ShortWeeklyOptionLegs):
         )
         actual = {
             symbol: int(held) for symbol, held in positions.items()
-            if held and symbol.endswith(("CE", "PE"))
+            if held and option_side(symbol) is not None
         }
         return actual == expected
 
@@ -1285,7 +1286,7 @@ class NiftyAdaptivePremiumReset13LStrategy(NiftyTrailingReversalOptimizedITMOpti
         positions = {
             symbol: int(quantity)
             for symbol, quantity in getattr(raw_ctx, "positions", {}).items()
-            if quantity and symbol.endswith(("CE", "PE"))
+            if quantity and option_side(symbol) is not None
         }
         pending = bool(getattr(raw_ctx, "order_pending", False))
         entry_pending = bool(getattr(raw_ctx, "entry_order_pending", False))

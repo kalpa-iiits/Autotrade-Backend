@@ -55,7 +55,7 @@ from app.strategies.backtest import Backtester
 from app.strategies.base import ENTRY_LEDGER_PAUSED, TIMEFRAMES, OptionEntryLimits, Strategy, Tick
 from app.strategies.broker_exit_reconciliation import EXIT_RECONCILIATION_SOURCE, attribute_broker_exits
 from app.strategies.deployment import Deployment
-from app.strategies.instruments import NIFTY_OPTION_SYMBOL, OPTION_SYMBOL
+from app.strategies.instruments import ARROW_FUTURE, NIFTY_OPTION_SYMBOL, OPTION_SYMBOL
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.strategies.opening_option_pairs import (
     BROKER_STOP_REASON, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, PAIR_BY_LEG, RETIRED_AUTO_LEGS, SIDES,
@@ -1096,12 +1096,31 @@ class StrategyContext:
             )
             return dict(rows.all())
 
-    async def fyers_position_quantity(self, symbol: str, product: Product) -> int:
-        """Read FYERS' exact product position before a strategy submits a closing order."""
+    async def broker_position_quantity(self, symbol: str, product: Product) -> int:
+        """Read the exact broker product position before submitting a closing order."""
         service = self._runner.service(self._inst.account_id)
-        if service is None or service.name != "fyers":
-            raise OrderError("FYERS position verification requires a connected FYERS account")
-        return await service.require().get_position_quantity(symbol, product)
+        broker = service.broker if service is not None else None
+        if broker is None or not (lookup := getattr(broker, "get_position_quantity", None)):
+            raise OrderError("The connected broker does not provide exact product positions")
+        return await lookup(symbol, product)
+
+    async def wait_for_arrow_close_record(self, symbol: str, deadline_ns: int) -> bool:
+        """Let the terminal close reach the ledger before sending an Arrow reversal."""
+        service = self._runner.service(self._inst.account_id)
+        if service is None or service.broker is None:
+            return False
+        remaining = (deadline_ns - monotonic_ns()) / 1e9
+        if remaining <= 0:
+            return False
+        try:
+            async with asyncio.timeout(remaining):
+                await service.broker._drain_order_updates()
+                tail = self._runner._intent_persistence_tails.get((self._inst.account_id, symbol))
+                if tail is not None:
+                    await asyncio.shield(tail)
+        except TimeoutError:
+            return False
+        return service.records_reliable()
 
     async def option_greeks(self, expiry: date):
         """Live option Greeks for the instance's underlying and selected expiry."""
@@ -3531,9 +3550,10 @@ class StrategyRunner:
             if dep.strategy.keep_running_on_reconciliation_error:
                 raise ReconciliationDeferred("Broker account is unavailable for reconciliation")
             raise StrategyError("Its broker account is not available (deleted?)")
-        broker_name = dep.strategy.required_execution_broker
-        if broker_name is not None and service.name != broker_name:
-            raise StrategyError(f"This strategy requires a live {broker_name.upper()} account")
+        brokers = dep.strategy.required_execution_brokers
+        if brokers and service.name not in brokers:
+            names = " or ".join(broker.upper() for broker in brokers)
+            raise StrategyError(f"This strategy requires a live {names} account")
         keep_active = dep.strategy.keep_running_on_reconciliation_error
         try:
             await self._reconcile_startup(config, service, attribute_exits=not keep_active)
@@ -3549,7 +3569,7 @@ class StrategyRunner:
                 inst.lot_size = await service.broker.get_lot_size(config.symbol) or 1
             elif dep.strategy.uses_instrument_lot(config.symbol):
                 broker_lot = await service.broker.get_lot_size(config.symbol)
-                derivative = OPTION_SYMBOL.search(config.symbol) or config.symbol.endswith("FUT")
+                derivative = OPTION_SYMBOL.search(config.symbol) or config.symbol.endswith("FUT") or ARROW_FUTURE.fullmatch(config.symbol)
                 inst.lot_size = broker_lot or (0 if derivative else 1)
         (inst.position, inst.positions, inst.filled, inst.pending_order_ids,
          inst.last_fill_price, inst.entry_fill_at, inst.entry_order_id,

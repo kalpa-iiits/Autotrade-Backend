@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 # pre-open are not tradable prices for F&O (orders sent then are refused), so live
 # strategies ignore ticks stamped before this.
 MARKET_OPEN = time(9, 15)
+OPENING_EXECUTION_BROKERS = ("fyers", "arrow")
 
 ENTRY_LEDGER_PAUSED = "Trade ledger has queued or unsaved order updates (see /health); entries paused"
 
@@ -187,7 +188,7 @@ class Strategy(ABC):
     fast_reversal_ledger: ClassVar[bool] = False
     # Some strategies depend on execution features of a specific broker adapter.
     # Strategy Tester can still read historical data from other supported brokers.
-    required_execution_broker: ClassVar[str | None] = None
+    required_execution_brokers: ClassVar[tuple[str, ...]] = ()
     # A strategy with a hard local deadline may request a faster idle clock without increasing
     # polling frequency for every other deployment.
     clock_interval: ClassVar[float | None] = None

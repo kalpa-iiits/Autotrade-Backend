@@ -28,6 +28,7 @@ from app.core.http import broker_errors, broker_or_503
 from app.strategies.backtest import DEFAULT_CAPITAL, DEFAULT_SIZE_PCT, DEPLOYMENT_SIZE, Backtester, BacktestError, Run
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import search_future_instruments, search_instruments, search_option_instruments
+from app.strategies.base import OPENING_EXECUTION_BROKERS
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.strategies.opening_ema_basket import ARM_AT, BASKET_TARGET, EMA_LENGTH, EXIT_AT, SIGNALS_FROM, TRADE_TARGET
 from app.strategies.opening_option_pairs import (
@@ -622,8 +623,8 @@ async def arm_opening_option_pair(request: Request, body: OpeningOptionPairCreat
     account = await store.get_account(body.account_id)
     if not owns(user, account):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")
-    if account.broker != "fyers":
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Auto CE + PE requires a FYERS account")
+    if account.broker not in OPENING_EXECUTION_BROKERS:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Auto CE + PE requires a FYERS or Arrow account")
     runner = _runner(request)
     _deployment(runner, body.deployment_key)
     if body.deployment_key != AUTO_OPTION_PAIR_KEY:

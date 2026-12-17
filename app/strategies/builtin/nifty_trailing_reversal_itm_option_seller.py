@@ -14,6 +14,7 @@ from pydantic import Field
 
 from app.brokers.base import OptionContract
 from app.orders.schemas import Product
+from app.strategies.instruments import option_side
 from app.strategies.base import MARKET_OPEN, Tick
 from app.strategies.builtin.intraday_breakout_options import pick_contract
 from app.strategies.builtin.nifty_trailing_reversal_optimized import IST, NiftyTrailingReversalOptimized
@@ -186,17 +187,17 @@ class ShortWeeklyOptionLegs:
 
     def _short_options(self) -> dict[str, int]:
         return {s: q for s, q in self._ctx.positions.items()
-                if q < 0 and s.endswith(("CE", "PE"))}
+                if q < 0 and option_side(s) is not None}
 
     def _long_options(self) -> dict[str, int]:
         return {s: q for s, q in self._ctx.positions.items()
-                if q > 0 and s.endswith(("CE", "PE"))}
+                if q > 0 and option_side(s) is not None}
 
     def _actual_direction(self) -> int:
         positions = self._short_options()
-        if any(s.endswith("PE") for s in positions):
+        if any(option_side(s) == "PE" for s in positions):
             return 1
-        if any(s.endswith("CE") for s in positions):
+        if any(option_side(s) == "CE" for s in positions):
             return -1
         return 0
 
@@ -665,7 +666,7 @@ class ShortWeeklyOptionLegs:
 
     async def request_reset(self, now: datetime) -> None:
         kind = self._kind(self.desired_direction)
-        current = next((s for s in self._short_options() if s.endswith(kind)), None)
+        current = next((s for s in self._short_options() if option_side(s) == kind), None)
         if (current is None or self.frozen is None
                 or not await self._prepare(
                     kind, now, "reset", exact_expiry=self.frozen.expiry,
@@ -679,7 +680,7 @@ class ShortWeeklyOptionLegs:
         if self._ctx.order_pending or not self.desired_direction or self.replace_symbol:
             return
         kind = self._kind(self.desired_direction)
-        current = next((s for s in self._short_options() if s.endswith(kind)), None)
+        current = next((s for s in self._short_options() if option_side(s) == kind), None)
         if current is None or self.frozen is None:
             return
         # Once a crossing is observed it is durable. A missing replacement quote must delay,
@@ -731,7 +732,7 @@ class ShortWeeklyOptionLegs:
         def keep_rank(item: tuple[str, int]) -> tuple:
             symbol, quantity = item
             contract = self.contracts_by_symbol.get(symbol)
-            correct_kind = symbol.endswith(wanted)
+            correct_kind = option_side(symbol) == wanted
             frozen_expiry = bool(
                 contract and self.frozen and contract.expiry == self.frozen.expiry
             )
@@ -806,7 +807,7 @@ class ShortWeeklyOptionLegs:
             if self.roll_after is not None:
                 self.pending_contract = self.pending_hedge_contract = self.pending_reason = None
             positions = self._short_options()
-        obsolete = next((s for s in positions if not s.endswith(wanted)), None)
+        obsolete = next((s for s in positions if option_side(s) != wanted), None)
         if obsolete is not None:
             if self.pending_contract is None:
                 held_contract = self.contracts_by_symbol.get(obsolete)
@@ -821,10 +822,10 @@ class ShortWeeklyOptionLegs:
                 ):
                     return
             await self._buy_overnight(
-                abs(positions[obsolete]), f"{reason}; cover obsolete {obsolete[-2:]}", obsolete,
+                abs(positions[obsolete]), f"{reason}; cover obsolete {option_side(obsolete)}", obsolete,
             )
             return
-        held = next(((s, q) for s, q in positions.items() if s.endswith(wanted)), None)
+        held = next(((s, q) for s, q in positions.items() if option_side(s) == wanted), None)
         if held is not None:
             symbol, quantity = held
             # Reconcile both legs against one size snapshot.  When increasing exposure, establish

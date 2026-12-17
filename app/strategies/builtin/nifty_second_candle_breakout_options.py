@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.brokers import OrderError
 from app.brokers.base import Candle, OptionContract, OptionGreeks
 from app.orders.schemas import Product
+from app.strategies.instruments import option_side
 from app.strategies.base import OptionEntryLimits, Strategy, Tick, before_market_open
 
 
@@ -147,7 +148,7 @@ class HalfDeltaOptionLegs:
         candidates = [
             symbol
             for symbol, quantity in positions.items()
-            if quantity > 0 and symbol != primary and symbol.endswith(("CE", "PE"))
+            if quantity > 0 and symbol != primary and option_side(symbol) is not None
         ]
         if len(candidates) == 1:
             self.held = candidates[0]
@@ -307,7 +308,7 @@ class HalfDeltaOptionLegs:
                     books.append(f"{kind} {symbol} bid {quote.bid:g} ask {quote.ask:g}")
             if len(books) == 2:
                 self._verified_bbo_symbols = symbols
-                self._ctx.log("FYERS WebSocket BBO ready | " + " | ".join(books))
+                self._ctx.log("Broker WebSocket BBO ready | " + " | ".join(books))
                 return
             await asyncio.sleep(0.2)
 
@@ -324,10 +325,10 @@ class HalfDeltaOptionLegs:
     def position(self) -> int:
         units = self._ctx.position
         held = self._refresh_held()
-        return -units if units and held and held.endswith("PE") else units
+        return -units if units and held and option_side(held) == "PE" else units
 
     def signal_direction(self, symbol: str) -> int:
-        return -1 if symbol.endswith("PE") else 1
+        return -1 if option_side(symbol) == "PE" else 1
 
     @property
     def last_fill_price(self) -> None:
@@ -657,7 +658,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
     async def _contain_pending_entry(self, reason: str) -> None:
         held = self.ctx._refresh_held() if isinstance(self.ctx, HalfDeltaOptionLegs) else None
         now = datetime.now(IST)
-        if held and held.endswith(("CE", "PE")):
+        if held and option_side(held) is not None:
             self._direction = self.ctx.signal_direction(held)
             self._entry_pending_direction = self._direction
         self._entry_minute = self._entry_minute or _minute_start(now)
@@ -670,7 +671,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
 
     async def _contain_uncheckpointed_position(self, reason: str) -> None:
         held = self.ctx._refresh_held() if isinstance(self.ctx, HalfDeltaOptionLegs) else None
-        if not held or not held.endswith(("CE", "PE")):
+        if not held or option_side(held) is None:
             raise RuntimeError(
                 "broker option position exists but its contract symbol cannot be recovered safely"
             )
@@ -741,7 +742,7 @@ class NiftySecondCandleBreakoutOptions(Strategy):
             or self._exit_reason is not None
             or self._cancel_only
             or not isinstance(held, str)
-            or not held.endswith(("CE", "PE"))
+            or option_side(held) is None
             or self.ctx.signal_direction(held) != self._direction
         ):
             raise RuntimeError("entry risk state is incomplete; refusing broker submission")

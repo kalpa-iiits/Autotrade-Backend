@@ -9,6 +9,7 @@ from datetime import datetime, time
 
 from app.brokers.base import OptionContract
 from app.orders.schemas import Product
+from app.strategies.instruments import option_side
 from app.strategies.base import OptionEntryLimits
 from app.strategies.builtin.nifty_second_candle_breakout_options import (
     IST,
@@ -58,7 +59,7 @@ class ShortITMOptionLegs(HalfDeltaOptionLegs):
         positions = self._ctx.positions
         if self.held and positions.get(self.held):
             return self.held
-        candidates = [symbol for symbol, size in positions.items() if size and symbol.endswith(("CE", "PE"))]
+        candidates = [symbol for symbol, size in positions.items() if size and option_side(symbol) is not None]
         if len(candidates) > 1:
             raise RuntimeError("Multiple owned breakout contracts found during option reconciliation")
         if candidates:

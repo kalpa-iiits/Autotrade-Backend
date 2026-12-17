@@ -1,4 +1,4 @@
-"""One account-level hedge book for the FYERS opening-reference strategies."""
+"""One account-level hedge book for the opening-reference strategies."""
 
 import re
 from collections import defaultdict
@@ -8,7 +8,8 @@ from math import isfinite
 from app.brokers.base import OptionContract
 from app.core.market import IST
 from app.orders.schemas import Product
-from app.strategies.base import Strategy, Tick
+from app.strategies.instruments import option_side
+from app.strategies.base import OPENING_EXECUTION_BROKERS, Strategy, Tick
 
 HEDGE_KEY = "nifty-opening-reference-hedges"
 HEDGE_AT = time(9, 16)
@@ -49,7 +50,7 @@ class OpeningReferenceHedges(Strategy):
     name = "nifty_opening_reference_hedges"
     description = "Manage the 09:16 NIFTY OTM hedges for the opening strategies until expiry day."
     tags = ("NIFTY options", "Overnight hedges")
-    required_execution_broker = "fyers"
+    required_execution_brokers = OPENING_EXECUTION_BROKERS
     primary_symbol_only = True
     independent_option_legs = True
     capital_sizing = False
@@ -60,7 +61,7 @@ class OpeningReferenceHedges(Strategy):
     timeframes = ("1m",)
     default_timeframe = "1m"
     clock_interval = 1.0
-    backtest_unavailable = "Hedge sizing and fills depend on live FYERS account positions and option quotes."
+    backtest_unavailable = "Hedge sizing and fills depend on live broker account positions and option quotes."
 
     async def on_start(self) -> None:
         self._contracts = dict(self.ctx.strategy_state.get("hedge_contracts", {}))
@@ -111,7 +112,7 @@ class OpeningReferenceHedges(Strategy):
         for side, target in self._targets.items():
             contract = candidates.get(side)
             if (contract is None or target <= held_by_side[side]
-                    or any(symbol.endswith(side) and self.ctx.symbol_order_pending(symbol) for symbol in self._contracts)
+                    or any(option_side(symbol) == side and self.ctx.symbol_order_pending(symbol) for symbol in self._contracts)
                     or any(c.kind == side and c.symbol in orders for c in self._eligible)):
                 continue
             required = missing_hedge_units(target, held_by_side[side], contract.lot)

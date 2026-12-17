@@ -47,23 +47,23 @@ def _first_historical_touch(
     lower, upper = levels
     for candle in rows:
         if candle.start != expected or counts[candle.start] != 1:
-            raise ValueError("FYERS activation candles were incomplete or out of order")
+            raise ValueError("Activation candles were incomplete or out of order")
         if any(value is None or not isfinite(value) or value <= 0
                for value in (candle.open, candle.high, candle.low, candle.close)) or not (
             candle.low <= min(candle.open, candle.close) <= max(candle.open, candle.close) <= candle.high
         ):
-            raise ValueError("FYERS activation candle contained invalid prices")
+            raise ValueError("Activation candle contained invalid prices")
         opening_touch = _touched_level(candle.open, levels)
         if opening_touch is not None:
             return opening_touch
         touched_upper, touched_lower = candle.high >= upper, candle.low <= lower
         if touched_upper and touched_lower:
-            raise ValueError("the first FYERS activation candle touched both levels with an inside open")
+            raise ValueError("the first activation candle touched both levels with an inside open")
         if touched_upper or touched_lower:
             return upper if touched_upper else lower
         expected += ONE_MINUTE
     if expected != through:
-        raise ValueError("FYERS did not return all completed activation candles")
+        raise ValueError("Broker did not return all completed activation candles")
     return None
 
 
@@ -210,7 +210,7 @@ class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
         except ValueError as exc:
             return None, str(exc)
         except Exception as exc:
-            return None, f"FYERS activation history was unavailable ({type(exc).__name__})"
+            return None, f"Broker activation history was unavailable ({type(exc).__name__})"
 
     def _observe_activation_overlap(self, spot: float, levels: tuple[float, float]) -> None:
         now = self._last_tick_at
@@ -241,14 +241,14 @@ class NiftyImmediate100ReversalATMOptions(NiftyOpeningCloseReversalATMOptions):
         else:
             self._waiting_for_live_baseline = False
             self.ctx.log(
-                f"FYERS ±100 recovery armed; waiting for the first live touch of {levels[0]:.2f} or {levels[1]:.2f}",
+                f"Broker ±100 recovery armed; waiting for the first live touch of {levels[0]:.2f} or {levels[1]:.2f}",
                 level=logging.WARNING,
             )
 
     def _restore_activation(self, reference: float) -> None:
         if self._activate_offset(reference):
             self.ctx.log(
-                f"FYERS ±100 recovery selected the first activation at {reference:.2f}; waiting for a fresh live baseline",
+                f"Broker ±100 recovery selected the first activation at {reference:.2f}; waiting for a fresh live baseline",
                 level=logging.WARNING,
             )
 
