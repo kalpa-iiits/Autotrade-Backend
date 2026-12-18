@@ -496,7 +496,7 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
             ]},
             {"kind": "entry_long", "title": "09:22 high breakout", "conditions": [
                 "From 09:23 IST, submit a buy on the first trade tick strictly above this option’s reference high.",
-                "Price the order using this option’s own fresh FYERS quote.",
+                "Price the order using this option’s own fresh streaming quote.",
                 "After a stop-loss or profit-lock exit, wait until this option is flat and its orders are settled.",
                 "A trade strictly between the 09:22 low and high then re-arms a fresh break above the high.",
                 "A take-profit exit ends entries for that option for the session.",

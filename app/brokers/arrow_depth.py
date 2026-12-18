@@ -1,6 +1,7 @@
 """Arrow HFT market depth for the FYERS account's watched instruments."""
 
 import asyncio
+import json
 import logging
 import ssl
 from collections.abc import Awaitable, Callable
@@ -17,6 +18,8 @@ Token = tuple[int, int]  # exchange segment, exchange instrument ID
 INTERVAL_MS = 50
 REQUEST_LIMIT = 512
 CONNECTION_LIMIT = 1024
+SUBSCRIPTION_RETRY_SECONDS = 1.0
+SUBSCRIPTION_ERROR = "Arrow HFT subscription request rejected in whole or in part"
 
 
 class VerifiedArrowSocket:
@@ -63,6 +66,10 @@ class ArrowSocket(VerifiedArrowSocket, HFTDataStream):
             self.subscriptions["full"].clear()
             super()._on_open(ws)
 
+    def _send_message(self, message: dict) -> None:
+        # The SDK logs and swallows send failures. Let the feed retry failed subscriptions.
+        self.ws.send(json.dumps(message))
+
 
 class ArrowDepthFeed:
     def __init__(
@@ -83,8 +90,11 @@ class ArrowDepthFeed:
         self._error: str | None = None
         self._quotes_received = 0
         self._active: dict[Token, str] = {}
+        self._confirmed: set[Token] = set()
+        self._retry_subscribe = False
         self._books: dict[str, tuple[float, Depth]] = {}
         self._indices: dict[str, tuple[float, int]] = {}
+        self._last_trades: dict[str, tuple[int, int]] = {}
 
     def watch(self, symbols: set[str]) -> None:
         wanted = set(symbols) if self._publish_tick else {
@@ -96,6 +106,7 @@ class ArrowDepthFeed:
             for symbol in self._wanted - wanted:
                 self._books.pop(symbol, None)
                 self._indices.pop(symbol, None)
+                self._last_trades.pop(symbol, None)
             self._wanted = wanted
         self._changed.set()
         if self._task is None:
@@ -106,6 +117,7 @@ class ArrowDepthFeed:
             self._wanted.clear()
             self._books.clear()
             self._indices.clear()
+            self._last_trades.clear()
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
@@ -146,6 +158,8 @@ class ArrowDepthFeed:
         bid = max(tick["bid_px"][0], 0) / 100
         ask = max(tick["ask_px"][0], 0) / 100
         price = tick["ltp"] / 100
+        traded = tick.get("ltt") or 0
+        volume = tick.get("volume") or 0
         with self._lock:
             symbol = self._active.get(token)
             if not self._connected or symbol not in self._wanted:
@@ -158,6 +172,7 @@ class ArrowDepthFeed:
             previous = self._books.get(symbol)
             if previous is not None and received < previous[0]:
                 return
+            self._confirmed.add(token)
             if not (bid or ask) or (ask and bid > ask):
                 self._books.pop(symbol, None)
             else:
@@ -167,13 +182,18 @@ class ArrowDepthFeed:
                     ask_quantity=(max(0, tick["ask_size"][0]) or None) if ask else None,
                 ))
                 self._quotes_received += 1
-        if self._publish_tick is not None and monotonic() - received <= 1:
-            self._publish_tick(symbol, price, round(received * 1e9), tick.get("ltt") or None)
-
-    def _on_response(self, response: dict) -> None:
-        if response.get("error_count") or response.get("error_code") != "SUCCESS":
-            with self._lock:
-                self._error = "Arrow HFT subscription request rejected in whole or in part"
+            publish = symbol.endswith("-INDEX")
+            if self._publish_tick is not None and not publish and traded > 0 and price > 0:
+                previous_trade = self._last_trades.get(symbol)
+                # Full packets include the last trade even when only the book changed.
+                # Seed the first snapshot. Volume distinguishes trades in the same second.
+                if previous_trade is None or traded > previous_trade[0] or (
+                    traded == previous_trade[0] and volume > previous_trade[1]
+                ):
+                    self._last_trades[symbol] = traded, volume
+                    publish = previous_trade is not None
+        if publish and self._publish_tick is not None and monotonic() - received <= 1:
+            self._publish_tick(symbol, price, round(received * 1e9), traded or None)
 
     @staticmethod
     def _send(socket: ArrowSocket, changed: set[Token], *, subscribe: bool) -> None:
@@ -197,16 +217,30 @@ class ArrowDepthFeed:
                 self._connected = connected
                 self._error = error
                 self._active.clear()
+                self._confirmed.clear()
+                self._retry_subscribe = False
                 self._books.clear()
                 self._indices.clear()
             if not loop.is_closed():
                 loop.call_soon_threadsafe(self._changed.set)
 
+        def response(result: dict) -> None:
+            with self._lock:
+                if not self._connected or result.get("request_type") != 0:
+                    return
+                if not result.get("error_count") and result.get("error_code") == "SUCCESS":
+                    if not self._retry_subscribe and self._error == SUBSCRIPTION_ERROR:
+                        self._error = None
+                    return
+                self._error = SUBSCRIPTION_ERROR
+                self._retry_subscribe = True
+            loop.call_soon_threadsafe(self._changed.set)
+
         socket.on_connect = lambda: connection(True)
         socket.on_disconnect = lambda: connection(False, "Arrow HFT disconnected")
         socket.on_error = lambda _: connection(False, "Arrow HFT connection error")
         socket.on_full_tick = self._on_tick
-        socket.on_response = self._on_response
+        socket.on_response = response
         sent: set[Token] = set()
         generation = -1
         try:
@@ -214,6 +248,10 @@ class ArrowDepthFeed:
             while True:
                 await self._changed.wait()
                 self._changed.clear()
+                with self._lock:
+                    retry = self._retry_subscribe
+                if retry:
+                    await asyncio.sleep(SUBSCRIPTION_RETRY_SECONDS)
                 wanted = set(self._wanted)
                 try:
                     resolved = await self._resolve(wanted)
@@ -241,22 +279,36 @@ class ArrowDepthFeed:
                             self._indices.pop(symbol, None)
                     self._active = active
                     target = set(self._active)
+                    self._confirmed.intersection_update(target)
+                    retry_tokens = target - self._confirmed if self._retry_subscribe else set()
+                    self._retry_subscribe = False
+                    if not retry_tokens and self._error == SUBSCRIPTION_ERROR:
+                        self._error = None
                 # Run SDK sends off the event loop. Wait out cancellation before closing the
                 # socket so an old send cannot race a reconnect or shutdown on this worker.
                 send = asyncio.create_task(asyncio.to_thread(
-                    self._update_subscriptions, socket, generation, sent - target, target - sent,
+                    self._update_subscriptions, socket, generation, sent - target, (target - sent) | retry_tokens,
                 ))
                 try:
                     await asyncio.shield(send)
                 except asyncio.CancelledError:
                     await send
                     raise
+                except Exception:
+                    log.warning("Arrow HFT subscription send failed, retrying")
+                    with self._lock:
+                        if generation == self._generation:
+                            self._error = SUBSCRIPTION_ERROR
+                            self._retry_subscribe = True
+                    self._changed.set()
+                    continue
                 sent = target
         finally:
             await asyncio.to_thread(socket.disconnect)
             with self._lock:
                 self._connected = False
                 self._active.clear()
+                self._confirmed.clear()
                 self._books.clear()
                 self._indices.clear()
 
@@ -267,5 +319,7 @@ class ArrowDepthFeed:
             with self._lock:
                 if not self._connected or generation != self._generation:
                     return
+            if not socket.connected():
+                raise ConnectionError("Arrow HFT socket is unavailable")
             self._send(socket, gone, subscribe=False)
             self._send(socket, new, subscribe=True)

@@ -2,8 +2,9 @@ import asyncio
 import json
 import ssl
 import struct
+from threading import RLock
 from types import SimpleNamespace
-from time import time_ns
+from time import time, time_ns
 
 import zstandard
 
@@ -124,3 +125,87 @@ def test_standalone_arrow_index_uses_latest_server_timestamp():
     assert feed.index_snapshot(index) == (25_000.25, 1_800_000_000)
     asyncio.run(feed.stop())
     assert feed.index_snapshot(index) is None
+
+
+def test_arrow_book_updates_do_not_republish_a_trade():
+    symbol = "NFO:NIFTY22DEC26C25400"
+    trades = []
+    feed = ArrowDepthFeed("app", "token", None, lambda *args: trades.append(args))
+    feed._connected = True
+    feed._wanted = {symbol}
+    feed._active[(1, 123)] = symbol
+    packet = {
+        "exch_seg": 1, "token": 123, "bid_px": [26525], "ask_px": [26535],
+        "bid_size": [65], "ask_size": [65], "ltp": 26530,
+        "ltt": int(time()), "volume": 10_000,
+    }
+    feed._on_tick(packet)
+    feed._on_tick(packet | {"bid_px": [26520]})
+    assert trades == []
+    assert feed.snapshot(symbol, 1).bid == 265.20
+
+    trade = packet | {"volume": 10_065, "ltp": 26540}
+    feed._on_tick(trade)
+    feed._on_tick(trade | {"bid_px": [26515]})
+    feed._on_tick(packet | {"volume": 10_130, "ltt": packet["ltt"] - 1})
+    assert [(s, price, traded) for s, price, _, traded in trades] == [
+        (symbol, 265.40, packet["ltt"]),
+    ]
+    feed._on_tick(trade | {"volume": 10_130})
+    assert len(trades) == 2  # Another fill at the same price and second is a new trade.
+
+
+def test_arrow_retries_subscription_send_and_only_unconfirmed_books(monkeypatch):
+    async def run():
+        loop = asyncio.get_running_loop()
+        subscriptions = asyncio.Queue()
+        symbols = {"CE": (1, 123), "PE": (1, 456)}
+
+        async def resolve(wanted):
+            return {s: symbols[s] for s in wanted}
+
+        class Socket:
+            subscription_lock = RLock()
+
+            def __init__(self, _config):
+                self.attempt = 0
+
+            def connect(self):
+                self.on_connect()
+
+            def connected(self):
+                return True
+
+            def disconnect(self):
+                pass
+
+            def subscribe_by_segment(self, _mode, segments, *, latency):
+                assert latency == 50
+                self.attempt += 1
+                loop.call_soon_threadsafe(subscriptions.put_nowait, segments)
+                if self.attempt == 1:
+                    raise ConnectionError("simulated send failure")
+                if self.attempt == 2:
+                    self.on_full_tick({
+                        "exch_seg": 1, "token": 123, "bid_px": [10000], "ask_px": [10100],
+                        "bid_size": [65], "ask_size": [65], "ltp": 10050,
+                    })
+                    self.on_response({"request_type": 0, "error_code": "E_PARTIAL", "error_count": 1})
+                else:
+                    self.on_response({"request_type": 0, "error_code": "SUCCESS", "error_count": 0})
+
+        monkeypatch.setattr("app.brokers.arrow_depth.ArrowSocket", Socket)
+        monkeypatch.setattr("app.brokers.arrow_depth.SUBSCRIPTION_RETRY_SECONDS", 0.01)
+        feed = ArrowDepthFeed("app", "token", resolve, lambda *_: None)
+        feed.watch(set(symbols))
+        try:
+            assert await asyncio.wait_for(subscriptions.get(), 1) == {1: [123, 456]}
+            assert await asyncio.wait_for(subscriptions.get(), 1) == {1: [123, 456]}
+            assert await asyncio.wait_for(subscriptions.get(), 1) == {1: [456]}
+            await asyncio.sleep(0.05)
+            assert subscriptions.empty()
+            assert feed.health()["error"] is None
+        finally:
+            await feed.stop()
+
+    asyncio.run(run())
