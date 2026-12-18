@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock, call as mock_call
 import pytest
 
 from app.brokers import OrderError
-from app.brokers.base import Depth, OptionContract
+from app.brokers.base import Candle, Depth, OptionContract
 from app.core import broker_service, db
 from app.core.preflight import check_opening_strategy_restart
 from app.orders.schemas import OrderStatus, OrderType, Side
@@ -448,6 +448,22 @@ def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
     assert ce.strategy.basket.halt_reason is None
     run(client, trade, pe, 185, 195)
     assert (ce.position, pe.position) == (0, 0)
+    if exit_kind == "initial_stop":
+        legacy = {key: value for key, value in ce.strategy_state.items() if key != "breakout_low"}
+        run(client, runner.save_strategy_state, ce, legacy)
+        bar = Candle(SELECTION + timedelta(minutes=2), 98, 101, 90, 99)
+        monkeypatch.setattr(broker, "get_history", AsyncMock(return_value=[bar, bar]))
+        run(client, runner.stop, ce.id)
+        run(client, runner.start, ce.id)
+        ce = runner.running[ce.id]
+
+        async def recover_range():
+            ce.strategy._refresh_breakout_range(now[0])
+            await ce.strategy._range_task
+            ce.strategy._refresh_breakout_range(now[0])
+
+        run(client, recover_range)
+        assert (ce.strategy.reference_high, ce.strategy.reference_low) == (100, 90)
     run(client, trade, ce, 186, 102)
     run(client, trade, pe, 186, 205)
     assert len(broker.orders) == 4

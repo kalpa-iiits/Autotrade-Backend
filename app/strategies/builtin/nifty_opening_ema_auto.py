@@ -568,12 +568,15 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
                     return
                 observed = self._range_task.result()
                 self._range_task = None
-            if observed is None or (self.reference_high is not None and observed[0] != self.reference_high):
+            if observed is None or (self.reference_high is not None and observed[1] > self.reference_high):
                 if now >= self._range_retry_at and (now < self._entry_deadline or self.ctx.position):
                     self._range_retry_at = now + 5 * SECOND
                     self._range_task = asyncio.create_task(self._load_breakout_range())
                 return
-        self.reference_high, self.reference_low = observed
+        high, self.reference_low = observed
+        # A same-session upgrade may already have sealed the live high. Recover only the missing low.
+        if self.reference_high is None:
+            self.reference_high = high
         self.ctx.checkpoint_in_background({"breakout_high": self.reference_high, "breakout_low": self.reference_low})
 
     def _entry_tick_fresh(self, second: datetime, tick: Tick, now: datetime) -> bool:
