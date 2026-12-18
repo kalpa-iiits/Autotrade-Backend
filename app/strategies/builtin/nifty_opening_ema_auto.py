@@ -26,12 +26,13 @@ REVERSAL_REASON = "Opposite one-second EMA confirmation"
 BREAKOUT_REFERENCE = time(9, 22)
 BREAKOUT_FROM = time(9, 23)
 BREAKOUT_STOP_POINTS = 5
-BREAKOUT_LOCKS = ((80, 50), (150, 100))
-BREAKOUT_TARGET_POINTS = 440
+BREAKOUT_LOCKS = ((75, 50), (140, 100))
+BREAKOUT_TARGET_POINTS = 200
 BREAKOUT_ENTRY_REASON = "09:22 option high breakout"
 BREAKOUT_STOP_REASON = "09:22 option high minus 5-point stop"
 BREAKOUT_LOCK_REASON = "09:22 profit-lock stop"
 BREAKOUT_TARGET_REASON = f"{BREAKOUT_TARGET_POINTS}-point breakout target"
+LEGACY_BREAKOUT_TARGET_REASON = "440-point breakout target"
 
 
 @dataclass(frozen=True)
@@ -477,8 +478,9 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
     description = (
         "Buy each selected NIFTY option when its premium breaks the high of its own 09:22 IST one-minute candle. "
         "After a stop, wait for a trade strictly inside that range before buying a fresh break above the high. "
-        "The initial stop is 5 points below that high. From the actual entry fill, lock 50 at +80, "
-        "lock 100 at +150 and take profit at +440 premium points."
+        f"The initial stop is {BREAKOUT_STOP_POINTS} points below that high. From the actual entry fill, "
+        + ", ".join(f"lock {lock} at +{trigger}" for trigger, lock in BREAKOUT_LOCKS)
+        + f" and take profit at +{BREAKOUT_TARGET_POINTS} premium points."
     )
     tags = ("NIFTY Options", "Long only", "Live ticks")
     backtest_unavailable = "This strategy requires intraminute trade data for both selected option contracts."
@@ -529,7 +531,7 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
         self._profit_stop = stop if type(stop) in (float, int) and isfinite(stop) and stop > 0 else None
         reason = self.ctx.strategy_state.get("breakout_exit_reason")
         self._risk_exit_reason = reason if reason in (
-            BREAKOUT_STOP_REASON, BREAKOUT_LOCK_REASON, BREAKOUT_TARGET_REASON,
+            BREAKOUT_STOP_REASON, BREAKOUT_LOCK_REASON, BREAKOUT_TARGET_REASON, LEGACY_BREAKOUT_TARGET_REASON,
         ) else None
         if self._risk_exit_reason is None and self.ctx.strategy_state.get("breakout_stop_hit") is True:
             self._risk_exit_reason = BREAKOUT_STOP_REASON
