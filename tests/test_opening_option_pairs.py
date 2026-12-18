@@ -381,7 +381,9 @@ def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
     ce, pe = (runner.running[row.id] for row in rows)
 
     async def trade(inst, offset, price):
+        nonlocal receipt
         now[0] = SELECTION + timedelta(seconds=offset)
+        receipt = monotonic_ns()
         broker.prices[inst.symbol] = price
         await runner.on_tick(ACCOUNT, inst.symbol, price, at=now[0], received_ns=receipt,
                              traded_epoch=int(now[0].timestamp()))
@@ -395,6 +397,7 @@ def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
     run(client, trade, ce, 119, 150)
     run(client, trade, ce, 120, 100)
     run(client, trade, pe, 121, 200)
+    run(client, trade, ce, 170, 90)
     run(client, trade, ce, 179, 99)
     assert not broker.orders
 
@@ -448,6 +451,37 @@ def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
     run(client, trade, ce, 186, 102)
     run(client, trade, pe, 186, 205)
     assert len(broker.orders) == 4
+
+    # Neither boundary nor trading below the low qualifies as a return inside.
+    for offset, price in enumerate((89, 90, 100, 102), start=187):
+        run(client, trade, ce, offset, price)
+    assert len(broker.orders) == 4
+
+    run(client, trade, ce, 191, 97)
+    run(client, trade, ce, 192, 100)
+    assert len(broker.orders) == 4
+    if exit_kind == "second_lock":
+        run(client, runner.stop, ce.id)
+        run(client, runner.start, ce.id)
+        ce = runner.running[ce.id]
+        assert ce.strategy.reference_low == 90
+    run(client, trade, ce, 193, 103)
+    if exit_kind == "target":
+        assert len(broker.orders) == 4
+        assert ce.position == 0
+        return
+
+    assert (ce.position, pe.position) == (65, 0)
+    assert list(broker.orders.values())[-1].side == Side.BUY
+    assert ce.strategy._active_stop() == 95
+    run(client, trade, ce, 194, 95)
+    run(client, trade, ce, 195, 103)
+    assert ce.position == 0
+    assert len(broker.orders) == 6
+    run(client, trade, ce, 196, 97)
+    run(client, trade, ce, 197, 103)
+    assert ce.position == 65
+    assert list(broker.orders.values())[-1].side == Side.BUY
 
 
 @pytest.mark.parametrize("deployment_key", [OPEN_REFERENCE_KEY])
