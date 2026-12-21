@@ -1,5 +1,6 @@
 import asyncio
 from datetime import date, datetime, timedelta
+from threading import current_thread
 from time import monotonic, monotonic_ns
 from types import SimpleNamespace
 
@@ -163,6 +164,12 @@ def test_crossover_arm_arrow_dispatches_before_persisting(deploy, monkeypatch, s
         release_persistence = asyncio.Event()
         persist = runner._persist_submission_intent
         prior_calls = len(sdk.calls)
+        sdk_threads = []
+        send = sdk.place_order
+
+        def place_order(**kwargs):
+            sdk_threads.append(current_thread())
+            return send(**kwargs)
 
         async def acquire():
             limiter_reached.set()
@@ -177,6 +184,7 @@ def test_crossover_arm_arrow_dispatches_before_persisting(deploy, monkeypatch, s
 
         monkeypatch.setattr(broker._order_limit, "acquire", acquire)
         monkeypatch.setattr(runner, "_persist_submission_intent", delayed_persist)
+        monkeypatch.setattr(sdk, "place_order", place_order)
         placement = asyncio.create_task(runner.request(inst, side, 65, "crossover arm", symbol=CALL))
         try:
             await asyncio.wait_for(limiter_reached.wait(), 1)
@@ -187,6 +195,8 @@ def test_crossover_arm_arrow_dispatches_before_persisting(deploy, monkeypatch, s
             await asyncio.wait_for(persistence_started.wait(), 1)
             signal = await asyncio.wait_for(placement, 1)
             assert len(sdk.calls) == prior_calls + 1
+            assert len(sdk_threads) == 1
+            assert sdk_threads[0].name.startswith("arrow-placement")
             assert str(sdk.calls[-1]["transaction_type"]) == side.value[0]
             assert signal.outcome == "placed"
             assert signal.timings["submission_dispatch_first"] is True
