@@ -4472,8 +4472,22 @@ class StrategyRunner:
             )
             if not task.done()
         }
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 1.0
         if background:
             await asyncio.wait(background, timeout=1.0)
+        # Final signal persistence can start a separate proof of the terminal
+        # order and its fills. A drain includes those proofs but never waits for
+        # a live order to become terminal.
+        proofs = {
+            task for key, task in self._durability_proof_by_order.items()
+            if not task.done()
+            and (order := self._recent_orders.get(key)) is not None
+            and order.status in TERMINAL
+        }
+        remaining = deadline - loop.time()
+        if proofs and remaining > 0:
+            await asyncio.wait(proofs, timeout=remaining)
 
     def health(self) -> dict:
         return {

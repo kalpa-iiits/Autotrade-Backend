@@ -140,6 +140,8 @@ def test_crossover_arm_arrow_dispatches_before_persisting(deploy, monkeypatch, s
     assert response.status_code == 200, response.text
     runner = client.app.state.strategy_runner
     inst = runner.running[instance_id]
+    monkeypatch.setattr(inst.strategy, "low_latency_order_submission",
+                        NiftyAutoOpeningEmaLegTP50.low_latency_order_submission)
     monkeypatch.setattr(
         inst.strategy, "low_latency_submission_brokers",
         NiftyAutoOpeningEmaLegTP50.low_latency_submission_brokers,
