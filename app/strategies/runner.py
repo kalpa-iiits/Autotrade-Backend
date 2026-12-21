@@ -999,9 +999,17 @@ class StrategyContext:
 
         if name == "exit" and self._crossover_dispatcher is not None:
             self._crossover_decision = (monotonic_ns(), utcnow())
-            done = asyncio.get_running_loop().create_future()
+            loop = asyncio.get_running_loop()
+            done = loop.create_future()
             self._opening_actions[name] = done
-            self._crossover_actions.put_nowait((run_action, done))
+            if self._runner.settings.crossover_eager_actions and hasattr(asyncio, "eager_task_factory"):
+                # Reserve the action slot before entering the coroutine. If it finishes
+                # synchronously, run_action has already cleared the reservation.
+                task = asyncio.Task(run_action(), loop=loop, name=f"crossover-arm-{inst.id}", eager_start=True)
+                if not task.done():
+                    self._opening_actions[name] = task
+            else:
+                self._crossover_actions.put_nowait((run_action, done))
         else:
             self._opening_actions[name] = asyncio.create_task(run_action())
 

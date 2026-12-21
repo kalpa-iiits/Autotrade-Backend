@@ -1,5 +1,6 @@
 import base64
 import os
+import sys
 from datetime import date
 from pathlib import Path
 from typing import Literal
@@ -79,6 +80,7 @@ class Settings(BaseSettings):
     event_loop_cpu: int | None = Field(None, ge=0)
     arrow_placement_cpu: int | None = Field(None, ge=0)
     python_thread_switch_interval_ms: float | None = Field(None, ge=0.001, allow_inf_nan=False)
+    crossover_eager_actions: bool = False
     arrow_app_id: str = ""
     arrow_access_token: SecretStr = SecretStr("")
     # IST time (HH:MM) to log in, each day, every Fyers account that has its user id, PIN and
@@ -191,6 +193,8 @@ def production_config_errors(value: Settings = settings) -> list[str]:
     if value.environment != "production":
         return []
     errors: list[str] = []
+    if value.crossover_eager_actions and sys.version_info < (3, 12):
+        errors.append("AUTOTRADE_CROSSOVER_EAGER_ACTIONS requires Python 3.12 or newer")
     if len(value.session_secret) < 32:
         errors.append("AUTOTRADE_SESSION_SECRET must contain at least 32 characters")
     if not value.secure_cookies:

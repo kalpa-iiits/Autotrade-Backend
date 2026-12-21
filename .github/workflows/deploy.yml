@@ -18,7 +18,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@v10.3.3
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: requirements.lock
 
@@ -83,7 +83,7 @@ jobs:
           cd "$NEXT_DIR"
           # Relocatable: this directory is renamed to $APP_DIR below, and a normal venv's
           # entry points (e.g. the uvicorn systemd runs) hard-code their original path.
-          uv venv .venv --python 3.11 --relocatable
+          uv venv .venv --python 3.12 --relocatable
           uv pip install --no-deps --require-hashes --python .venv/bin/python -r requirements.lock
           .venv/bin/python -m app.core.preflight
           DATABASE_NAME=$(.venv/bin/python -c 'from sqlalchemy.engine import make_url; from app.core.config import settings; print(make_url(settings.database_url).database)')
