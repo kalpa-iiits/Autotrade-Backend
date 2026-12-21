@@ -4641,6 +4641,12 @@ def test_quiesce_contains_only_fill_that_wins_entry_cancel_race(options, monkeyp
     monkeypatch.setattr(service, "cancel_order", fill_while_cancelling)
     run(quiet, runner.quiesce)
 
+    assert running.position == 0
+    assert not running.positions
+    assert OPT not in broker.positions
+    assert not runner._containment_tasks
+    # The protective order finishes during quiesce. Its final signal is persisted separately.
+    run(quiet, runner.drain)
     containment = next(
         signal for signal in signals(quiet, inst["id"])
         if signal["reason"] == "Contain entry fill received after strategy stop"
@@ -4648,10 +4654,6 @@ def test_quiesce_contains_only_fill_that_wins_entry_cancel_race(options, monkeyp
     assert containment["side"] == "SELL"
     assert containment["quantity"] == 1
     assert containment["outcome"] == "placed"
-    assert running.position == 0
-    assert not running.positions
-    assert OPT not in broker.positions
-    assert not runner._containment_tasks
 
 
 def test_quiesce_reconciles_unknown_client_id_before_cancelling_entry(options, monkeypatch):
