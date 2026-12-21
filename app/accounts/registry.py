@@ -79,6 +79,8 @@ class AccountRuntime:
                                         "order": order.model_dump(mode="json")})
 
     async def _publish_tick(self, symbol: str, price: float) -> None:
+        if not self.tickers_ws:
+            return
         message = {"type": "tick", "account_id": self.id, "symbol": symbol, "ltp": price}
         if self.broker == "arrow" and (broker := self.service.broker) is not None:
             depth = broker.stream_depth_snapshot(symbol)
