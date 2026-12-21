@@ -6,6 +6,7 @@ from datetime import datetime, time
 from sqlalchemy import and_, case, func, or_, select
 
 from app.core.config import production_config_errors, settings
+from app.core.execution_affinity import validate_execution_affinity
 from app.core.database_credentials import create_database_engine
 from app.core.market import IST
 from app.orders.models import OrderRecord
@@ -128,6 +129,7 @@ def validate_production() -> None:
         errors.insert(0, "AUTOTRADE_ENVIRONMENT must be production")
     if errors:
         raise RuntimeError("Unsafe production configuration:\n- " + "\n- ".join(errors))
+    validate_execution_affinity(settings)
     if settings.database_secret_arn:
         try:
             asyncio.run(_check_managed_database())

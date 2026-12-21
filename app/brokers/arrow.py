@@ -24,6 +24,7 @@ from app.brokers.arrow_depth import ArrowDepthFeed, VerifiedArrowSocket
 from app.brokers.base import (
     Broker, Candle, Depth, Instrument, MissingCredentials, OptionContract, OptionGreeks, OrderError, RequestPermit, Resolution,
 )
+from app.core.execution_affinity import pin_arrow_placement_worker
 from app.core.ratelimit import RateLimiter
 from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Position, Product, Side, _now
 
@@ -164,7 +165,10 @@ class ArrowBroker(Broker):
     client_order_id_length = 16
     check_broker_order_tags = True
 
-    def __init__(self, app_id: str, token: str, user_id: str, *, default_product: str = "INTRADAY") -> None:
+    def __init__(
+        self, app_id: str, token: str, user_id: str, *, default_product: str = "INTRADAY",
+        placement_cpu: int | None = None,
+    ) -> None:
         super().__init__()
         if not token:
             raise MissingCredentials("Log in to Arrow for this account")
@@ -179,6 +183,8 @@ class ArrowBroker(Broker):
         self._order_limit = RateLimiter(10, rolling_limits=((1, 10, 0),))
         self._placement_executor = ThreadPoolExecutor(
             max_workers=PLACEMENT_WORKERS, thread_name_prefix="arrow-placement",
+            initializer=pin_arrow_placement_worker if placement_cpu is not None else None,
+            initargs=(placement_cpu,),
         )
         self._symbols: set[str] = set()
         self._loop: asyncio.AbstractEventLoop | None = None

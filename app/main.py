@@ -25,6 +25,7 @@ from app.auth.router import router as broker_login_router
 from app.auth.throttle import LoginThrottle
 from app.core import db
 from app.core.config import obsolete_settings, production_config_errors, settings
+from app.core.execution_affinity import execution_tuning
 from app.core.instance_lock import InstanceLock, lock_path
 from app.orders.router import router as orders_router
 from app.strategies import deployments
@@ -42,8 +43,9 @@ async def lifespan(app: FastAPI):
     lock = InstanceLock(lock_path(settings.lock_file, settings.database_url))
     lock.acquire()  # one server process only: see app/core/instance_lock.py
     try:
-        async with _services(app):
-            yield
+        with execution_tuning(settings):
+            async with _services(app):
+                yield
     finally:
         lock.release()
 

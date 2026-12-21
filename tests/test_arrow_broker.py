@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 from contextlib import nullcontext
 from datetime import datetime, timedelta
+from threading import current_thread
 from time import monotonic_ns
 
 from app.accounts import registry, store
@@ -71,6 +72,25 @@ class FakeArrow:
     def cancel_order(self, order_id):
         assert order_id == self.orders[-1]["id"]
         self.orders[-1] |= {"orderStatus": "CANCELLED"}
+
+
+def test_arrow_warms_both_placement_workers_with_cpu_affinity(monkeypatch):
+    workers = {}
+    monkeypatch.setattr("app.brokers.arrow.new_client", lambda *_: FakeArrow())
+    monkeypatch.setattr("app.brokers.arrow.pin_arrow_placement_worker",
+                        lambda cpu: workers.update({current_thread().name: cpu}))
+    monkeypatch.setattr(ArrowOrderSocket, "connect", lambda _: None)
+    monkeypatch.setattr(ArrowOrderSocket, "disconnect", lambda _: None)
+
+    async def scenario():
+        broker = ArrowBroker("app", "token", "TRADER1", placement_cpu=1)
+        await broker.start()
+        try:
+            assert workers == {"arrow-placement_0": 1, "arrow-placement_1": 1}
+        finally:
+            await broker.stop()
+
+    asyncio.run(scenario())
 
 
 def test_arrow_catalogue_warm_reads_skip_lock_but_new_session_refreshes(monkeypatch):
