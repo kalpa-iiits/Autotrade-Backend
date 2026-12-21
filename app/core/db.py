@@ -6,11 +6,16 @@ After changing a model, write a migration:
 review the generated file in migrations/versions/, then restart the app.
 """
 
+import asyncio
 import logging
 import os
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_EVEN, Decimal
 from pathlib import Path
+from time import monotonic_ns
 
 from sqlalchemy import BigInteger, DateTime, event, inspect
 from sqlalchemy.engine import make_url
@@ -21,6 +26,8 @@ from sqlalchemy.types import TypeDecorator
 from app.core.database_credentials import create_database_engine
 
 log = logging.getLogger(__name__)
+# Uvicorn configures this logger at INFO in production.
+order_timing_log = logging.getLogger("uvicorn.error")
 ROOT = Path(__file__).resolve().parents[2]
 # First migration: the schema as it was when Alembic was introduced. Databases created before
 # that (by create_all) are stamped with it instead of having it applied.
@@ -76,6 +83,46 @@ class Base(DeclarativeBase):
 
 _engine: AsyncEngine | None = None
 _sessionmaker: async_sessionmaker[AsyncSession] | None = None
+_order_write_observer: ContextVar[Callable[[], None] | None] = ContextVar(
+    "order_write_observer", default=None,
+)
+
+
+@asynccontextmanager
+async def observe_order_writes(
+    account_id: int, source: str, *, enabled: bool,
+    client_order_id: str | None, order_id: str | None = None,
+) -> AsyncIterator[None]:
+    """Record the first driver-bound write in this order persistence attempt."""
+    if not enabled:
+        yield
+        return
+    loop = asyncio.get_running_loop()
+    observed = False
+
+    def record() -> None:
+        nonlocal observed
+        if observed:
+            return
+        observed = True
+        started_ns = monotonic_ns()
+        loop.call_soon(
+            order_timing_log.info,
+            "arrow_order_sql_start account_id=%s client_order_id=%s order_id=%s source=%s started_ns=%s",
+            account_id, client_order_id, order_id, source, started_ns,
+        )
+
+    token = _order_write_observer.set(record)
+    try:
+        yield
+    finally:
+        _order_write_observer.reset(token)
+
+
+def _observe_order_write(conn, cursor, statement, parameters, context, executemany) -> None:
+    observe = _order_write_observer.get()
+    if observe is not None and (context.isinsert or context.isupdate or context.isdelete):
+        observe()
 
 
 async def init(url: str) -> None:
@@ -83,6 +130,7 @@ async def init(url: str) -> None:
     global _engine, _sessionmaker
     await close()
     _engine = create_database_engine(url)
+    event.listen(_engine.sync_engine, "before_cursor_execute", _observe_order_write)
     if _engine.dialect.name == "sqlite":
         @event.listens_for(_engine.sync_engine, "connect")
         def _sqlite_pragmas(conn, _record):

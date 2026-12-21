@@ -130,7 +130,7 @@ def test_strategy_routes_and_reconciles_arrow_fills(deploy, monkeypatch, fill_pa
 
 
 @pytest.mark.parametrize("side", [Side.BUY, Side.SELL])
-def test_crossover_arm_arrow_dispatches_before_persisting(deploy, monkeypatch, side):
+def test_crossover_arm_arrow_dispatches_before_persisting(deploy, monkeypatch, caplog, side):
     deployment = dep(key="arrow-execution", symbol=CALL, quantity=65, max_position=65)
     client = deploy(deployment)
     account_id, sdk, broker = connect_arrow(client, monkeypatch)
@@ -165,9 +165,11 @@ def test_crossover_arm_arrow_dispatches_before_persisting(deploy, monkeypatch, s
         persist = runner._persist_submission_intent
         prior_calls = len(sdk.calls)
         sdk_threads = []
+        sdk_entries = []
         send = sdk.place_order
 
         def place_order(**kwargs):
+            sdk_entries.append(monotonic_ns())
             sdk_threads.append(current_thread())
             return send(**kwargs)
 
@@ -185,6 +187,8 @@ def test_crossover_arm_arrow_dispatches_before_persisting(deploy, monkeypatch, s
         monkeypatch.setattr(broker._order_limit, "acquire", acquire)
         monkeypatch.setattr(runner, "_persist_submission_intent", delayed_persist)
         monkeypatch.setattr(sdk, "place_order", place_order)
+        runner.start_execution_trace(inst, "entry" if side == Side.BUY else "exit")
+        decision_ns = inst.execution_trace.decision_ns
         placement = asyncio.create_task(runner.request(inst, side, 65, "crossover arm", symbol=CALL))
         try:
             await asyncio.wait_for(limiter_reached.wait(), 1)
@@ -206,7 +210,27 @@ def test_crossover_arm_arrow_dispatches_before_persisting(deploy, monkeypatch, s
             await asyncio.gather(placement, return_exceptions=True)
             await runner.drain()
 
-    run(client, scenario)
+        assert signal.timings["submission_arrow_worker"] == sdk_threads[0].name
+        started_ns = signal.timings["submission_arrow_sdk_start_ns"]
+        assert decision_ns <= started_ns <= sdk_entries[0]
+        assert signal.timings["submission_signal_to_arrow_sdk_start_ns"] == started_ns - decision_ns
+        tag = sdk.calls[-1]["remarks"]
+        assert any(
+            record.msg.startswith("arrow_order_sdk_start") and record.args[1] == tag
+            for record in caplog.records
+        )
+        writes = [
+            (record.args[3], record.args[4]) for record in caplog.records
+            if record.msg.startswith("arrow_order_sql_start") and record.args[1] == tag
+        ]
+        assert {"intent", "ledger"} <= {source for source, _ in writes}
+        assert sdk_entries[0] < min(started for _, started in writes)
+        async with db.session() as session:
+            stored = await session.get(strategy_runner.StrategySignal, signal.id)
+            assert stored.timings["submission_arrow_sdk_start_ns"] == started_ns
+
+    with caplog.at_level("INFO", logger="uvicorn.error"):
+        run(client, scenario)
 
 
 def test_arrow_option_greeks_and_exact_product_positions(monkeypatch):

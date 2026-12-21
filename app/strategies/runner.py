@@ -6163,6 +6163,7 @@ class StrategyRunner:
                      opening_protection: bool = False,
                      opening_exit_fallback_limit: float | None = None,
                      opening_exit_release_check: Callable[[], bool] | None = None) -> None:
+        place_started_ns = monotonic_ns()
         service = self.service(inst.account_id)
         signal.broker = service.name
         order_type, limit_price, trigger_price = OrderType.MARKET, None, None
@@ -6571,6 +6572,27 @@ class StrategyRunner:
                 if quote_observed_ns is not None:
                     trace.values["dispatch_bbo_age_ms"] = round((at_ns - quote_observed_ns) / 1_000_000, 3)
 
+        submission_trace = inst.execution_trace
+        decision_ns = submission_trace.decision_ns if submission_trace is not None else None
+
+        def mark_arrow_sdk_start(worker: str, started_ns: int) -> None:
+            elapsed_ns = started_ns - (decision_ns if decision_ns is not None else place_started_ns)
+            timing = {
+                "submission_arrow_worker": worker,
+                "submission_arrow_sdk_start_ns": started_ns,
+                "submission_signal_to_arrow_sdk_start_ns": elapsed_ns,
+                "submission_arrow_sdk_timing_origin": "decision" if decision_ns is not None else "placement",
+            }
+            signal.timings = dict(signal.timings or {}) | timing
+            if submission_trace is not None:
+                submission_trace.values.update(timing)
+            db.order_timing_log.info(
+                "arrow_order_sdk_start account_id=%s client_order_id=%s worker=%s started_ns=%s "
+                "elapsed_ns=%s origin=%s",
+                inst.account_id, prepared_key[1], worker, started_ns, elapsed_ns,
+                timing["submission_arrow_sdk_timing_origin"],
+            )
+
         try:
             order = await service.place_order(
                 PlaceOrder(
@@ -6590,6 +6612,7 @@ class StrategyRunner:
                 dispatch_first=dispatch_first,
                 wait_for_order_record=not opening,
                 on_cancelled_result=retain_cancelled_result,
+                **({"on_arrow_sdk_start": mark_arrow_sdk_start} if dispatch_first and service.name == "arrow" else {}),
                 **({"early_ack": early_ack} if early_ack is not None else {}),
             )
         except asyncio.CancelledError:
@@ -7248,7 +7271,11 @@ class StrategyRunner:
                 timings=intent_timings,
             )
             s.add(intent)
-            await s.flush()
+            async with db.observe_order_writes(
+                account_id, "intent", enabled=signal.broker == "arrow",
+                client_order_id=client_order_id,
+            ):
+                await s.flush()
             intent_id = intent.id
 
         # Only identity and merge-only recovery fields cross back to the live object. Outcome,
@@ -7702,7 +7729,11 @@ class StrategyRunner:
 
     async def _record(self, signal: StrategySignal, account_id: int) -> None:
         pre_persisted = signal.id is not None
-        async with db.session() as s, s.begin():
+        client_order_id = (signal.timings or {}).get("unknown_client_order_id")
+        async with db.observe_order_writes(
+            account_id, "signal", enabled=signal.broker == "arrow" and bool(client_order_id),
+            client_order_id=client_order_id, order_id=signal.order_id,
+        ), db.session() as s, s.begin():
             if signal.id is None:
                 s.add(signal)
             else:
