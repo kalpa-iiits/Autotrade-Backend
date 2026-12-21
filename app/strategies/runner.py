@@ -403,7 +403,12 @@ class StrategyContext:
         self._inst = inst
         self.manual_start = manual_start
         self.broker_exit_reconciled = broker_exit_reconciled
-        self._opening_actions: dict[str, asyncio.Task] = {}
+        self._opening_actions: dict[str, asyncio.Future[None]] = {}
+        self._crossover_actions: asyncio.Queue[
+            tuple[Callable[[], Awaitable[None]], asyncio.Future[None]]
+        ] = asyncio.Queue(maxsize=1)
+        self._crossover_dispatcher: asyncio.Task[None] | None = None
+        self._crossover_decision: tuple[int, datetime] | None = None
 
     @property
     def symbol(self) -> str:
@@ -637,7 +642,9 @@ class StrategyContext:
 
     def start_execution_trace(self, phase: str = "entry", *, flat_ns: int | None = None) -> None:
         """Mark a live entry/exit decision without performing I/O on the hot path."""
-        self._runner.start_execution_trace(self._inst, phase=phase, flat_ns=flat_ns)
+        self._runner.start_execution_trace(
+            self._inst, phase=phase, flat_ns=flat_ns, decision=self._crossover_decision,
+        )
 
     def capture_reentry_trigger(self, tick: Tick) -> None:
         """Timestamp a reclaim while leaving the outstanding exit trace alone."""
@@ -925,7 +932,7 @@ class StrategyContext:
                    for order_id in self._inst.pending_order_ids)
 
     @property
-    def opening_entry_action(self) -> asyncio.Task | None:
+    def opening_entry_action(self) -> asyncio.Future[None] | None:
         return self._opening_actions.get("entry")
 
     @property
@@ -933,7 +940,7 @@ class StrategyContext:
         return self.opening_entry_action is not None
 
     @property
-    def opening_exit_action(self) -> asyncio.Task | None:
+    def opening_exit_action(self) -> asyncio.Future[None] | None:
         return self._opening_actions.get("exit")
 
     @property
@@ -942,6 +949,28 @@ class StrategyContext:
 
     def start_opening_exit_action(self, action: Callable[..., Awaitable[object]], *args) -> None:
         self._start_opening_action("exit", action, *args)
+
+    def start_crossover_dispatcher(self) -> None:
+        if self._crossover_dispatcher is not None:
+            return
+        # One lane per leg. A stalled CE admission or acknowledgement never holds PE's lane.
+        self._crossover_dispatcher = asyncio.create_task(
+            self._dispatch_crossover_actions(), name=f"crossover-arm-{self._inst.id}",
+        )
+
+    async def _dispatch_crossover_actions(self) -> None:
+        while True:
+            action, done = await self._crossover_actions.get()
+            try:
+                await action()
+            except asyncio.CancelledError:
+                done.cancel()
+                raise
+            else:
+                if not done.done():
+                    done.set_result(None)
+            finally:
+                self._crossover_actions.task_done()
 
     def start_opening_entry_action(
         self, action: Callable[..., Awaitable[object]], *args, **kwargs,
@@ -962,18 +991,43 @@ class StrategyContext:
             except Exception:
                 log.exception("Strategy %s: opening %s action failed", inst.id, name)
             finally:
+                if name == "exit":
+                    self._crossover_decision = None
                 self._opening_actions.pop(name, None)
                 if self._runner.running.get(inst.id) is inst and inst.ticks.empty():
                     inst.enqueue(Clock(utcnow()))
 
-        self._opening_actions[name] = asyncio.create_task(run_action())
+        if name == "exit" and self._crossover_dispatcher is not None:
+            self._crossover_decision = (monotonic_ns(), utcnow())
+            loop = asyncio.get_running_loop()
+            done = loop.create_future()
+            self._opening_actions[name] = done
+            if self._runner.settings.crossover_eager_actions and hasattr(asyncio, "eager_task_factory"):
+                # Reserve the action slot before entering the coroutine. If it finishes
+                # synchronously, run_action has already cleared the reservation.
+                task = asyncio.Task(run_action(), loop=loop, name=f"crossover-arm-{inst.id}", eager_start=True)
+                if not task.done():
+                    self._opening_actions[name] = task
+            else:
+                self._crossover_actions.put_nowait((run_action, done))
+        else:
+            self._opening_actions[name] = asyncio.create_task(run_action())
 
     async def stop_opening_entry_action(self) -> None:
+        dispatcher, self._crossover_dispatcher = self._crossover_dispatcher, None
+        if dispatcher is not None:
+            dispatcher.cancel()
         tasks = tuple(self._opening_actions.values())
         for task in tasks:
             task.cancel()
+        if dispatcher is not None:
+            await asyncio.gather(dispatcher, return_exceptions=True)
         await asyncio.gather(*tasks, return_exceptions=True)
+        while not self._crossover_actions.empty():
+            self._crossover_actions.get_nowait()
+            self._crossover_actions.task_done()
         self._opening_actions.clear()
+        self._crossover_decision = None
 
     @property
     def broker_stop_triggered(self) -> bool:
@@ -1547,9 +1601,11 @@ class StrategyRunner:
 
     def start_execution_trace(
         self, inst: RunningInstance, phase: str = "entry", *, flat_ns: int | None = None,
+        decision: tuple[int, datetime] | None = None,
     ) -> None:
+        decision_ns, decided_at = decision if decision is not None else (monotonic_ns(), utcnow())
         if phase == "exit":
-            origin_ns, decided_at, origin_label = monotonic_ns(), utcnow(), "decision"
+            origin_ns, origin_label = decision_ns, "decision"
             values = {
                 "phase": "exit",
                 "decision_at": decided_at.isoformat(),
@@ -1559,17 +1615,16 @@ class StrategyRunner:
             origin_ns, origin_label = flat_ns, "flat"
             values = {"phase": "entry"}
         else:
-            origin_ns = inst.current_tick_received_ns or monotonic_ns()
-            received_at = inst.current_tick_received_at or utcnow()
+            origin_ns = inst.current_tick_received_ns or decision_ns
+            received_at = inst.current_tick_received_at or decided_at
             origin_label = "tick"
             values = {
                 "phase": "entry",
                 "tick_received_at": received_at.isoformat(),
                 "tick_to_tick_received_ms": 0.0,
             }
-        decision_ns = monotonic_ns()
         trace = ExecutionTrace(origin_ns, values, origin_label=origin_label, decision_ns=decision_ns)
-        trace.mark("trigger_detected" if phase != "exit" else "exit_detected", at_ns=decision_ns)
+        trace.mark("trigger_detected" if phase != "exit" else "exit_detected", at_ns=decision_ns, at=decided_at)
         inst.execution_trace = trace
 
     @staticmethod
@@ -3634,6 +3689,8 @@ class StrategyRunner:
             if runtime is not None:
                 await runtime.ledger.prepare_fast_flat_reversal()
         self.running[instance_id] = inst
+        if service.name == "arrow" and PAIR_BY_LEG.get(config.deployment_key) == OPEN_REFERENCE_TP50_KEY:
+            context.start_crossover_dispatcher()
         for order_id in inst.pending_order_ids:
             key = (config.account_id, order_id)
             self._order_instances[key] = inst
@@ -4472,8 +4529,22 @@ class StrategyRunner:
             )
             if not task.done()
         }
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 1.0
         if background:
             await asyncio.wait(background, timeout=1.0)
+        # Final signal persistence can start a separate proof of the terminal
+        # order and its fills. A drain includes those proofs but never waits for
+        # a live order to become terminal.
+        proofs = {
+            task for key, task in self._durability_proof_by_order.items()
+            if not task.done()
+            and (order := self._recent_orders.get(key)) is not None
+            and order.status in TERMINAL
+        }
+        remaining = deadline - loop.time()
+        if proofs and remaining > 0:
+            await asyncio.wait(proofs, timeout=remaining)
 
     def health(self) -> dict:
         return {
@@ -6149,6 +6220,7 @@ class StrategyRunner:
                      opening_protection: bool = False,
                      opening_exit_fallback_limit: float | None = None,
                      opening_exit_release_check: Callable[[], bool] | None = None) -> None:
+        place_started_ns = monotonic_ns()
         service = self.service(inst.account_id)
         signal.broker = service.name
         order_type, limit_price, trigger_price = OrderType.MARKET, None, None
@@ -6557,6 +6629,27 @@ class StrategyRunner:
                 if quote_observed_ns is not None:
                     trace.values["dispatch_bbo_age_ms"] = round((at_ns - quote_observed_ns) / 1_000_000, 3)
 
+        submission_trace = inst.execution_trace
+        decision_ns = submission_trace.decision_ns if submission_trace is not None else None
+
+        def mark_arrow_sdk_start(worker: str, started_ns: int) -> None:
+            elapsed_ns = started_ns - (decision_ns if decision_ns is not None else place_started_ns)
+            timing = {
+                "submission_arrow_worker": worker,
+                "submission_arrow_sdk_start_ns": started_ns,
+                "submission_signal_to_arrow_sdk_start_ns": elapsed_ns,
+                "submission_arrow_sdk_timing_origin": "decision" if decision_ns is not None else "placement",
+            }
+            signal.timings = dict(signal.timings or {}) | timing
+            if submission_trace is not None:
+                submission_trace.values.update(timing)
+            db.order_timing_log.info(
+                "arrow_order_sdk_start account_id=%s client_order_id=%s worker=%s started_ns=%s "
+                "elapsed_ns=%s origin=%s",
+                inst.account_id, prepared_key[1], worker, started_ns, elapsed_ns,
+                timing["submission_arrow_sdk_timing_origin"],
+            )
+
         try:
             order = await service.place_order(
                 PlaceOrder(
@@ -6576,6 +6669,11 @@ class StrategyRunner:
                 dispatch_first=dispatch_first,
                 wait_for_order_record=not opening,
                 on_cancelled_result=retain_cancelled_result,
+                **({"on_arrow_sdk_start": mark_arrow_sdk_start} if dispatch_first and service.name == "arrow" else {}),
+                **({"inline_arrow_dispatch": True} if (
+                    dispatch_first and service.name == "arrow"
+                    and PAIR_BY_LEG.get(inst.config.deployment_key) == OPEN_REFERENCE_TP50_KEY
+                ) else {}),
                 **({"early_ack": early_ack} if early_ack is not None else {}),
             )
         except asyncio.CancelledError:
@@ -7234,7 +7332,11 @@ class StrategyRunner:
                 timings=intent_timings,
             )
             s.add(intent)
-            await s.flush()
+            async with db.observe_order_writes(
+                account_id, "intent", enabled=signal.broker == "arrow",
+                client_order_id=client_order_id,
+            ):
+                await s.flush()
             intent_id = intent.id
 
         # Only identity and merge-only recovery fields cross back to the live object. Outcome,
@@ -7688,7 +7790,11 @@ class StrategyRunner:
 
     async def _record(self, signal: StrategySignal, account_id: int) -> None:
         pre_persisted = signal.id is not None
-        async with db.session() as s, s.begin():
+        client_order_id = (signal.timings or {}).get("unknown_client_order_id")
+        async with db.observe_order_writes(
+            account_id, "signal", enabled=signal.broker == "arrow" and bool(client_order_id),
+            client_order_id=client_order_id, order_id=signal.order_id,
+        ), db.session() as s, s.begin():
             if signal.id is None:
                 s.add(signal)
             else:

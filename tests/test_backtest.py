@@ -489,8 +489,9 @@ def test_previous_candle_reversal_runs_on_the_selected_contract_candles(deploy, 
 
     async def history(instrument, resolution, start, end):
         assert instrument == symbol
-        assert start <= day <= end
-        if resolution == "D":
+        # The tester fills its history cache through today. This fixture only
+        # has candles for the selected replay date.
+        if resolution == "D" or not start <= day <= end:
             return []
         return [
             Candle(datetime.combine(day, at, IST), opening, high, low, close)

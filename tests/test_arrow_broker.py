@@ -1,11 +1,13 @@
 import asyncio
 import hashlib
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import datetime, timedelta
+from threading import current_thread
+from time import monotonic_ns
 
 from app.accounts import registry, store
 from app.brokers import create_broker
-from app.brokers.arrow import ArrowBroker, ArrowOrderSocket, parse_contracts
+from app.brokers.arrow import TICKS_PER_TURN, ArrowBroker, ArrowOrderSocket, parse_contracts
 from app.core.config import settings
 from tests.conftest import run, runtime, sign_in
 
@@ -86,6 +88,84 @@ class FakeArrow:
     def cancel_order(self, order_id):
         assert order_id == self.orders[-1]["id"]
         self.orders[-1] |= {"orderStatus": "CANCELLED"}
+
+
+def test_arrow_warms_both_placement_workers_with_cpu_affinity(monkeypatch):
+    workers = {}
+    monkeypatch.setattr("app.brokers.arrow.new_client", lambda *_: FakeArrow())
+    monkeypatch.setattr("app.brokers.arrow.pin_arrow_placement_worker",
+                        lambda cpu: workers.update({current_thread().name: cpu}))
+    monkeypatch.setattr(ArrowOrderSocket, "connect", lambda _: None)
+    monkeypatch.setattr(ArrowOrderSocket, "disconnect", lambda _: None)
+
+    async def scenario():
+        broker = ArrowBroker("app", "token", "TRADER1", placement_cpu=1)
+        await broker.start()
+        try:
+            assert workers == {"arrow-placement_0": 1, "arrow-placement_1": 1}
+        finally:
+            await broker.stop()
+
+    asyncio.run(scenario())
+
+
+def test_arrow_catalogue_warm_reads_skip_lock_but_new_session_refreshes(monkeypatch):
+    sdk = FakeArrow()
+    monkeypatch.setattr("app.brokers.arrow.new_client", lambda *_: sdk)
+    broker = ArrowBroker("app", "token", "TRADER1")
+    now = datetime(2026, 12, 21, 10)
+
+    class SessionClock:
+        @staticmethod
+        def now(tz):
+            return now.replace(tzinfo=tz)
+
+    monkeypatch.setattr("app.brokers.arrow.datetime", SessionClock)
+    monkeypatch.setattr("app.brokers.arrow.parse_contracts", lambda raw: {"raw": raw})
+
+    async def scenario():
+        nonlocal now
+        warm = await broker._contracts()
+        async with broker._catalogue_lock:
+            assert await asyncio.wait_for(broker._contracts(), 1) is warm
+
+        now += timedelta(days=1)
+        monkeypatch.setattr(sdk, "get_instruments", lambda: b"next session")
+        assert await broker._contracts() == {"raw": b"next session"}
+
+    asyncio.run(scenario())
+
+
+def test_arrow_tick_burst_yields_without_reordering_ticks(monkeypatch):
+    monkeypatch.setattr("app.brokers.arrow.new_client", lambda *_: FakeArrow())
+    broker = ArrowBroker("app", "token", "TRADER1")
+    prices = []
+
+    async def emit(symbol, price, **_):
+        prices.append(price)
+
+    monkeypatch.setattr(broker, "_emit_tick", emit)
+
+    async def scenario():
+        broker._loop = asyncio.get_running_loop()
+        symbol = "NFO:NIFTY29DEC26C24000"
+        broker._symbols.add(symbol)
+        incoming = list(range(1, TICKS_PER_TURN * 2 + 1))
+        for price in incoming:
+            broker._dispatch_tick(symbol, price, monotonic_ns(), None)
+
+        consumer = asyncio.create_task(broker._consume_ticks())
+        try:
+            await asyncio.sleep(0)
+            assert prices == incoming[:TICKS_PER_TURN]
+            await broker._ticks.join()
+            assert prices == incoming
+            assert broker._dropped_ticks == 0
+        finally:
+            consumer.cancel()
+            await asyncio.gather(consumer, return_exceptions=True)
+
+    asyncio.run(scenario())
 
 
 def test_standalone_arrow_login_and_orders(client, monkeypatch):

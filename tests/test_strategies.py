@@ -1488,6 +1488,7 @@ def test_entry_is_cancelled_rather_than_chase_too_far(options, monkeypatch):
         await asyncio.wait_for(asyncio.shield(chase), timeout=5)
 
     run(quiet, move_ask_and_wait_for_chase)
+    run(quiet, runner.drain)
     assert option_orders(quiet) == [("BUY", 190.95, "CANCELLED")]
     assert running.pending_order_id is None
     assert instance(quiet, inst["id"])["position"] == 0
@@ -2160,10 +2161,11 @@ def test_restart_does_not_reuse_auxiliary_recovery_from_an_earlier_flat_epoch(
 
 
 def test_client_order_intent_is_durable_before_physical_send(options, monkeypatch):
-    """Even cancellation/process death after dispatch must leave a restart-stable broker tag."""
+    """Strategies that opt out leave a restart-stable broker tag before dispatch."""
     quiet, inst = options()
     runner = quiet.app.state.strategy_runner
     running = runner.running[inst["id"]]
+    monkeypatch.setattr(running.strategy, "low_latency_order_submission", False)
     broker = runtime(quiet).service.broker
     placements = []
 
@@ -2204,14 +2206,13 @@ def test_client_order_intent_is_durable_before_physical_send(options, monkeypatc
     ))
 
 
-def test_low_latency_entry_dispatches_before_intent_persistence_and_owns_fast_fill(
+def test_default_entry_dispatches_before_intent_persistence_and_owns_fast_fill(
     options, monkeypatch,
 ):
     quiet, inst = options()
     runner = quiet.app.state.strategy_runner
     running = runner.running[inst["id"]]
     broker = runtime(quiet).service.broker
-    running.strategy.low_latency_order_submission = True
     recovery_state = {"strategy": "latency-test", "entry": 123.45, "stop": 120.0}
     monkeypatch.setattr(
         running.strategy,
@@ -3212,6 +3213,7 @@ def test_stopped_recovery_does_not_overclose_durable_presubmit_baseline(
     quiet, inst = options(max_position=3, max_order_qty=3)
     runner = quiet.app.state.strategy_runner
     running = runner.running[inst["id"]]
+    monkeypatch.setattr(running.strategy, "low_latency_order_submission", False)
     service = runtime(quiet).service
     broker = service.broker
     original_place = broker.place_order
@@ -4059,7 +4061,8 @@ def test_live_late_fill_containment_replaces_partial_terminal_residual(
     broker.orders[entry.id] = entry
     broker.positions[OPT] = Position(symbol=OPT, quantity=2, avg_price=200.0)
     BOOK["bid"] = 260.0  # first SELL stays OPEN
-    run(quiet, runner.on_order, ACCOUNT, entry)
+    # Deliver the fill to both the strategy and the ledger, as the broker does.
+    run(quiet, broker._emit_order, entry)
     for _ in range(40):
         if any(
             order.id != entry.id and order.side == Side.SELL
@@ -4092,6 +4095,7 @@ def test_live_late_fill_containment_replaces_partial_terminal_residual(
         (1, 1), (2, 1),
     ]
     assert OPT not in broker.positions
+    run(quiet, runner.drain)
     live_signals = [
         signal for signal in signals(quiet, inst["id"])
         if signal["reason"] == "Contain entry fill received after strategy stop"
@@ -4637,6 +4641,12 @@ def test_quiesce_contains_only_fill_that_wins_entry_cancel_race(options, monkeyp
     monkeypatch.setattr(service, "cancel_order", fill_while_cancelling)
     run(quiet, runner.quiesce)
 
+    assert running.position == 0
+    assert not running.positions
+    assert OPT not in broker.positions
+    assert not runner._containment_tasks
+    # The protective order finishes during quiesce. Its final signal is persisted separately.
+    run(quiet, runner.drain)
     containment = next(
         signal for signal in signals(quiet, inst["id"])
         if signal["reason"] == "Contain entry fill received after strategy stop"
@@ -4644,10 +4654,6 @@ def test_quiesce_contains_only_fill_that_wins_entry_cancel_race(options, monkeyp
     assert containment["side"] == "SELL"
     assert containment["quantity"] == 1
     assert containment["outcome"] == "placed"
-    assert running.position == 0
-    assert not running.positions
-    assert OPT not in broker.positions
-    assert not runner._containment_tasks
 
 
 def test_quiesce_reconciles_unknown_client_id_before_cancelling_entry(options, monkeypatch):

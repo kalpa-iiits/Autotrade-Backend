@@ -179,10 +179,10 @@ class Strategy(ABC):
     # Quote age for strategies that place directly at the streamed ask or bid.
     # Risk-reducing exits retain protected fallback pricing when that book is unavailable.
     best_option_quote_age_ms: ClassVar[float | None] = None
-    # Opt in only when order latency is more important than eliminating the tiny crash window
-    # between broker dispatch and durable intent persistence. The runner still binds the exact
-    # client id and recovery state in memory before dispatch; only database I/O moves behind it.
-    low_latency_order_submission: ClassVar[bool] = False
+    # Reserve the exact client id and recovery state in memory, then submit to the broker
+    # before persisting the order intent. A strategy can opt out if it needs durable intent
+    # before dispatch to cover a process crash between submission and persistence.
+    low_latency_order_submission: ClassVar[bool] = True
     low_latency_submission_brokers: ClassVar[tuple[str, ...]] = ()
     # Optional telemetry objective for local dispatch. Submission deadlines are separate.
     broker_dispatch_target_ms: ClassVar[float | None] = None

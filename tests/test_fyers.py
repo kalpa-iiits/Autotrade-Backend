@@ -135,6 +135,13 @@ class FakeSocket:
         t.join()
 
 
+async def drain_socket_events(broker, timeout=0.2):
+    # The SDK callback has returned, but call_soon_threadsafe can still be waiting
+    # to enqueue the event. Give that callback a turn before joining the queue.
+    await asyncio.sleep(0)
+    await asyncio.wait_for(broker._events.join(), timeout)
+
+
 def make_broker():
     FakeSocket.instances = []
     model = FakeModel()
@@ -612,7 +619,7 @@ def test_fyers_order_reconnect_recovery_does_not_block_live_data_or_orders():
                 "id": "one", "symbol": "NSE:SBIN-EQ", "qty": 1, "side": 1, "type": 2, "status": 2,
                 "filledQty": 1, "tradedPrice": 800,
             }})
-            await asyncio.wait_for(broker._events.join(), 0.25)
+            await drain_socket_events(broker, timeout=0.25)
             assert ticks == [800] and updates == ["one"]
             assert not broker._order_resync_task.done()
         finally:
@@ -1793,7 +1800,7 @@ def test_fresh_full_mode_bbo_serves_depth_without_rest():
             "symbol": "NSE:SBIN-EQ", "ltp": 800.0,
             "bid_price": 799.5, "ask_price": 800.5, "type": "sf",
         })
-        await asyncio.wait_for(broker._events.join(), timeout=0.2)
+        await drain_socket_events(broker)
 
         assert await broker.get_depth("NSE:SBIN-EQ") == Depth(bid=799.5, ask=800.5)
 
@@ -1801,7 +1808,7 @@ def test_fresh_full_mode_bbo_serves_depth_without_rest():
             "symbol": "NSE:SBIN-EQ", "ltp": 799.5,
             "bid_price": 799.25, "ask_price": 0, "type": "sf",
         })
-        await asyncio.wait_for(broker._events.join(), timeout=0.2)
+        await drain_socket_events(broker)
         assert await broker.get_depth("NSE:SBIN-EQ") == Depth(bid=799.25, ask=0)
 
     asyncio.run(run())
@@ -1830,7 +1837,7 @@ def test_exit_bbo_age_limit_falls_back_without_evicting_entry_quote(monkeypatch)
             "symbol": "NSE:SBIN-EQ", "ltp": 800.0,
             "bid_price": 799.5, "ask_price": 800.5, "type": "sf",
         })
-        await asyncio.wait_for(broker._events.join(), timeout=0.2)
+        await drain_socket_events(broker)
 
         now[0] += 0.249
         fresh = await broker.get_depth("NSE:SBIN-EQ", stream_max_age=0.25)
@@ -1878,7 +1885,7 @@ def test_stale_or_missing_streamed_bbo_falls_back_to_rest(monkeypatch):
             "symbol": "NSE:SBIN-EQ", "ltp": 800.0,
             "bid_price": 799.5, "ask_price": 800.5, "type": "sf",
         })
-        await asyncio.wait_for(broker._events.join(), timeout=0.2)
+        await drain_socket_events(broker)
 
         now[0] += fyers_module.LIVE_BBO_MAX_AGE + 0.001
         assert await broker.get_depth("NSE:SBIN-EQ") == Depth(bid=799.5, ask=800.5)
@@ -1922,7 +1929,7 @@ def test_queued_pre_reconnect_market_update_is_discarded():
         assert broker._data_generation == generation + 1
 
         release.set()
-        await asyncio.wait_for(broker._events.join(), timeout=0.2)
+        await drain_socket_events(broker)
         assert ticks == []
         assert "NSE:SBIN-EQ" not in broker._live_depth
 
@@ -1955,7 +1962,7 @@ def test_queued_pre_unsubscribe_market_update_is_discarded():
         })
         await broker.unsubscribe(["NSE:SBIN-EQ"])
         release.set()
-        await asyncio.wait_for(broker._events.join(), timeout=0.2)
+        await drain_socket_events(broker)
         assert ticks == []
         assert "NSE:SBIN-EQ" not in broker._live_depth
 
@@ -1999,7 +2006,7 @@ def test_queue_delay_drops_the_whole_stale_market_update(monkeypatch):
 
         now[0] += fyers_module.LIVE_BBO_MAX_AGE + 0.001
         release.set()
-        await asyncio.wait_for(broker._events.join(), timeout=0.2)
+        await drain_socket_events(broker)
         assert ticks == []
         assert "NSE:SBIN-EQ" not in broker._live_depth
         assert await broker.get_depth("NSE:SBIN-EQ") == Depth(bid=799.5, ask=800.5)
