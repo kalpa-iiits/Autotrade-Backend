@@ -5,7 +5,7 @@ import csv
 import io
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass
@@ -206,21 +206,25 @@ class ArrowBroker(Broker):
         except Exception:
             raise OrderError("Arrow could not complete this lookup") from None
 
-    async def _write(
+    async def _queue_write(
         self, method, *, executor: ThreadPoolExecutor | None = None,
-        on_request_started: Callable[[str, int], None] | None = None, **kwargs,
-    ):
+        on_request_started: Callable[[str, int], None] | None = None,
+        before_queue: Callable[[], None] | None = None, **kwargs,
+    ) -> asyncio.Future:
         await self._order_limit.acquire()
+        if before_queue is not None:
+            before_queue()
 
         def send():
             if on_request_started is not None:
                 on_request_started(current_thread().name, monotonic_ns())
             return method(**kwargs)
 
+        return asyncio.get_running_loop().run_in_executor(executor, copy_context().run, send)
+
+    async def _write_result(self, pending: asyncio.Future):
         try:
-            if executor is None:
-                return await asyncio.to_thread(send)
-            return await asyncio.get_running_loop().run_in_executor(executor, copy_context().run, send)
+            return await pending
         except GeneralException as error:
             if getattr(error, "code", 0) in {400, 401, 403, 404, 422, 429}:
                 if "unregistered ip" in error.message.lower():
@@ -229,6 +233,9 @@ class ArrowBroker(Broker):
             raise ConnectionError("Arrow order outcome is unknown. Check the order book before retrying.") from None
         except Exception:
             raise ConnectionError("Arrow order outcome is unknown. Check the order book before retrying.") from None
+
+    async def _write(self, method, **kwargs):
+        return await self._write_result(await self._queue_write(method, **kwargs))
 
     async def start(self) -> None:
         try:
@@ -493,6 +500,16 @@ class ArrowBroker(Broker):
         self, req: PlaceOrder, *, on_request_started: Callable[[str, int], None] | None = None,
         wait_for_order_record: bool = True,
     ) -> Order:
+        result = await self.queue_placement(
+            req, on_request_started=on_request_started, wait_for_order_record=wait_for_order_record,
+        )
+        return await result
+
+    async def queue_placement(
+        self, req: PlaceOrder, *, on_request_started: Callable[[str, int], None] | None = None,
+        before_queue: Callable[[], None] | None = None, wait_for_order_record: bool = True,
+    ) -> Awaitable[Order]:
+        """Run adapter admission and enqueue the SDK call before returning its completion."""
         contract = await self._instrument(req.symbol)
         if contract.exchange == Exchange.INDEX:
             raise OrderError("Arrow indices cannot be traded")
@@ -509,7 +526,7 @@ class ArrowBroker(Broker):
         if tag:
             self._unknown_tags.add(tag)
         try:
-            order_id = await self._write(
+            pending = await self._queue_write(
                 self._client.place_order, exchange=contract.exchange, symbol=contract.instrument.ticker,
                 quantity=req.quantity, disclosed_quantity=0, product=arrow_product,
                 order_type=ORDER_TYPES[req.order_type], variety=Variety.REGULAR,
@@ -517,7 +534,20 @@ class ArrowBroker(Broker):
                 price=req.limit_price or 0, trigger_price=req.trigger_price, validity=Retention.DAY,
                 remarks=tag, mpp=req.order_type == OrderType.MARKET,
                 executor=self._placement_executor, on_request_started=on_request_started,
+                before_queue=before_queue,
             )
+        except (OrderError, asyncio.CancelledError):
+            self._unknown_tags.discard(tag)
+            raise
+
+        return self._complete_placement(req, pending, product, wait_for_order_record)
+
+    async def _complete_placement(
+        self, req: PlaceOrder, pending: asyncio.Future, product: Product, wait_for_order_record: bool,
+    ) -> Order:
+        tag = req.client_order_id
+        try:
+            order_id = await self._write_result(pending)
         except OrderError:
             self._unknown_tags.discard(tag)
             raise

@@ -130,7 +130,8 @@ def test_strategy_routes_and_reconciles_arrow_fills(deploy, monkeypatch, fill_pa
 
 
 @pytest.mark.parametrize("side", [Side.BUY, Side.SELL])
-def test_crossover_arm_arrow_dispatches_before_persisting(deploy, monkeypatch, caplog, side):
+@pytest.mark.parametrize("inline_dispatch", [False, True])
+def test_crossover_arm_arrow_dispatches_before_persisting(deploy, monkeypatch, caplog, side, inline_dispatch):
     deployment = dep(key="arrow-execution", symbol=CALL, quantity=65, max_position=65)
     client = deploy(deployment)
     account_id, sdk, broker = connect_arrow(client, monkeypatch)
@@ -141,6 +142,14 @@ def test_crossover_arm_arrow_dispatches_before_persisting(deploy, monkeypatch, c
     assert response.status_code == 200, response.text
     runner = client.app.state.strategy_runner
     inst = runner.running[instance_id]
+    service = runner.service(account_id)
+    if inline_dispatch:
+        place = service.place_order
+
+        async def inline_place(*args, **kwargs):
+            return await place(*args, **kwargs, inline_arrow_dispatch=True)
+
+        monkeypatch.setattr(service, "place_order", inline_place)
     monkeypatch.setattr(inst.strategy, "low_latency_order_submission",
                         NiftyAutoOpeningEmaLegTP50.low_latency_order_submission)
     monkeypatch.setattr(
@@ -189,7 +198,18 @@ def test_crossover_arm_arrow_dispatches_before_persisting(deploy, monkeypatch, c
         monkeypatch.setattr(sdk, "place_order", place_order)
         runner.start_execution_trace(inst, "entry" if side == Side.BUY else "exit")
         decision_ns = inst.execution_trace.decision_ns
-        placement = asyncio.create_task(runner.request(inst, side, 65, "crossover arm", symbol=CALL))
+        result = asyncio.get_running_loop().create_future()
+
+        async def request():
+            result.set_result(await runner.request(inst, side, 65, "crossover arm", symbol=CALL))
+
+        context = inst.strategy.ctx
+        if inline_dispatch:
+            context.start_crossover_dispatcher()
+            context.start_opening_exit_action(request)
+            placement = context.opening_exit_action
+        else:
+            placement = asyncio.create_task(request())
         try:
             await asyncio.wait_for(limiter_reached.wait(), 1)
             await asyncio.sleep(0)
@@ -197,7 +217,8 @@ def test_crossover_arm_arrow_dispatches_before_persisting(deploy, monkeypatch, c
             assert len(sdk.calls) == prior_calls
             release_request.set()
             await asyncio.wait_for(persistence_started.wait(), 1)
-            signal = await asyncio.wait_for(placement, 1)
+            await asyncio.wait_for(placement, 1)
+            signal = result.result()
             assert len(sdk.calls) == prior_calls + 1
             assert len(sdk_threads) == 1
             assert sdk_threads[0].name.startswith("arrow-placement")

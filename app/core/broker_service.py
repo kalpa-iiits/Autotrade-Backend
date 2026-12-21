@@ -27,6 +27,7 @@ IST = ZoneInfo("Asia/Kolkata")
 OPTION_CHAIN_RESOURCE = "option_chain_warm"
 
 if TYPE_CHECKING:
+    from app.brokers.arrow import ArrowBroker
     from app.brokers.fyers import FyersBroker
 
 
@@ -391,6 +392,7 @@ class BrokerService:
         wait_for_order_record: bool = True,
         on_cancelled_result: Callable[[asyncio.Future[Order]], None] | None = None,
         early_ack: asyncio.Future[Order] | None = None,
+        inline_arrow_dispatch: bool = False,
     ) -> Order:
         """Place an order at most once per client order id (one is made up if missing).
         Placing again with the same id, also while the first call is still running, returns
@@ -434,6 +436,12 @@ class BrokerService:
                     await prepared
         task = self._placing.get(cid)
         if task is None:
+            arrow = None
+            if inline_arrow_dispatch and deferred_prepared is not None and self.name == "arrow":
+                from app.brokers.arrow import ArrowBroker
+
+                if isinstance(broker, ArrowBroker):
+                    arrow = broker
             # A locally generated id cannot already be in the ledger. Avoid a database round
             # trip on the latency-critical first attempt; explicit ids still take the durable
             # de-duplication path because callers may be retrying an earlier request.
@@ -444,14 +452,40 @@ class BrokerService:
                     on_dispatch=on_dispatch, wait_for_order_record=wait_for_order_record,
                 ))
             else:
-                dispatch_started = asyncio.get_running_loop().create_future()
-                placement = asyncio.ensure_future(self._place_once(
-                    broker, req, check_history=not generated, priority=priority,
-                    submit_before=submit_before, dispatch_started=dispatch_started,
-                    dispatch_before_ns=dispatch_before_ns, on_dispatch=on_dispatch,
-                    on_arrow_sdk_start=on_arrow_sdk_start,
-                    wait_for_order_record=wait_for_order_record,
-                ))
+                loop = asyncio.get_running_loop()
+                dispatch_started = loop.create_future()
+                reservation = None
+                if arrow is None:
+                    placement = asyncio.ensure_future(self._place_once(
+                        broker, req, check_history=not generated, priority=priority,
+                        submit_before=submit_before, dispatch_started=dispatch_started,
+                        dispatch_before_ns=dispatch_before_ns, on_dispatch=on_dispatch,
+                        on_arrow_sdk_start=on_arrow_sdk_start,
+                        wait_for_order_record=wait_for_order_record,
+                    ))
+                else:
+                    # Claim the tag before any rate-limit or catalogue wait. Once the SDK has
+                    # been queued, the shielded completion owns the result as on the normal path.
+                    reservation = loop.create_future()
+                    self._placing[cid] = reservation
+                    try:
+                        result = await self._queue_arrow_placement(
+                            arrow, req, priority=priority, submit_before=submit_before,
+                            dispatch_before_ns=dispatch_before_ns, on_dispatch=on_dispatch,
+                            dispatch_started=dispatch_started, on_arrow_sdk_start=on_arrow_sdk_start,
+                            wait_for_order_record=wait_for_order_record,
+                        )
+                    except (Exception, asyncio.CancelledError) as exc:
+                        self._placing.pop(cid, None)
+                        self._discard_deferred_prepared(deferred_prepared)
+                        if isinstance(exc, asyncio.CancelledError):
+                            if on_cancelled_result is not None:
+                                reservation.add_done_callback(on_cancelled_result)
+                            exc = OrderError("Arrow placement cancelled before SDK queue")
+                        reservation.set_exception(exc)
+                        reservation.exception()
+                        raise
+                    placement = asyncio.ensure_future(result)
                 placement.add_done_callback(
                     lambda _: (
                         dispatch_started.set_result(False)
@@ -461,6 +495,17 @@ class BrokerService:
                 task = asyncio.ensure_future(self._complete_dispatch_first(
                     placement, dispatch_started, deferred_prepared,
                 ))
+                if reservation is not None:
+                    def settle_reservation(done: asyncio.Future[Order]) -> None:
+                        if done.cancelled():
+                            reservation.cancel()
+                        elif (error := done.exception()) is not None:
+                            reservation.set_exception(error)
+                            reservation.exception()
+                        else:
+                            reservation.set_result(done.result())
+
+                    task.add_done_callback(settle_reservation)
             self._placing[cid] = task
 
             def placement_finished(done: asyncio.Future[Order]) -> None:
@@ -590,15 +635,12 @@ class BrokerService:
         """A broker socket/order-book update resolved a previously unknown placement."""
         self._unknown_outcome.discard(client_order_id)
 
-    async def _place_once(
+    async def _admit_placement(
         self, broker: Broker, req: PlaceOrder, *, check_history: bool = True,
         priority: bool = False, submit_before: datetime | None = None,
-        dispatch_started: asyncio.Future[bool] | None = None,
         dispatch_before_ns: int | None = None,
         on_dispatch: Callable[[int], None] | None = None,
-        on_arrow_sdk_start: Callable[[str, int], None] | None = None,
-        wait_for_order_record: bool = True,
-    ) -> Order:
+    ) -> Order | None:
         cid = req.client_order_id
         # Already placed: the trade ledger recorded it when the broker reported it.
         if check_history:
@@ -623,8 +665,6 @@ class BrokerService:
             except TimeoutError as exc:
                 raise OrderError("Order dispatch deadline reached while waiting for rate capacity") from exc
         if submit_before is not None and utcnow() >= submit_before:
-            if dispatch_started is not None and not dispatch_started.done():
-                dispatch_started.set_result(False)
             raise OrderError("Order submission cutoff reached")
         self._require_same_broker(broker)
         if dispatch_before_ns is not None or on_dispatch is not None:
@@ -633,6 +673,73 @@ class BrokerService:
                 raise OrderError("Order dispatch deadline reached")
             if on_dispatch is not None:
                 on_dispatch(dispatched_ns)
+        return None
+
+    async def _queue_arrow_placement(
+        self, broker: "ArrowBroker", req: PlaceOrder, *, priority: bool,
+        submit_before: datetime | None, dispatch_before_ns: int | None,
+        on_dispatch: Callable[[int], None] | None, dispatch_started: asyncio.Future[bool],
+        on_arrow_sdk_start: Callable[[str, int], None] | None, wait_for_order_record: bool,
+    ) -> Awaitable[Order]:
+        existing = await self._admit_placement(
+            broker, req, check_history=False, priority=priority, submit_before=submit_before,
+            dispatch_before_ns=dispatch_before_ns, on_dispatch=on_dispatch,
+        )
+        if existing is not None:
+            done = asyncio.get_running_loop().create_future()
+            done.set_result(existing)
+            return done
+        loop = asyncio.get_running_loop()
+
+        def mark_started(worker: str, started_ns: int) -> None:
+            if not dispatch_started.done():
+                dispatch_started.set_result(True)
+            if on_arrow_sdk_start is not None:
+                on_arrow_sdk_start(worker, started_ns)
+
+        def check_cutoffs() -> None:
+            self._require_same_broker(broker)
+            if submit_before is not None and utcnow() >= submit_before:
+                raise OrderError("Order submission cutoff reached")
+            if dispatch_before_ns is not None and monotonic_ns() >= dispatch_before_ns:
+                raise OrderError("Order dispatch deadline reached")
+
+        result = await broker.queue_placement(
+            req, on_request_started=lambda worker, started_ns: loop.call_soon_threadsafe(
+                mark_started, worker, started_ns,
+            ), before_queue=check_cutoffs, wait_for_order_record=wait_for_order_record,
+        )
+
+        async def settle() -> Order:
+            try:
+                order = await result
+            except OrderError:
+                raise
+            except Exception:
+                self._unknown_outcome.add(req.client_order_id)
+                raise
+            self._unknown_outcome.discard(req.client_order_id)
+            return order
+
+        return settle()
+
+    async def _place_once(
+        self, broker: Broker, req: PlaceOrder, *, check_history: bool = True,
+        priority: bool = False, submit_before: datetime | None = None,
+        dispatch_started: asyncio.Future[bool] | None = None,
+        dispatch_before_ns: int | None = None,
+        on_dispatch: Callable[[int], None] | None = None,
+        on_arrow_sdk_start: Callable[[str, int], None] | None = None,
+        wait_for_order_record: bool = True,
+    ) -> Order:
+        existing = await self._admit_placement(
+            broker, req, check_history=check_history, priority=priority, submit_before=submit_before,
+            dispatch_before_ns=dispatch_before_ns, on_dispatch=on_dispatch,
+        )
+        if existing is not None:
+            return existing
+        cid = req.client_order_id
+
         def mark_request_started() -> None:
             if dispatch_started is not None and not dispatch_started.done():
                 dispatch_started.set_result(True)
