@@ -6,8 +6,11 @@ import io
 import logging
 import re
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from threading import Barrier
 from time import monotonic_ns
 from zoneinfo import ZoneInfo
 
@@ -25,6 +28,7 @@ from app.core.ratelimit import RateLimiter
 from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Position, Product, Side, _now
 
 log = logging.getLogger(__name__)
+PLACEMENT_WORKERS = 2
 IST = ZoneInfo("Asia/Kolkata")
 SEGMENTS = {
     "NSECM": (Exchange.NSE, 0),
@@ -172,6 +176,9 @@ class ArrowBroker(Broker):
         self._market_limit = RateLimiter(8, rolling_limits=((1, 10, 0),))
         self._history_limit = RateLimiter(4, rolling_limits=((1, 5, 0),))
         self._order_limit = RateLimiter(10, rolling_limits=((1, 10, 0),))
+        self._placement_executor = ThreadPoolExecutor(
+            max_workers=PLACEMENT_WORKERS, thread_name_prefix="arrow-placement",
+        )
         self._symbols: set[str] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._updates: asyncio.Queue[dict] = asyncio.Queue()
@@ -199,7 +206,10 @@ class ArrowBroker(Broker):
         except Exception:
             raise OrderError("Arrow could not complete this lookup") from None
 
-    async def _write(self, method, *, on_request_started: Callable[[], None] | None = None, **kwargs):
+    async def _write(
+        self, method, *, executor: ThreadPoolExecutor | None = None,
+        on_request_started: Callable[[], None] | None = None, **kwargs,
+    ):
         await self._order_limit.acquire()
 
         def send():
@@ -208,7 +218,9 @@ class ArrowBroker(Broker):
             return method(**kwargs)
 
         try:
-            return await asyncio.to_thread(send)
+            if executor is None:
+                return await asyncio.to_thread(send)
+            return await asyncio.get_running_loop().run_in_executor(executor, copy_context().run, send)
         except GeneralException as error:
             if getattr(error, "code", 0) in {400, 401, 403, 404, 422, 429}:
                 if "unregistered ip" in error.message.lower():
@@ -228,10 +240,24 @@ class ArrowBroker(Broker):
             self._client.req_session.close()
             raise MissingCredentials("Arrow could not validate your session. Log in again.") from None
         self._loop = asyncio.get_running_loop()
+        # Start every placement thread before this account can accept a signal.
+        ready = Barrier(PLACEMENT_WORKERS, timeout=5)
+        try:
+            await asyncio.gather(*(
+                self._loop.run_in_executor(self._placement_executor, ready.wait)
+                for _ in range(PLACEMENT_WORKERS)
+            ))
+        except BaseException:
+            self._placement_executor.shutdown(wait=False, cancel_futures=True)
+            self._client.req_session.close()
+            raise
         self._tasks = [asyncio.create_task(self._consume_orders()), asyncio.create_task(self._consume_ticks())]
         self._socket.connect()
 
     async def stop(self) -> None:
+        # Let placement calls finish before closing the SDK session or draining updates.
+        self._placement_executor.shutdown(wait=False)
+        await asyncio.to_thread(self._placement_executor.shutdown)
         self._loop = None
         self._symbols.clear()
         await self._depth.stop()
@@ -490,7 +516,7 @@ class ArrowBroker(Broker):
                 transaction_type=TransactionType.BUY if req.side == Side.BUY else TransactionType.SELL,
                 price=req.limit_price or 0, trigger_price=req.trigger_price, validity=Retention.DAY,
                 remarks=tag, mpp=req.order_type == OrderType.MARKET,
-                on_request_started=on_request_started,
+                executor=self._placement_executor, on_request_started=on_request_started,
             )
         except OrderError:
             self._unknown_tags.discard(tag)
