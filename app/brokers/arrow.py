@@ -29,6 +29,7 @@ from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Positi
 
 log = logging.getLogger(__name__)
 PLACEMENT_WORKERS = 2
+TICKS_PER_TURN = 8
 IST = ZoneInfo("Asia/Kolkata")
 SEGMENTS = {
     "NSECM": (Exchange.NSE, 0),
@@ -316,6 +317,7 @@ class ArrowBroker(Broker):
         self._ticks.put_nowait((symbol, price, received, traded))
 
     async def _consume_ticks(self) -> None:
+        processed = 0
         while True:
             symbol, price, received, traded = await self._ticks.get()
             try:
@@ -325,6 +327,14 @@ class ArrowBroker(Broker):
                 log.exception("Could not dispatch Arrow tick")
             finally:
                 self._ticks.task_done()
+            if self._ticks.empty():
+                processed = 0
+            else:
+                processed += 1
+                if processed == TICKS_PER_TURN:
+                    # A nonempty queue can otherwise keep the ready strategy tasks waiting.
+                    processed = 0
+                    await asyncio.sleep(0)
 
     async def subscribe(self, symbols: list[str]) -> None:
         self._symbols.update(symbols)
@@ -354,6 +364,8 @@ class ArrowBroker(Broker):
 
     async def _contracts(self) -> dict[str, Contract]:
         session = (datetime.now(IST) - timedelta(hours=8)).date()
+        if self._catalogue_session == session:
+            return self._catalogue
         async with self._catalogue_lock:
             if self._catalogue_session != session:
                 raw = await self._read(self._download_catalogue)
