@@ -271,9 +271,10 @@ class Nifty0922RangeBreakoutOptions(NiftySecondCandleBreakoutOptions):
         return super()._reference_range(rows[:1])
 
     def backtest_candles(self, candles: Iterable[Candle]) -> Iterator[Candle]:
-        # A broker can repeat an entire session. Replay each identical bar once,
-        # retaining conflicting reference rows so the range validator can reject them.
-        for _, copies in groupby(candles, key=lambda candle: candle.start):
+        # Copies from separate broker history chunks can arrive apart. Sort by
+        # start before grouping, and retain conflicting OHLC for reference validation.
+        ordered = sorted(candles, key=lambda candle: candle.start)
+        for _, copies in groupby(ordered, key=lambda candle: candle.start):
             distinct = {self._ohlc(candle): candle for candle in copies}
             yield from distinct.values()
 
