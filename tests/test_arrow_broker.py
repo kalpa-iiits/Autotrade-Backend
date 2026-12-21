@@ -16,10 +16,15 @@ NSE,INDEX,NSEIDX,26000,,Nifty 50,,,,,1,,,,,,,,,,,,26000,,
 BSE,CM,BSECM,1499112,STATE BANK OF INDIA,SBIN,SBIN,EQ:A,INE002,1,0.05,2,,,0,0.00,,100,0,0,,,500112,1,
 """
 
-CREDENTIALS = {"app_id": "arrow-app", "app_secret": "local-test-secret",
-               "checksum_id": "local-checksum", "arrow_user_id": "TRADER1"}
+CREDENTIALS = {
+    "app_id": "arrow-app",
+    "app_secret": "local-test-secret",
+    "checksum_id": "local-checksum",
+    "arrow_user_id": "TRADER1",
+}
 
 
+# This is a test
 class FakeArrow:
     def __init__(self):
         self.req_session = nullcontext()
@@ -52,15 +57,26 @@ class FakeArrow:
 
     def place_order(self, **kwargs):
         self.calls.append(kwargs)
-        self.orders.append({
-            "id": "20261217001", "symbol": kwargs["symbol"], "exchange": str(kwargs["exchange"]),
-            "orderStatus": "OPEN", "transactionType": "B", "order": str(kwargs["order_type"]),
-            "quantity": str(kwargs["quantity"]), "price": str(kwargs["price"]), "product": str(kwargs["product"]),
-            "cumulativeFillQty": "0", "averagePrice": "0", "remarks": kwargs["remarks"], "validity": "DAY",
-            # The SDK turns exchangeUpdateTime into a datetime on REST reads and
-            # leaves it as a string on the order WebSocket.
-            "exchangeUpdateTime": datetime(2026, 12, 17, 10, 5, 30),
-        })
+        self.orders.append(
+            {
+                "id": "20261217001",
+                "symbol": kwargs["symbol"],
+                "exchange": str(kwargs["exchange"]),
+                "orderStatus": "OPEN",
+                "transactionType": "B",
+                "order": str(kwargs["order_type"]),
+                "quantity": str(kwargs["quantity"]),
+                "price": str(kwargs["price"]),
+                "product": str(kwargs["product"]),
+                "cumulativeFillQty": "0",
+                "averagePrice": "0",
+                "remarks": kwargs["remarks"],
+                "validity": "DAY",
+                # The SDK turns exchangeUpdateTime into a datetime on REST reads and
+                # leaves it as a string on the order WebSocket.
+                "exchangeUpdateTime": datetime(2026, 12, 17, 10, 5, 30),
+            }
+        )
         return self.orders[-1]["id"]
 
     def get_order_details(self, order_id):
@@ -76,22 +92,44 @@ def test_standalone_arrow_login_and_orders(client, monkeypatch):
     sdk = FakeArrow()
     guarded = registry.create_broker
     monkeypatch.setattr("app.brokers.arrow.new_client", lambda *args: sdk)
-    monkeypatch.setattr(registry, "create_broker", lambda settings_, broker, *args, **kwargs:
-                        (create_broker if broker == "arrow" else guarded)(settings_, broker, *args, **kwargs))
+    monkeypatch.setattr(
+        registry,
+        "create_broker",
+        lambda settings_, broker, *args, **kwargs: (
+            create_broker if broker == "arrow" else guarded
+        )(settings_, broker, *args, **kwargs),
+    )
     monkeypatch.setattr(ArrowOrderSocket, "connect", lambda socket: socket.on_connect())
     monkeypatch.setattr(ArrowOrderSocket, "disconnect", lambda socket: None)
     assert sign_in(client).status_code == 303
     catalogue = client.get("/api/accounts/brokers").json()
-    assert set(catalogue["arrow"]["credentials"]) == set(CREDENTIALS) | {"arrow_password", "totp_secret"}
-    assert set(catalogue["arrow"]["optional_credentials"]) == {"arrow_password", "totp_secret"}
-    response = client.post("/api/accounts", json={"broker": "arrow", "label": "Arrow", "credentials": CREDENTIALS})
+    assert set(catalogue["arrow"]["credentials"]) == set(CREDENTIALS) | {
+        "arrow_password",
+        "totp_secret",
+    }
+    assert set(catalogue["arrow"]["optional_credentials"]) == {
+        "arrow_password",
+        "totp_secret",
+    }
+    response = client.post(
+        "/api/accounts",
+        json={"broker": "arrow", "label": "Arrow", "credentials": CREDENTIALS},
+    )
     assert response.status_code == 201, response.text
     account_id = response.json()["id"]
     endpoint = f"/api/accounts/{account_id}"
     assert CREDENTIALS["app_secret"] not in response.text
-    assert client.get(endpoint + "/broker-login?redirect=false").json()["url"] == sdk.login_url()
+    assert (
+        client.get(endpoint + "/broker-login?redirect=false").json()["url"]
+        == sdk.login_url()
+    )
     callback = "/auth/arrow/callback"
-    assert client.get(callback, params={"request-token": "request-1", "checksum": "bad"}).status_code == 400
+    assert (
+        client.get(
+            callback, params={"request-token": "request-1", "checksum": "bad"}
+        ).status_code
+        == 400
+    )
     assert sdk.exchanges == 0
     client.get(endpoint + "/broker-login?redirect=false")
     proof = hashlib.sha256(b"local-checksum:arrow-app:request-1").hexdigest()
@@ -104,8 +142,14 @@ def test_standalone_arrow_login_and_orders(client, monkeypatch):
     assert client.get(endpoint).json()["connection"]["broker"]["connected"]
     assert isinstance(runtime(client, account_id).service.broker, ArrowBroker)
 
-    order = {"symbol": "NFO:NIFTY29DEC26C24000", "side": "BUY", "quantity": 65,
-             "order_type": "LIMIT", "limit_price": 100.25, "product": "DELIVERY"}
+    order = {
+        "symbol": "NFO:NIFTY29DEC26C24000",
+        "side": "BUY",
+        "quantity": 65,
+        "order_type": "LIMIT",
+        "limit_price": 100.25,
+        "product": "DELIVERY",
+    }
     placed = client.post(endpoint + "/orders", json=order)
     assert placed.status_code == 201, placed.text
     placed = placed.json()
@@ -114,10 +158,16 @@ def test_standalone_arrow_login_and_orders(client, monkeypatch):
     assert str(sdk.calls[0]["exchange"]) == "NFO"
     assert str(sdk.calls[0]["product"]) == "M"
     assert sdk.calls[0]["remarks"] == placed["client_order_id"]
-    duplicate = client.post(endpoint + "/orders", json=order | {"client_order_id": placed["client_order_id"]})
+    duplicate = client.post(
+        endpoint + "/orders",
+        json=order | {"client_order_id": placed["client_order_id"]},
+    )
     assert duplicate.json()["id"] == placed["id"]
     assert len(sdk.calls) == 1
-    assert client.post(endpoint + "/orders", json=order | {"quantity": 1}).status_code == 422
+    assert (
+        client.post(endpoint + "/orders", json=order | {"quantity": 1}).status_code
+        == 422
+    )
     cancelled = client.delete(endpoint + f"/orders/{placed['id']}")
     assert cancelled.json()["status"] == "CANCELLED"
 
@@ -140,7 +190,12 @@ def test_standalone_arrow_login_and_orders(client, monkeypatch):
     assert client.post(path + "bad", json=order).status_code == 404
     assert checks == []
     for _ in range(2):
-        assert client.post(path, json={"orderNo": "forged", "orderStatus": "COMPLETE"}).status_code == 200
+        assert (
+            client.post(
+                path, json={"orderNo": "forged", "orderStatus": "COMPLETE"}
+            ).status_code
+            == 200
+        )
     assert run(client, read_postbacks) == [account_id]
     assert len(sdk.calls) == 1
 
@@ -151,7 +206,9 @@ def test_arrow_hft_resolves_its_own_exchange_ids(monkeypatch):
     broker = ArrowBroker("app", "token", "TRADER1")
     symbols = {"NSE:SBIN-EQ", "NFO:NIFTY29DEC26C24000", "NSE:NIFTY50-INDEX", "BSE:SBIN"}
     assert asyncio.run(broker._resolve(symbols)) == {
-        "NSE:SBIN-EQ": (0, 3045), "NFO:NIFTY29DEC26C24000": (1, 48704),
-        "NSE:NIFTY50-INDEX": (1, 26000), "BSE:SBIN": (2, 500112),
+        "NSE:SBIN-EQ": (0, 3045),
+        "NFO:NIFTY29DEC26C24000": (1, 48704),
+        "NSE:NIFTY50-INDEX": (1, 26000),
+        "BSE:SBIN": (2, 500112),
     }
     assert parse_contracts(CATALOGUE)["NFO:NIFTY29DEC26C24000"].strike == 24_000
