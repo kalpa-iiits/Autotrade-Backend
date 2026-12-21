@@ -5,6 +5,7 @@ import csv
 import io
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from time import monotonic_ns
@@ -198,10 +199,16 @@ class ArrowBroker(Broker):
         except Exception:
             raise OrderError("Arrow could not complete this lookup") from None
 
-    async def _write(self, method, **kwargs):
+    async def _write(self, method, *, on_request_started: Callable[[], None] | None = None, **kwargs):
         await self._order_limit.acquire()
+
+        def send():
+            if on_request_started is not None:
+                on_request_started()
+            return method(**kwargs)
+
         try:
-            return await asyncio.to_thread(method, **kwargs)
+            return await asyncio.to_thread(send)
         except GeneralException as error:
             if getattr(error, "code", 0) in {400, 401, 403, 404, 422, 429}:
                 if "unregistered ip" in error.message.lower():
@@ -456,7 +463,10 @@ class ArrowBroker(Broker):
             key=lambda candle: candle.start,
         )
 
-    async def place_order(self, req: PlaceOrder) -> Order:
+    async def place_order(
+        self, req: PlaceOrder, *, on_request_started: Callable[[], None] | None = None,
+        wait_for_order_record: bool = True,
+    ) -> Order:
         contract = await self._instrument(req.symbol)
         if contract.exchange == Exchange.INDEX:
             raise OrderError("Arrow indices cannot be traded")
@@ -480,6 +490,7 @@ class ArrowBroker(Broker):
                 transaction_type=TransactionType.BUY if req.side == Side.BUY else TransactionType.SELL,
                 price=req.limit_price or 0, trigger_price=req.trigger_price, validity=Retention.DAY,
                 remarks=tag, mpp=req.order_type == OrderType.MARKET,
+                on_request_started=on_request_started,
             )
         except OrderError:
             self._unknown_tags.discard(tag)
@@ -491,7 +502,7 @@ class ArrowBroker(Broker):
             id=str(order_id), client_order_id=tag, symbol=req.symbol, side=req.side, quantity=req.quantity,
             order_type=req.order_type, product=product, limit_price=req.limit_price, trigger_price=req.trigger_price,
             broker_response_at=_now(), broker_response_ns=monotonic_ns(),
-        ))
+        ), wait_for_deferred=wait_for_order_record)
 
     @staticmethod
     def _validate_order_id(order_id: str) -> None:

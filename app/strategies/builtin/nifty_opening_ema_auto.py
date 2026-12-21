@@ -475,6 +475,7 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
     name = "nifty_preopen_option_reference_tp50"
     target_points = BREAKOUT_TARGET_POINTS
     basket_target_enabled = False
+    low_latency_submission_brokers = ("arrow",)
     description = (
         "Buy each selected NIFTY option when its premium breaks the high of its own 09:22 IST one-minute candle. "
         "After a stop, wait for a trade strictly inside that range before buying a fresh break above the high. "
