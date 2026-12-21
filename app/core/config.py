@@ -76,6 +76,9 @@ class Settings(BaseSettings):
     fyers_async_orders: bool = True
     fyers_async_order_timeout: float = Field(2.0, gt=0)
     arrow_depth_fyers_account_id: PositiveInt | None = None
+    event_loop_cpu: int | None = Field(None, ge=0)
+    arrow_placement_cpu: int | None = Field(None, ge=0)
+    python_thread_switch_interval_ms: float | None = Field(None, ge=0.001, allow_inf_nan=False)
     arrow_app_id: str = ""
     arrow_access_token: SecretStr = SecretStr("")
     # IST time (HH:MM) to log in, each day, every Fyers account that has its user id, PIN and
