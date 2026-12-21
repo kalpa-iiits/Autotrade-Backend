@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock, call as mock_call
 import pytest
 
 from app.brokers import OrderError
+from app.brokers.arrow_depth import ArrowDepthFeed
 from app.brokers.base import Candle, Depth, OptionContract
 from app.core import broker_service, db
 from app.core.preflight import check_opening_strategy_restart
@@ -202,6 +203,38 @@ def test_transient_preopen_selection_failure_retries_both_variants(client, monke
     if failure == "option subscription":
         snapshot.assert_called_once_with(NIFTY_SPOT)
         chain.assert_awaited_once_with(NIFTY_SPOT)
+
+
+def test_arrow_crossover_pair_selects_from_index_packet_with_non_epoch_timestamp(client, monkeypatch):
+    runner = client.app.state.strategy_runner
+    service = runtime(client).service
+    broker = service.broker
+    spot_epoch = int(SELECTION.timestamp())
+    call, put = option(24_100, "CE"), option(24_500, "PE")
+    feed = ArrowDepthFeed("app", "token", None, lambda *_: None)
+    feed._connected = True
+    feed._wanted = {NIFTY_SPOT}
+    feed._active[(1, 26000)] = NIFTY_SPOT
+    packet = {"exch_seg": 1, "token": 26000, "bid_px": [0], "ask_px": [0],
+              "ltp": 2_430_000, "ts": 185_171_717_341_640, "ltt": spot_epoch}
+    feed._on_tick(packet | {"ltt": 0})
+    assert feed.index_snapshot(NIFTY_SPOT) is None
+    feed._on_tick(packet)
+    feed._on_tick(packet | {"ltp": 2_450_000, "ltt": spot_epoch - 30})
+
+    monkeypatch.setattr(db, "utcnow", lambda: SELECTION)
+    monkeypatch.setattr(service, "name", "arrow")
+    monkeypatch.setattr(broker, "stream_index_snapshot", feed.index_snapshot)
+    monkeypatch.setattr(broker, "get_option_contracts", AsyncMock(return_value=[call, put]))
+    monkeypatch.setattr(runner, "start", AsyncMock())
+    rows = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {}, OPEN_REFERENCE_TP50_KEY)
+    run(client, runner.opening_options.prepare, SELECTION)
+
+    assert {request.args[0] for request in runner.start.await_args_list} == {row.id for row in rows}
+    for row, contract in zip(rows, (call, put), strict=True):
+        instance = client.get(f"/api/strategies/{row.id}", headers=AUTH).json()
+        assert instance["symbol"] == contract.symbol
+        assert instance["last_error"] is None
 
 
 def test_preopen_retries_one_unsettled_leg_without_restarting_ready_legs(client, monkeypatch):

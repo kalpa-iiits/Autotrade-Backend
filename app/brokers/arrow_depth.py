@@ -20,6 +20,8 @@ REQUEST_LIMIT = 512
 CONNECTION_LIMIT = 1024
 SUBSCRIPTION_RETRY_SECONDS = 1.0
 SUBSCRIPTION_ERROR = "Arrow HFT subscription request rejected in whole or in part"
+NANOSECONDS_PER_SECOND = 1_000_000_000
+UNIX_2000 = 946_684_800
 
 
 class VerifiedArrowSocket:
@@ -146,14 +148,12 @@ class ArrowDepthFeed:
         with self._lock:
             if snapshot := self._indices.get(symbol):
                 price, timestamp_ns = snapshot
-                return price, timestamp_ns // 1_000_000_000
+                return price, timestamp_ns // NANOSECONDS_PER_SECOND
         return None
 
     def _on_tick(self, tick: dict) -> None:
         received = monotonic()
-        # Account for buffered packets using Arrow's server timestamp (Unix nanoseconds).
-        if server_ns := tick.get("ts"):
-            received -= max(0, time_ns() - server_ns) / 1_000_000_000
+        server_ns = tick.get("ts") or 0
         token = tick["exch_seg"], tick["token"]
         bid = max(tick["bid_px"][0], 0) / 100
         ask = max(tick["ask_px"][0], 0) / 100
@@ -164,11 +164,21 @@ class ArrowDepthFeed:
             symbol = self._active.get(token)
             if not self._connected or symbol not in self._wanted:
                 return
-            if symbol.endswith("-INDEX") and server_ns and price > 0:
+            is_index = symbol.endswith("-INDEX")
+            if is_index:
+                # Arrow NSE spot packets can carry a non-epoch clock in ts while ltt
+                # holds the actual quote time in Unix seconds. Never use arrival time.
+                if server_ns < UNIX_2000 * NANOSECONDS_PER_SECOND:
+                    server_ns = traded * NANOSECONDS_PER_SECOND
+                if server_ns < UNIX_2000 * NANOSECONDS_PER_SECOND or price <= 0:
+                    return
                 previous_index = self._indices.get(symbol)
                 if previous_index is not None and server_ns < previous_index[1]:
                     return
                 self._indices[symbol] = (price, server_ns)
+            # Account for buffered packets using the exchange timestamp.
+            if server_ns:
+                received -= max(0, time_ns() - server_ns) / NANOSECONDS_PER_SECOND
             previous = self._books.get(symbol)
             if previous is not None and received < previous[0]:
                 return
@@ -182,7 +192,7 @@ class ArrowDepthFeed:
                     ask_quantity=(max(0, tick["ask_size"][0]) or None) if ask else None,
                 ))
                 self._quotes_received += 1
-            publish = symbol.endswith("-INDEX")
+            publish = is_index
             if self._publish_tick is not None and not publish and traded > 0 and price > 0:
                 previous_trade = self._last_trades.get(symbol)
                 # Full packets include the last trade even when only the book changed.
