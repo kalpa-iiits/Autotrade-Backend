@@ -5,6 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import case, func, select
 
 from app.accounts.store import account_ids
@@ -89,7 +90,7 @@ async def open_trades(request: Request, account_id: int | None = None, symbol: s
         rows = list(await s.scalars(query.order_by(Position.opened_at.desc())))
         strategies = await _strategies(s, rows)
     known = [u for p in rows if (u := _unrealized(p, _last_price(request, p))) is not None]
-    return {
+    return JSONResponse({
         "positions": [_position(p, _last_price(request, p), strategies.get(p.id)) for p in rows],
         "totals": {
             "count": len(rows),
@@ -97,7 +98,7 @@ async def open_trades(request: Request, account_id: int | None = None, symbol: s
             "unpriced": len(rows) - len(known),  # positions with no recent tick
             "realized_pnl": _num(sum((p.realized_pnl for p in rows), Decimal(0))),  # partial exits
         },
-    }
+    })
 
 
 @router.get("/closed")
@@ -126,13 +127,13 @@ async def closed_trades(
         rows = list(await s.scalars(query.order_by(Position.closed_at.desc()).limit(limit)))
         count, pnl, wins, losses = (await s.execute(stats)).one()
         strategies = await _strategies(s, rows)
-    return {
+    return JSONResponse({
         "positions": [_position(p, strategy=strategies.get(p.id)) for p in rows],
         "totals": {
             "count": count, "realized_pnl": _num(pnl), "wins": wins, "losses": losses,
             "win_rate": round(wins / count, 4) if count else None,
         },
-    }
+    })
 
 
 @router.get("/{position_id}")
