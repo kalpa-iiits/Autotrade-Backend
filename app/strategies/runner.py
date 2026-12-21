@@ -6295,7 +6295,8 @@ class StrategyRunner:
         early_ack = asyncio.get_running_loop().create_future() if opening else None
         dispatch_first = bool(
             inst.strategy is not None
-            and inst.strategy.low_latency_order_submission
+            and (inst.strategy.low_latency_order_submission
+                 or service.name in inst.strategy.low_latency_submission_brokers)
             and broker_stop is None
             and not reentry_exit_order_ids
         )

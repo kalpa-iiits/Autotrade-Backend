@@ -12,9 +12,10 @@ from app.brokers.arrow import ArrowBroker, ArrowOrderSocket
 from app.brokers.base import Depth
 from app.core import broker_service, db
 from app.orders.models import OrderRecord
-from app.orders.schemas import OrderStatus, Product
+from app.orders.schemas import OrderStatus, Product, Side
 from app.strategies import runner as strategy_runner
 from app.strategies.builtin import nifty_opening_close_reversal_atm_options as reversal
+from app.strategies.builtin.nifty_opening_ema_auto import NiftyAutoOpeningEmaLegTP50
 from tests.conftest import AUTH, run, runtime
 from tests.test_arrow_broker import CREDENTIALS, FakeArrow
 from tests.test_nifty_opening_close_reversal_atm_options import REFERENCE_READY, START
@@ -127,6 +128,75 @@ def test_strategy_routes_and_reconciles_arrow_fills(deploy, monkeypatch, fill_pa
     assert recorded["filled_price"] == 100
 
 
+@pytest.mark.parametrize("side", [Side.BUY, Side.SELL])
+def test_crossover_arm_arrow_dispatches_before_persisting(deploy, monkeypatch, side):
+    deployment = dep(key="arrow-execution", symbol=CALL, quantity=65, max_position=65)
+    client = deploy(deployment)
+    account_id, sdk, broker = connect_arrow(client, monkeypatch)
+    run(client, ensure_instance, deployment, account_id)
+    strategies = client.get("/api/strategies", headers=AUTH).json()["strategies"]
+    instance_id = next(row["id"] for row in strategies if row["account_id"] == account_id)
+    response = client.post(f"/api/strategies/{instance_id}/start", headers=AUTH)
+    assert response.status_code == 200, response.text
+    runner = client.app.state.strategy_runner
+    inst = runner.running[instance_id]
+    monkeypatch.setattr(
+        inst.strategy, "low_latency_submission_brokers",
+        NiftyAutoOpeningEmaLegTP50.low_latency_submission_brokers,
+    )
+
+    async def scenario():
+        if side == Side.SELL:
+            await runner.request(inst, Side.BUY, 65, "test entry", symbol=CALL)
+            sdk.orders[0] |= {"orderStatus": "COMPLETE", "cumulativeFillQty": "65", "averagePrice": "100"}
+            broker._socket.on_order_update(dict(sdk.orders[0]))
+            await asyncio.sleep(0)
+            await broker._updates.join()
+            await runner.drain()
+            assert inst.position == 65
+
+        limiter_reached = asyncio.Event()
+        release_request = asyncio.Event()
+        persistence_started = asyncio.Event()
+        release_persistence = asyncio.Event()
+        persist = runner._persist_submission_intent
+        prior_calls = len(sdk.calls)
+
+        async def acquire():
+            limiter_reached.set()
+            await release_request.wait()
+
+        async def delayed_persist(*args, **kwargs):
+            assert kwargs["after_dispatch"] is True
+            assert kwargs["closing"] == (side == Side.SELL)
+            persistence_started.set()
+            await release_persistence.wait()
+            await persist(*args, **kwargs)
+
+        monkeypatch.setattr(broker._order_limit, "acquire", acquire)
+        monkeypatch.setattr(runner, "_persist_submission_intent", delayed_persist)
+        placement = asyncio.create_task(runner.request(inst, side, 65, "crossover arm", symbol=CALL))
+        try:
+            await asyncio.wait_for(limiter_reached.wait(), 1)
+            await asyncio.sleep(0)
+            assert not persistence_started.is_set()
+            assert len(sdk.calls) == prior_calls
+            release_request.set()
+            await asyncio.wait_for(persistence_started.wait(), 1)
+            signal = await asyncio.wait_for(placement, 1)
+            assert len(sdk.calls) == prior_calls + 1
+            assert str(sdk.calls[-1]["transaction_type"]) == side.value[0]
+            assert signal.outcome == "placed"
+            assert signal.timings["submission_dispatch_first"] is True
+        finally:
+            release_request.set()
+            release_persistence.set()
+            await asyncio.gather(placement, return_exceptions=True)
+            await runner.drain()
+
+    run(client, scenario)
+
+
 def test_arrow_option_greeks_and_exact_product_positions(monkeypatch):
     sdk = LocalArrow()
     sdk._routes = SimpleNamespace(OPTION_CHAIN="option_chain")
@@ -198,14 +268,14 @@ def test_opening_close_reversal_uses_arrow_fills_to_close_and_reverse(deploy, mo
     submit = broker.place_order
     close_recorded = False
 
-    async def assert_close_recorded(req):
+    async def assert_close_recorded(req, **kwargs):
         nonlocal close_recorded
         if len(sdk.orders) == 2:
             async with db.session() as session:
                 closed = await session.get(OrderRecord, (account_id, sdk.orders[1]["id"]))
                 assert closed.status == OrderStatus.FILLED and closed.filled_quantity == 65
             close_recorded = True
-        return await submit(req)
+        return await submit(req, **kwargs)
 
     monkeypatch.setattr(broker, "place_order", assert_close_recorded)
 

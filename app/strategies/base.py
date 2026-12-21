@@ -183,6 +183,7 @@ class Strategy(ABC):
     # between broker dispatch and durable intent persistence. The runner still binds the exact
     # client id and recovery state in memory before dispatch; only database I/O moves behind it.
     low_latency_order_submission: ClassVar[bool] = False
+    low_latency_submission_brokers: ClassVar[tuple[str, ...]] = ()
     # Optional telemetry objective for local dispatch. Submission deadlines are separate.
     broker_dispatch_target_ms: ClassVar[float | None] = None
     fast_reversal_ledger: ClassVar[bool] = False

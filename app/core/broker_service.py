@@ -408,8 +408,8 @@ class BrokerService:
         WebSocket update that beats the HTTP acknowledgement. By default an awaitable returned
         by that callback is completed before the request starts, preserving durable-before-send
         behavior. With ``dispatch_first=True``, the cold awaitable is instead started only after
-        rate limiting/cutoff checks and after the broker coroutine has reached its first
-        suspension point. This gives the physical request execution priority without losing the
+        rate limiting/cutoff checks and once the adapter begins submission. This gives the
+        broker request execution priority without losing the
         callback's synchronous ownership registration. Its completion does not delay the broker
         result, but it remains retained and observed in the background. Explicit ids are recovery
         calls and keep their existing ownership record instead of invoking this callback again.
@@ -510,11 +510,10 @@ class BrokerService:
     ) -> Order:
         """Run deferred preparation only after a physical broker attempt has begun.
 
-        ``_place_once`` resolves the signal immediately before directly awaiting the broker
-        coroutine. That direct await advances the broker coroutine to its first suspension before
-        this coordinator can resume, so persistence cannot take execution priority over the
-        request. The deferred work is retained and observed independently: it cannot delay the
-        broker result, and cancelling the caller cannot abandon either operation.
+        Arrow signals from the SDK worker after adapter admission checks. For other brokers,
+        the direct await advances the broker coroutine before this coordinator can resume.
+        The deferred work is retained and observed independently: it cannot delay the broker
+        result, and cancelling the caller cannot abandon either operation.
         """
         dispatched = await dispatch_started
         if not dispatched:
@@ -631,12 +630,28 @@ class BrokerService:
                 raise OrderError("Order dispatch deadline reached")
             if on_dispatch is not None:
                 on_dispatch(dispatched_ns)
-        if dispatch_started is not None and not dispatch_started.done():
+        def mark_request_started() -> None:
+            if dispatch_started is not None and not dispatch_started.done():
+                dispatch_started.set_result(True)
+
+        try:
+            if dispatch_started is not None and self.name == "arrow":
+                from app.brokers.arrow import ArrowBroker
+
+                if isinstance(broker, ArrowBroker):
+                    # The Arrow adapter still has its own rate limiter and SDK executor.
+                    # Start persistence from that worker, after both have admitted the order.
+                    loop = asyncio.get_running_loop()
+                    order = await broker.place_order(
+                        req, on_request_started=lambda: loop.call_soon_threadsafe(mark_request_started),
+                        wait_for_order_record=wait_for_order_record,
+                    )
+                    self._unknown_outcome.discard(cid)
+                    return order
             # No await occurs between this signal and the direct broker await below. The broker
             # coroutine therefore runs until its first suspension before the coordinator starts
             # the deferred persistence callback.
-            dispatch_started.set_result(True)
-        try:
+            mark_request_started()
             fyers = self._managed_fyers
             order = (await fyers.place_order(req, wait_for_order_record=wait_for_order_record,
                                              recovery_priority=priority)
