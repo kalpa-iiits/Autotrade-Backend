@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from threading import Barrier
+from threading import Barrier, current_thread
 from time import monotonic_ns
 from zoneinfo import ZoneInfo
 
@@ -208,13 +208,13 @@ class ArrowBroker(Broker):
 
     async def _write(
         self, method, *, executor: ThreadPoolExecutor | None = None,
-        on_request_started: Callable[[], None] | None = None, **kwargs,
+        on_request_started: Callable[[str, int], None] | None = None, **kwargs,
     ):
         await self._order_limit.acquire()
 
         def send():
             if on_request_started is not None:
-                on_request_started()
+                on_request_started(current_thread().name, monotonic_ns())
             return method(**kwargs)
 
         try:
@@ -490,7 +490,7 @@ class ArrowBroker(Broker):
         )
 
     async def place_order(
-        self, req: PlaceOrder, *, on_request_started: Callable[[], None] | None = None,
+        self, req: PlaceOrder, *, on_request_started: Callable[[str, int], None] | None = None,
         wait_for_order_record: bool = True,
     ) -> Order:
         contract = await self._instrument(req.symbol)

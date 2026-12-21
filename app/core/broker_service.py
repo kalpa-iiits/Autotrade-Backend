@@ -386,6 +386,7 @@ class BrokerService:
         submit_before: datetime | None = None,
         dispatch_before_ns: int | None = None,
         on_dispatch: Callable[[int], None] | None = None,
+        on_arrow_sdk_start: Callable[[str, int], None] | None = None,
         dispatch_first: bool = False,
         wait_for_order_record: bool = True,
         on_cancelled_result: Callable[[asyncio.Future[Order]], None] | None = None,
@@ -448,6 +449,7 @@ class BrokerService:
                     broker, req, check_history=not generated, priority=priority,
                     submit_before=submit_before, dispatch_started=dispatch_started,
                     dispatch_before_ns=dispatch_before_ns, on_dispatch=on_dispatch,
+                    on_arrow_sdk_start=on_arrow_sdk_start,
                     wait_for_order_record=wait_for_order_record,
                 ))
                 placement.add_done_callback(
@@ -594,6 +596,7 @@ class BrokerService:
         dispatch_started: asyncio.Future[bool] | None = None,
         dispatch_before_ns: int | None = None,
         on_dispatch: Callable[[int], None] | None = None,
+        on_arrow_sdk_start: Callable[[str, int], None] | None = None,
         wait_for_order_record: bool = True,
     ) -> Order:
         cid = req.client_order_id
@@ -642,8 +645,16 @@ class BrokerService:
                     # The Arrow adapter still has its own rate limiter and SDK executor.
                     # Start persistence from that worker, after both have admitted the order.
                     loop = asyncio.get_running_loop()
+
+                    def mark_arrow_sdk_start(worker: str, started_ns: int) -> None:
+                        mark_request_started()
+                        if on_arrow_sdk_start is not None:
+                            on_arrow_sdk_start(worker, started_ns)
+
                     order = await broker.place_order(
-                        req, on_request_started=lambda: loop.call_soon_threadsafe(mark_request_started),
+                        req, on_request_started=lambda worker, started_ns: loop.call_soon_threadsafe(
+                            mark_arrow_sdk_start, worker, started_ns,
+                        ),
                         wait_for_order_record=wait_for_order_record,
                     )
                     self._unknown_outcome.discard(cid)

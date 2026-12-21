@@ -131,7 +131,10 @@ class TradeLedger:
         try:
             async with self._lock:
                 if not order.fast_flat_reversal or not await self._save_fast_flat_reversal(order):
-                    async with db.session() as s, s.begin():
+                    async with db.observe_order_writes(
+                        self.account_id, "ledger", enabled=self.broker == "arrow",
+                        client_order_id=order.client_order_id, order_id=order.id,
+                    ), db.session() as s, s.begin():
                         await self._apply_order(s, order)
         except Exception as e:
             self._pending[order.id] = order
