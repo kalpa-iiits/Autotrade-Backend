@@ -1791,7 +1791,7 @@ class StrategyRunner:
             pending.trace.mark(
                 "submission_reconciled", at_ns=order.broker_update_ns, at=order.updated_at,
             )
-            signal.timings = pending.trace.snapshot()
+            signal.timings = dict(signal.timings or {}) | pending.trace.snapshot()
 
         async def persist() -> None:
             # A dispatch-first intent is inserted independently from broker handling. Serialize
@@ -6143,7 +6143,7 @@ class StrategyRunner:
                 signal.outcome, signal.message = "rejected", str(error)
                 if pending.trace is not None:
                     pending.trace.values["rest_ack_error"] = pending.rest_error
-                    signal.timings = pending.trace.snapshot()
+                    signal.timings = dict(signal.timings or {}) | pending.trace.snapshot()
 
                 if pending.intent_persistence_task is None and signal.id is None:
                     # Rate/cutoff rejection before physical dispatch: the cold persistence
@@ -6772,7 +6772,7 @@ class StrategyRunner:
                     inst.recoverable_strategy_state = None
             self._mark_execution_stage(inst, "submission_failed")
             if inst.execution_trace is not None:
-                signal.timings = inst.execution_trace.snapshot()
+                signal.timings = dict(signal.timings or {}) | inst.execution_trace.snapshot()
             signal.outcome, signal.message = "rejected", str(e)
             return
         except Exception as e:
@@ -6812,7 +6812,7 @@ class StrategyRunner:
                             "unknown_client_order_id"
                         ] = pending.request.client_order_id
                 if inst.execution_trace is not None:
-                    signal.timings = inst.execution_trace.snapshot()
+                    signal.timings = dict(signal.timings or {}) | inst.execution_trace.snapshot()
                 client_note = (
                     f" (client id {pending.request.client_order_id})" if pending is not None else ""
                 )
@@ -6851,7 +6851,7 @@ class StrategyRunner:
             recovery.order_id = order.id
         if inst.execution_trace is not None:
             inst.execution_traces_by_order.setdefault(order.id, inst.execution_trace)
-            signal.timings = inst.execution_trace.snapshot()
+            signal.timings = dict(signal.timings or {}) | inst.execution_trace.snapshot()
         if order.status == OrderStatus.REJECTED:
             if inst.opening_reentry is not None and reentry_exit_order_ids:
                 inst.opening_reentry = None

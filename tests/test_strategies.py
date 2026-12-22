@@ -4034,6 +4034,24 @@ def test_live_late_fill_containment_replaces_partial_terminal_residual(
     service = runtime(quiet).service
     broker = service.broker
     original_place = broker.place_order
+    place = runner._place
+    persist_intent = runner._persist_submission_intent
+    containment_reason = "Contain entry fill received after strategy stop"
+    placed = {}
+
+    async def persist_after_placement(signal, *args, **kwargs):
+        if signal.reason == containment_reason:
+            await placed.setdefault(id(signal), asyncio.Event()).wait()
+        await persist_intent(signal, *args, **kwargs)
+
+    async def release_intent_after_placement(inst, side, quantity, signal, *args, **kwargs):
+        await place(inst, side, quantity, signal, *args, **kwargs)
+        if signal.reason == containment_reason:
+            placed.setdefault(id(signal), asyncio.Event()).set()
+
+    # Reproduce the broker acknowledgement winning the race with intent persistence.
+    monkeypatch.setattr(runner, "_place", release_intent_after_placement)
+    monkeypatch.setattr(runner, "_persist_submission_intent", persist_after_placement)
     requests = []
 
     async def lose_entry_ack(req):
@@ -4098,7 +4116,7 @@ def test_live_late_fill_containment_replaces_partial_terminal_residual(
     run(quiet, runner.drain)
     live_signals = [
         signal for signal in signals(quiet, inst["id"])
-        if signal["reason"] == "Contain entry fill received after strategy stop"
+        if signal["reason"] == containment_reason
     ]
     assert sorted((signal["quantity"], signal["outcome"]) for signal in live_signals) == [
         (1, "placed"), (2, "placed"),
