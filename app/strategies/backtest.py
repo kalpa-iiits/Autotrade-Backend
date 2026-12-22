@@ -164,6 +164,10 @@ class BacktestContext:
             self._sim.request_replay(-self.position, price, at, reason, observed=observed, limit=limit,
                                      strict=strict)
 
+    def fill_at(self, delta: int, price: float, at: datetime, reason: str) -> None:
+        """Apply a fill already resolved by a strategy-specific broker emulator."""
+        self._sim.request_at(delta, price, at, reason)
+
     def mark(self, price: float, at: datetime) -> None:
         self._sim.mark(price, at)
 
@@ -361,7 +365,7 @@ class Simulation:
             if candle_replay is not None:
                 prepare_candles = getattr(strategy, "backtest_candles", None)
                 bars = (prepare_candles(candles) if prepare_candles is not None
-                        else _aggregate(candles, TIMEFRAMES[self.timeframe]))
+                        else _aggregate(candles, TIMEFRAMES[self.timeframe], strategy.bar_offset_seconds))
                 for c, next_candle in pairwise(chain(bars, (None,))):
                     end = c.start + timedelta(seconds=TIMEFRAMES[self.timeframe])
                     if next_candle is not None:
@@ -399,20 +403,20 @@ def _ticks(c: Candle) -> list[tuple[datetime, float]]:
             (s + timedelta(seconds=59), c.close)]
 
 
-def _aggregate(candles: list[Candle], seconds: int) -> list[Candle]:
-    """Aggregate chronological 1-minute candles into epoch-aligned strategy candles."""
+def _aggregate(candles: list[Candle], seconds: int, offset_seconds: int = 0) -> list[Candle]:
+    """Aggregate chronological 1-minute candles into strategy candles aligned to the given offset."""
     if seconds == 60:
         return candles
     out: list[Candle] = []
     bucket: int | None = None
     current: Candle | None = None
     for c in candles:
-        next_bucket = int(c.start.timestamp()) // seconds
+        next_bucket = (int(c.start.timestamp()) - offset_seconds) // seconds
         if next_bucket != bucket:
             if current is not None:
                 out.append(current)
             bucket = next_bucket
-            start = datetime.fromtimestamp(next_bucket * seconds, tz=c.start.tzinfo)
+            start = datetime.fromtimestamp(next_bucket * seconds + offset_seconds, tz=c.start.tzinfo)
             current = Candle(start, c.open, c.high, c.low, c.close)
         else:
             current = Candle(current.start, current.open, max(current.high, c.high),
@@ -737,7 +741,9 @@ class Backtester:
             async with self._lock:
                 history = await self._history(account_id, broker, symbol, today, start)
                 execution_key = (account_id, symbol, start, end, today)
-                if execution_key in self._execution_histories:
+                if not dep.strategy.backtest_uses_execution_candles:
+                    execution_candles = ()
+                elif execution_key in self._execution_histories:
                     execution_candles = self._execution_histories[execution_key]
                     self._execution_histories.move_to_end(execution_key)
                 else:
@@ -797,11 +803,12 @@ def _run_sync(dep: Deployment, symbol: str, timeframe: str, history: History, st
     closes: dict[date, tuple[datetime, float]] = {}
     for c in candles:
         closes[c.start.astimezone(IST).date()] = (c.start, c.close)
-    assumptions = (
-        *(dep.strategy.backtest_assumptions(dep.params) or ASSUMPTIONS),
-        *EXECUTION_ASSUMPTIONS,
-        f"Five-second history covers {len(sim.execution.by_minute):,} of {len(candles):,} loaded minutes.",
-    )
+    assumptions = dep.strategy.backtest_assumptions(dep.params) or tuple(ASSUMPTIONS)
+    if dep.strategy.backtest_uses_execution_candles:
+        assumptions += (
+            *EXECUTION_ASSUMPTIONS,
+            f"Five-second history covers {len(sim.execution.by_minute):,} of {len(candles):,} loaded minutes.",
+        )
     return Run(dep.key, symbol, timeframe, capital, size_pct, start, end, len(candles), candles[0].start,
                candles[-1].start, sim.blocked, sim.trades, list(closes.values()),
                sim.fixed_quantity,

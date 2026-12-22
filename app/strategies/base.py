@@ -88,13 +88,14 @@ class Bar:
 class BarBuilder:
     """Groups ticks into fixed time bars (by tick arrival time); returns a bar when one closes."""
 
-    def __init__(self, seconds: int) -> None:
+    def __init__(self, seconds: int, offset_seconds: int = 0) -> None:
         self.seconds = seconds
+        self.offset_seconds = offset_seconds
         self._bucket: int | None = None
         self._bar: Bar | None = None
 
     def add(self, tick: Tick) -> Bar | None:
-        bucket = int(tick.at.timestamp()) // self.seconds
+        bucket = (int(tick.at.timestamp()) - self.offset_seconds) // self.seconds
         if bucket == self._bucket and self._bar is not None:
             b = self._bar
             b.high, b.low, b.close = max(b.high, tick.price), min(b.low, tick.price), tick.price
@@ -104,10 +105,17 @@ class BarBuilder:
         self._bucket = bucket
         self._bar = Bar(
             symbol=tick.symbol, seconds=self.seconds,
-            start=datetime.fromtimestamp(bucket * self.seconds, tz=timezone.utc),
+            start=datetime.fromtimestamp(bucket * self.seconds + self.offset_seconds, tz=timezone.utc),
             open=tick.price, high=tick.price, low=tick.price, close=tick.price, ticks=1,
         )
         return finished
+
+    def close_due(self, now: datetime) -> Bar | None:
+        bar = self._bar
+        if bar is not None and now.timestamp() >= bar.start.timestamp() + self.seconds:
+            self._bar = None
+            return bar
+        return None
 
 
 class Strategy(ABC):
@@ -131,6 +139,7 @@ class Strategy(ABC):
     backtest_symbol: ClassVar[str | None] = None
     backtest_unavailable: ClassVar[str | None] = None
     backtest_realized_drawdown: ClassVar[bool] = False
+    backtest_uses_execution_candles: ClassVar[bool] = True
 
     @classmethod
     def backtest_assumptions(cls, params: BaseModel) -> tuple[str, ...] | None:
@@ -171,6 +180,9 @@ class Strategy(ABC):
     # with cloud-only risk state can disable that: their on_start() must cancel/contain the entry,
     # and the runner must not race that cancellation by making the entry more executable.
     resume_pending_option_entries: ClassVar[bool] = True
+
+    # Use explicit strategy limits and take ownership of expiration and cancellation.
+    manages_limit_orders: ClassVar[bool] = False
     # A single executable limit attempt avoids chasing a stale option signal.
     cancel_unfilled_option_entries: ClassVar[bool] = False
     # Opt in only when a strategy deliberately maintains fresh option-chain/stream snapshots.
@@ -184,6 +196,8 @@ class Strategy(ABC):
     # before dispatch to cover a process crash between submission and persistence.
     low_latency_order_submission: ClassVar[bool] = True
     low_latency_submission_brokers: ClassVar[tuple[str, ...]] = ()
+    # An owned terminal broker update can release the next decision while its ledger write finishes.
+    advance_after_terminal_order: ClassVar[bool] = False
     # Optional telemetry objective for local dispatch. Submission deadlines are separate.
     broker_dispatch_target_ms: ClassVar[float | None] = None
     fast_reversal_ledger: ClassVar[bool] = False
@@ -197,6 +211,7 @@ class Strategy(ABC):
     # Timeframes this strategy may run on, and the one new deployments get by default.
     timeframes: ClassVar[tuple[str, ...]] = tuple(TIMEFRAMES)
     default_timeframe: ClassVar[str] = "5m"
+    bar_offset_seconds: ClassVar[int] = 0
 
     @classmethod
     def reconciles_all_options(cls, symbol: str) -> bool:
@@ -221,7 +236,7 @@ class Strategy(ABC):
         self.params = params
         self.ctx = ctx
         self.bar_seconds = bar_seconds  # the instance's timeframe
-        self._bars = BarBuilder(bar_seconds)
+        self._bars = BarBuilder(bar_seconds, self.bar_offset_seconds)
 
     async def on_start(self) -> None:
         """Called once when the instance starts (indicators start empty)."""

@@ -53,6 +53,7 @@ from app.strategies.builtin.nifty_trailing_reversal_hedged_futures import (
 from app.strategies.builtin.nifty_trailing_reversal_itm_option_seller import (
     NiftyTrailingReversalOptimizedITMOptionSeller,
 )
+from app.strategies.builtin.previous_body_breakout import PreviousBodyBreakout
 from app.strategies.builtin.smart_money_concepts_options import InternalChoch3RCalls
 from app.strategies.deployment import Deployment
 
@@ -94,6 +95,16 @@ OPEN_REFERENCE_TP50 = replace(
 )
 
 DEPLOYMENTS: list[Deployment] = [
+    Deployment(
+        key="previous-body-breakout",
+        label="Previous Body Breakout | Two-Way Stop Reversal",
+        strategy=PreviousBodyBreakout,
+        quantity=1,
+        max_order_qty=3_600,
+        max_position=1_800,
+        max_orders_per_day=100_000,
+        backtest_fixed_quantity=1,
+    ),
     Deployment(
         key=HEDGE_KEY,
         label="NIFTY 09:16 Opening Reference Hedges",

@@ -623,9 +623,9 @@ class StrategyContext:
     def orders_today(self) -> int:
         return self._inst.orders_today
 
-    def checkpoint_in_background(self, state: dict) -> None:
+    def checkpoint_in_background(self, state: dict, *, publish: bool = True) -> None:
         patch = {key: value for key, value in state.items() if key != "opening_exit_intent"}
-        self._runner.checkpoint_in_background(self._inst, patch, merge=True)
+        self._runner.checkpoint_in_background(self._inst, patch, merge=True, publish=publish)
 
     @property
     def auto_option_entry_enabled(self) -> bool:
@@ -711,6 +711,40 @@ class StrategyContext:
             self._inst, Side.SELL, quantity or self._sized(reason), reason, symbol, product,
             option_price_guard, option_entry_limits=option_entry_limits, submit_before=submit_before,
         )
+
+    async def place_limit(
+        self, side: Side, quantity: int, limit: float, reason: str, *,
+        reduce_only: bool = False, submit_before: datetime | None = None,
+    ) -> None:
+        if not self._inst.strategy.manages_limit_orders:
+            raise ValueError("Strategy must manage its own limit orders")
+        if not isfinite(limit) or limit <= 0:
+            raise ValueError("Limit price must be positive and finite")
+        await self._runner.request(
+            self._inst, side, quantity, reason, self.symbol, Product.INTRADAY,
+            fixed_limit=limit, reduce_only=reduce_only, submit_before=submit_before,
+        )
+
+    async def cancel_managed_limits(self, reason: str) -> None:
+        """Cancel the instance's limit orders and apply any fills racing cancellation."""
+        inst = self._inst
+        async with inst.lock:
+            limit_ids = set()
+            uncached_ids = set()
+            for order_id in inst.pending_order_ids:
+                order = self._runner._recent_orders.get((inst.account_id, order_id))
+                if order is None:
+                    uncached_ids.add(order_id)
+                elif order.order_type == OrderType.LIMIT:
+                    limit_ids.add(order_id)
+            if uncached_ids:
+                async with db.session() as session:
+                    limit_ids.update(await session.scalars(select(OrderRecord.id).where(
+                        OrderRecord.account_id == inst.account_id, OrderRecord.id.in_(uncached_ids),
+                        OrderRecord.order_type == OrderType.LIMIT.value,
+                    )))
+            for order_id in limit_ids:
+                await self._runner._cancel_unfilled(inst, order_id, reason)
 
     async def close_position(
         self, symbol: str, quantity: int, reason: str, *, product: Product = Product.INTRADAY,
@@ -4945,8 +4979,8 @@ class StrategyRunner:
 
     def _start_chase(self, inst: RunningInstance, *args) -> None:
         """Start exactly one repricer for an order and bind it to terminal broker updates."""
-        if self._shutting_down:
-            return  # startup reconciliation will resume a still-open option order
+        if self._shutting_down or (inst.strategy and inst.strategy.manages_limit_orders):
+            return
         key = (inst.account_id, args[0])
         previous = self._chase_by_order.get(key)
         if previous is not None and not previous.done():
@@ -5400,12 +5434,14 @@ class StrategyRunner:
         durability_key = (inst.account_id, symbol)
         unbound = self._unbound_submission_ids.get(durability_key, {})
 
+        advance_after_terminal = inst.strategy is not None and inst.strategy.advance_after_terminal_order
+
         def allowed_owner(owner: RunningInstance | None) -> bool:
-            return (trade_during_reconciliation and owner is inst
+            return ((trade_during_reconciliation or advance_after_terminal) and owner is inst
                     or opening and self._opening_leg(owner, symbol))
 
         durable_unknown = durability_key in self._durable_unknown_symbols
-        if durable_unknown and trade_during_reconciliation:
+        if durable_unknown and (trade_during_reconciliation or advance_after_terminal):
             # A still-pending DB intent can already have an exact in-memory owner.
             client_ids = self._durable_unknown_client_ids.get(durability_key)
             if client_ids and all(allowed_owner(unbound.get(client_id)) for client_id in client_ids):
@@ -5449,6 +5485,7 @@ class StrategyRunner:
                       reduce_only: bool = False,
                       submit_before: datetime | None = None,
                       broker_stop: tuple[float, float] | None = None,
+                      fixed_limit: float | None = None,
                       buffered_exit: bool = False,
                       reentry_exit_order_ids: tuple[str, ...] = (),
                       opening_protection: bool = False,
@@ -5517,7 +5554,7 @@ class StrategyRunner:
                         force_closing=force_closing, closing=closing,
                         option_entry_limits=option_entry_limits, reduce_only=reduce_only,
                         submit_before=submit_before, broker_stop=broker_stop,
-                        buffered_exit=buffered_exit,
+                        fixed_limit=fixed_limit, buffered_exit=buffered_exit,
                         reentry_exit_order_ids=reentry_exit_order_ids,
                         opening_protection=opening_protection,
                         opening_exit_fallback_limit=opening_exit_fallback_limit,
@@ -6215,6 +6252,7 @@ class StrategyRunner:
                      reduce_only: bool = False,
                      submit_before: datetime | None = None,
                      broker_stop: tuple[float, float] | None = None,
+                     fixed_limit: float | None = None,
                      buffered_exit: bool = False,
                      reentry_exit_order_ids: tuple[str, ...] = (),
                      opening_protection: bool = False,
@@ -6231,10 +6269,12 @@ class StrategyRunner:
             )
         trade_during_reconciliation = inst.strategy is not None and inst.strategy.trade_during_reconciliation
         basket_entry = getattr(inst.strategy, "opening_ema_entry_allowed", None)
+        advance_after_terminal = inst.strategy is not None and inst.strategy.advance_after_terminal_order
         reversal_from = 0
         signed_quantity = quantity if side == Side.BUY else -quantity
         if (
-            (trade_during_reconciliation or basket_entry is not None) and signal.symbol == inst.symbol
+            (trade_during_reconciliation or advance_after_terminal or basket_entry is not None)
+            and signal.symbol == inst.symbol
             and inst.position * (inst.position + signed_quantity) < 0
         ):
             reversal_from = inst.position
@@ -6266,7 +6306,10 @@ class StrategyRunner:
                 "broker_stop_limit_price": limit_price,
             }
             signal.message = f"Stop at {trigger_price:.2f}, limit {limit_price:.2f}"
-        elif option:
+        elif fixed_limit is not None:
+            order_type, limit_price = OrderType.LIMIT, fixed_limit
+            signal.message = f"Limit {limit_price:g} (strategy price)"
+        elif option and not (inst.strategy and inst.strategy.manages_limit_orders):
             tick_kwargs = _option_tick_kwargs(inst, signal.symbol)
             exit_buffer_pct = (
                 self.settings.opening_option_exit_limit_buffer_pct if opening
@@ -6662,7 +6705,7 @@ class StrategyRunner:
                 submit_before=submit_before,
                 dispatch_before_ns=deadline_ns,
                 on_dispatch=mark_dispatch if (
-                    opening or reduce_only or trade_during_reconciliation
+                    opening or reduce_only or trade_during_reconciliation or advance_after_terminal
                     or best_age_ms is not None or dispatch_target_ms is not None
                     or (inst.strategy is not None and inst.strategy.keep_running_on_reconciliation_error)
                 ) else None,
@@ -7117,7 +7160,7 @@ class StrategyRunner:
 
     async def _resume_pending_option_chase(self, inst: RunningInstance) -> None:
         """A deployment restart must not leave an open option limit order unmanaged."""
-        if not inst.pending_order_ids:
+        if not inst.pending_order_ids or inst.strategy.manages_limit_orders:
             return
         async with db.session() as s:
             rows = list(await s.scalars(select(OrderRecord).where(
