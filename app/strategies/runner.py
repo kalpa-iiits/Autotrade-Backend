@@ -27,7 +27,7 @@ through the same queue, so timed rules run even when no ticks arrive.
 import asyncio
 import logging
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, KeysView, Set
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, KeysView, Set
 from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -984,6 +984,20 @@ class StrategyContext:
     def start_opening_exit_action(self, action: Callable[..., Awaitable[object]], *args) -> None:
         self._start_opening_action("exit", action, *args)
 
+    def _start_eager_order_action(
+        self, action: Coroutine[None, None, object], *, name: str,
+    ) -> asyncio.Task:
+        return asyncio.Task(
+            action, loop=asyncio.get_running_loop(), name=f"{name}-{self._inst.id}", eager_start=True,
+        )
+
+    async def run_arrow_order_action(self, action: Coroutine[None, None, object]) -> None:
+        """Start inline until the first await while keeping the caller's order sequence."""
+        if self.broker_name == "arrow" and hasattr(asyncio, "eager_task_factory"):
+            await self._start_eager_order_action(action, name="arrow-order")
+        else:
+            await action
+
     def start_crossover_dispatcher(self) -> None:
         if self._crossover_dispatcher is not None:
             return
@@ -1039,7 +1053,7 @@ class StrategyContext:
             if self._runner.settings.crossover_eager_actions and hasattr(asyncio, "eager_task_factory"):
                 # Reserve the action slot before entering the coroutine. If it finishes
                 # synchronously, run_action has already cleared the reservation.
-                task = asyncio.Task(run_action(), loop=loop, name=f"crossover-arm-{inst.id}", eager_start=True)
+                task = self._start_eager_order_action(run_action(), name="crossover-arm")
                 if not task.done():
                     self._opening_actions[name] = task
             else:
@@ -6715,7 +6729,7 @@ class StrategyRunner:
                 **({"on_arrow_sdk_start": mark_arrow_sdk_start} if dispatch_first and service.name == "arrow" else {}),
                 **({"inline_arrow_dispatch": True} if (
                     dispatch_first and service.name == "arrow"
-                    and PAIR_BY_LEG.get(inst.config.deployment_key) == OPEN_REFERENCE_TP50_KEY
+                    and inst.strategy.inline_arrow_dispatch
                 ) else {}),
                 **({"early_ack": early_ack} if early_ack is not None else {}),
             )

@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from threading import current_thread
 from time import monotonic, monotonic_ns
@@ -15,8 +16,10 @@ from app.core import broker_service, db
 from app.orders.models import OrderRecord
 from app.orders.schemas import OrderStatus, Product, Side
 from app.strategies import runner as strategy_runner
+from app.strategies.base import TIMEFRAMES
 from app.strategies.builtin import nifty_opening_close_reversal_atm_options as reversal
 from app.strategies.builtin.nifty_opening_ema_auto import NiftyAutoOpeningEmaLegTP50
+from app.strategies.deployments import DEPLOYMENTS
 from tests.conftest import AUTH, run, runtime
 from tests.test_arrow_broker import CREDENTIALS, FakeArrow
 from tests.test_nifty_opening_close_reversal_atm_options import REFERENCE_READY, START
@@ -261,6 +264,49 @@ def test_crossover_arm_arrow_dispatches_before_persisting(deploy, monkeypatch, c
 
     with caplog.at_level("INFO", logger="uvicorn.error"):
         run(client, scenario)
+
+
+@pytest.mark.parametrize("timeframe", TIMEFRAMES)
+def test_previous_body_breakout_queues_arrow_inline_from_the_order_action(deploy, monkeypatch, timeframe):
+    deployment = replace(
+        next(item for item in DEPLOYMENTS if item.key == "previous-body-breakout"),
+        symbol=CALL, timeframe=timeframe,
+    )
+    client = deploy(deployment)
+    account_id, sdk, _ = connect_arrow(client, monkeypatch)
+    run(client, ensure_instance, deployment, account_id)
+    rows = client.get("/api/strategies", headers=AUTH).json()["strategies"]
+    instance_id = next(row["id"] for row in rows if row["account_id"] == account_id)
+    response = client.post(f"/api/strategies/{instance_id}/start", headers=AUTH)
+    assert response.status_code == 200, response.text
+
+    runner = client.app.state.strategy_runner
+    service = runner.service(account_id)
+    place = service.place_order
+    observed = []
+
+    async def observe_place(*args, **kwargs):
+        observed.append((kwargs["inline_arrow_dispatch"], asyncio.current_task().get_name()))
+        return await place(*args, **kwargs)
+
+    monkeypatch.setattr(service, "place_order", observe_place)
+
+    async def breakout():
+        opening = datetime(2030, 1, 2, 9, 15, tzinfo=START.tzinfo)
+        close = opening + timedelta(seconds=TIMEFRAMES[timeframe])
+        await runner.on_tick(account_id, CALL, 800, at=opening)
+        await runner.on_tick(account_id, CALL, 802, at=close - timedelta(seconds=1))
+        await runner.on_tick(account_id, CALL, 803, at=close)
+        await runner.drain()
+
+    run(client, breakout)
+    (inline, task_name), = observed
+    assert inline
+    assert task_name.startswith("arrow-order-") == hasattr(asyncio, "eager_task_factory")
+    order, = sdk.calls
+    assert str(order["order_type"]) == "LMT"
+    assert str(order["transaction_type"]) == "B"
+    assert order["price"] == 803.05
 
 
 def test_arrow_option_greeks_and_exact_product_positions(monkeypatch):

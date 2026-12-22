@@ -53,6 +53,7 @@ class PreviousBodyBreakout(Strategy):
     track_primary_entry_fill = True
     manages_limit_orders = True
     low_latency_order_submission = True
+    inline_arrow_dispatch = True
     advance_after_terminal_order = True
     clock_interval = 1.0
     backtest_uses_execution_candles = False
@@ -194,7 +195,9 @@ class PreviousBodyBreakout(Strategy):
             if self.ctx.order_pending:
                 await self.ctx.cancel_managed_limits(SQUARE_OFF_REASON)
             if self.ctx.position and not self.ctx.order_pending:
-                await self.ctx.close_position(self.ctx.symbol, self.ctx.position, SQUARE_OFF_REASON)
+                await self.ctx.run_arrow_order_action(
+                    self.ctx.close_position(self.ctx.symbol, self.ctx.position, SQUARE_OFF_REASON),
+                )
             return
 
         if self._entry_deadline is not None:
@@ -210,7 +213,9 @@ class PreviousBodyBreakout(Strategy):
                 if self.ctx.order_pending:
                     await self.ctx.cancel_managed_limits("Clear orders without a current session body")
                 if self.ctx.position and not self.ctx.order_pending:
-                    await self.ctx.close_position(self.ctx.symbol, self.ctx.position, "No current session body")
+                    await self.ctx.run_arrow_order_action(
+                        self.ctx.close_position(self.ctx.symbol, self.ctx.position, "No current session body"),
+                    )
                 return
             if tick is not None:
                 price = self._ticks(tick.price)
@@ -220,20 +225,24 @@ class PreviousBodyBreakout(Strategy):
                         await self.ctx.cancel_managed_limits("Cancel limit before stop reversal")
                     if not self.ctx.order_pending and self.ctx.position == position:
                         reverse = self.ctx.sell if position > 0 else self.ctx.buy
-                        await reverse(abs(position) + self.ctx.quantity, self._reverse_reason(position),
-                                      product=Product.INTRADAY, submit_before=self._session_cutoff(now))
+                        await self.ctx.run_arrow_order_action(reverse(
+                            abs(position) + self.ctx.quantity, self._reverse_reason(position),
+                            product=Product.INTRADAY, submit_before=self._session_cutoff(now),
+                        ))
                         remaining = self.ctx.position
                         if not self.ctx.order_pending and remaining * position > 0:
-                            await self.ctx.close_position(self.ctx.symbol, remaining, "Stop reversal could not open")
+                            await self.ctx.run_arrow_order_action(self.ctx.close_position(
+                                self.ctx.symbol, remaining, "Stop reversal could not open",
+                            ))
                     return
             basis = self.ctx.symbol_entry_fill(self.ctx.symbol)
             if basis and not self.ctx.order_pending:
                 target = self._target(position, basis[0])
                 if target > 0:
-                    await self.ctx.place_limit(
+                    await self.ctx.run_arrow_order_action(self.ctx.place_limit(
                         Side.SELL if position > 0 else Side.BUY, abs(position), self._price(target),
                         TARGET_REASON, reduce_only=True, submit_before=self._session_cutoff(now),
-                    )
+                    ))
             return
 
         if tick is None or self.ctx.order_pending or not self._armed or not self._same_session(now):
@@ -244,10 +253,10 @@ class PreviousBodyBreakout(Strategy):
         price = self._ticks(tick.price)
         direction = 1 if price >= self._body.trigger(1) else -1 if price <= self._body.trigger(-1) else 0
         if direction and (limit := self._entry_limit(direction)) > 0:
-            await self.ctx.place_limit(
+            await self.ctx.run_arrow_order_action(self.ctx.place_limit(
                 Side.BUY if direction > 0 else Side.SELL, self.ctx.quantity, self._price(limit),
                 self._entry_reason(direction), submit_before=deadline,
-            )
+            ))
             if self.ctx.order_pending:
                 self._entry_deadline = deadline
             if self.ctx.position:

@@ -196,6 +196,8 @@ class Strategy(ABC):
     # before dispatch to cover a process crash between submission and persistence.
     low_latency_order_submission: ClassVar[bool] = True
     low_latency_submission_brokers: ClassVar[tuple[str, ...]] = ()
+    # Queue directly into Arrow's placement executor during dispatch-first admission.
+    inline_arrow_dispatch: ClassVar[bool] = False
     # An owned terminal broker update can release the next decision while its ledger write finishes.
     advance_after_terminal_order: ClassVar[bool] = False
     # Optional telemetry objective for local dispatch. Submission deadlines are separate.
