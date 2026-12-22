@@ -88,18 +88,29 @@ class PreviousBodyBreakout(Strategy):
 
     @classmethod
     def rules(cls, params: Params) -> list[dict]:
-        return [
+        entries = [
             {"kind": "entry_long", "title": "Long breakout", "conditions": [
                 f"Buy one tick above the previous candle body's high with a {params.max_chase_points:g}-point chase cap.",
             ]},
-            {"kind": "entry_short", "title": "Short breakout", "conditions": [
+        ]
+        if cls.buy_only:
+            exit_rule = {"kind": "exit", "title": "Body stop and target", "conditions": [
+                "Sell the open long at the previous body low. The stop updates on each confirmed candle.",
+                "The target is 200 points above the entry fill.",
+                "After an exit, the option can re-enter in the same candle on a fresh break above the body high.",
+            ]}
+        else:
+            entries.append({"kind": "entry_short", "title": "Short breakout", "conditions": [
                 f"Sell one tick below the previous candle body's low with a {params.max_chase_points:g}-point chase cap.",
-            ]},
-            {"kind": "exit", "title": "Reversal stop and target", "conditions": [
+            ]})
+            exit_rule = {"kind": "exit", "title": "Reversal stop and target", "conditions": [
                 "A long reverses at the previous body low. A short reverses at the previous body high.",
                 "The stop updates on each confirmed candle. The target is 200 points from the entry fill.",
                 "After a target, wait for the next confirmed candle to arm another breakout.",
-            ]},
+            ]}
+        return [
+            *entries,
+            exit_rule,
             {"kind": "risk", "title": "Trading window", "conditions": [
                 "Use confirmed candle closes from 09:16 IST.",
                 "Cancel orders and square off on the first candle close at or after 15:00 IST.",
@@ -109,7 +120,9 @@ class PreviousBodyBreakout(Strategy):
     @classmethod
     def backtest_assumptions(cls, params: Params) -> tuple[str, ...]:
         sizing = "The default size is one unit."
-        if not cls.buy_only:
+        if cls.buy_only:
+            sizing += " Replay uses buy-only entries on the selected instrument."
+        else:
             sizing += " Reversals close and open the opposite position in one simulated order."
         return (
             sizing,
@@ -198,16 +211,32 @@ class PreviousBodyBreakout(Strategy):
             if self.ctx.position and (state := self.submission_recovery_state()) is not None:
                 self.ctx.checkpoint_in_background(state, publish=False)
 
+    async def _close_after_cancelling_limits(self, reason: str, cancel_reason: str) -> None:
+        if self.ctx.order_pending:
+            await self.ctx.cancel_managed_limits(cancel_reason)
+        if self.ctx.position and not self.ctx.order_pending:
+            await self.ctx.close_position(self.ctx.symbol, self.ctx.position, reason)
+
+    async def _route_live_exit(self, reason: str, cancel_reason: str) -> None:
+        if self.buy_only and self.ctx.broker_name == "arrow":
+            # The regular clock handles retries, including a still-open square-off order.
+            self.ctx.start_opening_exit_action(
+                self._close_after_cancelling_limits, reason, cancel_reason, wake_on_finish=False,
+            )
+        else:
+            await self.ctx.run_arrow_order_action(self._close_after_cancelling_limits(reason, cancel_reason))
+
     async def _manage_live_orders(self, now: datetime, tick: Tick | None = None) -> None:
         position = self.ctx.position
         if now >= self._session_cutoff(now):
             self._armed = False
-            if self.ctx.order_pending:
-                await self.ctx.cancel_managed_limits(SQUARE_OFF_REASON)
-            if self.ctx.position and not self.ctx.order_pending:
-                await self.ctx.run_arrow_order_action(
-                    self.ctx.close_position(self.ctx.symbol, self.ctx.position, SQUARE_OFF_REASON),
-                )
+            if position or self.ctx.order_pending:
+                await self._route_live_exit(SQUARE_OFF_REASON, SQUARE_OFF_REASON)
+            return
+
+        if self.buy_only and self.ctx.opening_exit_action_pending:
+            if tick is not None and self._same_session(now) and self._ticks(tick.price) >= self._body.trigger(1):
+                self._armed = False
             return
 
         if self._entry_deadline is not None:
@@ -221,12 +250,7 @@ class PreviousBodyBreakout(Strategy):
             if not self.buy_only:
                 self._armed = False
             if not self._same_session(now):
-                if self.ctx.order_pending:
-                    await self.ctx.cancel_managed_limits("Clear orders without a current session body")
-                if self.ctx.position and not self.ctx.order_pending:
-                    await self.ctx.run_arrow_order_action(
-                        self.ctx.close_position(self.ctx.symbol, self.ctx.position, "No current session body"),
-                    )
+                await self._route_live_exit("No current session body", "Clear orders without a current session body")
                 return
             if tick is not None:
                 price = self._ticks(tick.price)
@@ -234,17 +258,13 @@ class PreviousBodyBreakout(Strategy):
                 if self.buy_only and price >= self._body.trigger(1):
                     self._armed = False
                 if (position > 0 and price <= stop) or (position < 0 and price >= stop):
+                    if self.buy_only:
+                        self._armed = position > 0
+                        await self._route_live_exit(BODY_STOP_REASON, "Cancel limit before body stop")
+                        return
                     if self.ctx.order_pending:
-                        await self.ctx.cancel_managed_limits(
-                            "Cancel limit before body stop" if self.buy_only else "Cancel limit before stop reversal",
-                        )
+                        await self.ctx.cancel_managed_limits("Cancel limit before stop reversal")
                     if not self.ctx.order_pending and self.ctx.position == position:
-                        if self.buy_only:
-                            self._armed = position > 0
-                            await self.ctx.run_arrow_order_action(self.ctx.close_position(
-                                self.ctx.symbol, position, BODY_STOP_REASON,
-                            ))
-                            return
                         reverse = self.ctx.sell if position > 0 else self.ctx.buy
                         await self.ctx.run_arrow_order_action(reverse(
                             abs(position) + self.ctx.quantity, self._reverse_reason(position),
@@ -390,14 +410,22 @@ class PreviousBodyBreakout(Strategy):
                 self.ctx.fill_at(-self.ctx.position, candle.close, end, SQUARE_OFF_REASON)
 
 
-class PreviousBodyBreakoutOptionLeg(PreviousBodyBreakout):
+class PreviousBodyBreakoutLongOnly(PreviousBodyBreakout):
+    name = "previous_body_breakout_long_only"
+    buy_only = True
+    backtest_note = (
+        "Buy-only replay of the selected instrument. Choose a CE or PE to test its premium candles. "
+        "Automatic 09:15 contract selection applies to live trading."
+    )
+
+
+class PreviousBodyBreakoutOptionLeg(PreviousBodyBreakoutLongOnly):
     """Run the breakout on one of the option premiums chosen at the NIFTY open."""
 
     name = "previous_body_breakout_option_leg"
     description = "Buy breakouts on the nearest-expiry NIFTY CE and PE selected 200 points ITM at 09:15 IST."
     tags = ("NIFTY Options", "Intraday", "Long only")
     required_execution_brokers = OPENING_EXECUTION_BROKERS
-    buy_only = True
 
     @classmethod
     def check_symbol(cls, symbol: str) -> None:
@@ -406,20 +434,13 @@ class PreviousBodyBreakoutOptionLeg(PreviousBodyBreakout):
 
     @classmethod
     def rules(cls, params: PreviousBodyBreakout.Params) -> list[dict]:
-        buy, _, _, window = super().rules(params)
         return [
             {"kind": "filter", "title": "09:15 IST option selection", "conditions": [
                 "Round the 09:15 NIFTY 50 opening price to the nearest 100 points, rounding halfway values up.",
                 "Select the nearest-expiry CE at ATM minus 200 and PE at ATM plus 200.",
                 "Each leg reads its own option candles and evaluates buy signals independently.",
             ]},
-            buy,
-            {"kind": "exit", "title": "Body stop and target", "conditions": [
-                "Sell the open long at the previous body low. The stop updates on each confirmed candle.",
-                "The target is 200 points above the entry fill.",
-                "After an exit, the option can re-enter in the same candle on a fresh break above the body high.",
-            ]},
-            window,
+            *super().rules(params),
         ]
 
     async def on_start(self) -> None:

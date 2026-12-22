@@ -1,6 +1,7 @@
 import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -117,6 +118,35 @@ def test_catalog_deployment_and_strategy_tester_expose_all_timeframes(deploy):
         })
         assert response.status_code == 201, response.text
         assert (response.json()["timeframe"], response.json()["status"]) == (timeframe, "stopped")
+
+
+def test_strategy_tester_replays_buy_only_with_same_candle_reentry(deploy, monkeypatch):
+    client = deploy(replace(DEPLOYMENT, symbol=SYM))
+    broker = runtime(client).service.broker
+    opening = (datetime.now(IST) - timedelta(days=1)).replace(hour=9, minute=15, second=0, microsecond=0)
+    candles = [
+        Candle(opening, 800, 820, 790, 802),
+        Candle(opening + timedelta(minutes=1), 802.10, 809, 799, 803),
+        Candle(opening + timedelta(minutes=2), 803, 804, 803, 804),
+    ]
+    monkeypatch.setattr(broker, "get_contract_history", AsyncMock(
+        side_effect=lambda symbol, resolution, start, end: (
+            candles if resolution == "1" and start <= opening.date() <= end else []
+        ),
+    ))
+    symbol = "NSE:NIFTY25JAN24000CE"
+    params = {"account_id": ACCOUNT, "symbol": symbol, "timeframe": "1m",
+              "start": opening.date(), "end": opening.date()}
+    response = client.get(f"/api/strategies/catalog/{DEPLOYMENT.key}/performance", params=params, headers=AUTH)
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert report["symbol"] == symbol
+    assert report["summary"]["short"]["trades"] == 0
+    first_trade, second_trade = report["trades"]
+    assert first_trade["direction"] == second_trade["direction"] == "LONG"
+    assert first_trade["exit_price"] == 800
+    assert first_trade["exit_at"][:16] == second_trade["entry_at"][:16]
+    assert client.app.state.strategy_runner.deployments[DEPLOYMENT.key].strategy is DEPLOYMENT.strategy
 
 
 @pytest.mark.parametrize("timeframe, minutes, cutoff_minute", TIMEFRAME_CASES)

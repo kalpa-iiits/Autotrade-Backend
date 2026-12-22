@@ -9,6 +9,7 @@ start/stop them, and see their signals. Users only ever see and touch their own 
 
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
@@ -30,6 +31,7 @@ from app.strategies.base import MARKET_OPEN, OPENING_EXECUTION_BROKERS
 from app.strategies.builtin.nifty_opening_ema_auto import (
     BREAKOUT_FROM, BREAKOUT_LOCKS, BREAKOUT_REFERENCE, BREAKOUT_STOP_POINTS,
 )
+from app.strategies.builtin.previous_body_breakout import PreviousBodyBreakoutLongOnly
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import option_side, search_future_instruments, search_instruments, search_option_instruments
 from app.strategies.models import StrategyInstance, StrategySignal
@@ -398,7 +400,9 @@ def _catalog_dict(dep: Deployment) -> dict:
         "rules": strategy.rules(dep.params), "params": params,
         "default_symbol": dep.symbol, "default_timeframe": dep.timeframe,
         "timeframes": list(strategy.timeframes),
-        "backtest_note": strategy.backtest_note, "capital_sizing": strategy.capital_sizing,
+        "backtest_note": (PreviousBodyBreakoutLongOnly.backtest_note if dep.key == PREVIOUS_BODY_KEY
+                          else strategy.backtest_note),
+        "capital_sizing": strategy.capital_sizing,
         "backtest_symbol": strategy.backtest_symbol,
         "backtest_initial_capital": dep.backtest_initial_capital,
         "backtest_fixed_quantity": dep.backtest_fixed_quantity,
@@ -422,6 +426,8 @@ async def _backtest(request: Request, user: User, key: str, account_id: int, sym
                     option_expiry: date | None = None, option_lots: int = 1) -> Run:
     runner = _runner(request)
     dep = _deployment(runner, key)
+    if key == PREVIOUS_BODY_KEY:
+        dep = replace(dep, strategy=PreviousBodyBreakoutLongOnly)
     account = await store.get_account(account_id)
     if not owns(user, account):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")

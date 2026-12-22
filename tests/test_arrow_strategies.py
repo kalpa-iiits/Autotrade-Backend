@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta
 from threading import current_thread
 from time import monotonic, monotonic_ns
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -11,7 +12,7 @@ from app.accounts import registry
 from app.brokers import OrderError, create_broker
 from app.brokers import base as broker_base
 from app.brokers.arrow import ArrowBroker, ArrowOrderSocket
-from app.brokers.base import Depth
+from app.brokers.base import Candle, Depth
 from app.core import broker_service, db
 from app.orders.models import OrderRecord
 from app.orders.schemas import OrderStatus, Product, Side
@@ -19,7 +20,10 @@ from app.strategies import runner as strategy_runner
 from app.strategies.base import TIMEFRAMES
 from app.strategies.builtin import nifty_opening_close_reversal_atm_options as reversal
 from app.strategies.builtin.nifty_opening_ema_auto import NiftyAutoOpeningEmaLegTP50
+from app.strategies.builtin import previous_body_breakout as body
 from app.strategies.deployments import DEPLOYMENTS
+from app.strategies.models import StrategyInstance
+from app.strategies.opening_option_pairs import PREVIOUS_BODY_LEG_KEYS
 from tests.conftest import AUTH, run, runtime
 from tests.test_arrow_broker import CREDENTIALS, FakeArrow
 from tests.test_nifty_opening_close_reversal_atm_options import REFERENCE_READY, START
@@ -307,6 +311,85 @@ def test_previous_body_breakout_queues_arrow_inline_from_the_order_action(deploy
     assert str(order["order_type"]) == "LMT"
     assert str(order["transaction_type"]) == "B"
     assert order["price"] == 803.05
+
+
+@pytest.mark.parametrize("eager", [False, pytest.param(True, marks=pytest.mark.skipif(
+    not hasattr(asyncio, "eager_task_factory"), reason="Requires Python 3.12",
+))])
+def test_previous_body_auto_stop_uses_arrow_exit_dispatcher_without_blocking_ticks(deploy, monkeypatch, eager):
+    key = PREVIOUS_BODY_LEG_KEYS["CE"]
+    deployment = replace(next(item for item in DEPLOYMENTS if item.key == key), symbol=CALL)
+    client = deploy(deployment)
+    account_id, sdk, broker = connect_arrow(client, monkeypatch)
+    run(client, ensure_instance, deployment, account_id)
+    rows = client.get("/api/strategies", headers=AUTH).json()["strategies"]
+    instance_id = next(row["id"] for row in rows if row["account_id"] == account_id)
+    runner = client.app.state.strategy_runner
+    monkeypatch.setattr(runner.settings, "crossover_eager_actions", eager)
+    opening = datetime(2026, 12, 22, 9, 15, tzinfo=START.tzinfo)
+    now = opening + timedelta(seconds=1)
+    for module in (body, db, broker_service, strategy_runner):
+        monkeypatch.setattr(module, "utcnow", lambda: now)
+    monkeypatch.setattr(broker, "get_history", AsyncMock(return_value=[Candle(opening, 100, 104, 99, 101)]))
+
+    async def scenario():
+        nonlocal now
+        async with db.session() as session, session.begin():
+            row = await session.get(StrategyInstance, instance_id)
+            row.auto_armed = True
+            row.strategy_state = {"selection_day": opening.date().isoformat(), "contract": CALL}
+        await runner.start(instance_id)
+        inst = runner.running[instance_id]
+        ctx = inst.strategy.ctx
+        now = opening + timedelta(minutes=1, seconds=1)
+        await runner.on_tick(account_id, CALL, 101.10, at=now)
+        await runner.drain()
+        sdk.orders[0] |= {"orderStatus": "COMPLETE", "cumulativeFillQty": "65", "averagePrice": "101.10"}
+        broker._socket.on_order_update(dict(sdk.orders[0]))
+        await asyncio.sleep(0)
+        await broker._updates.join()
+        assert inst.position == 65
+        await runner.on_tick(account_id, CALL, 101.10, at=now)
+        await runner.drain()
+        assert len(sdk.calls) == 2  # The entry and its resting target.
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        sdk_threads = []
+        cancel = ctx.cancel_managed_limits
+        place = sdk.place_order
+
+        async def blocked_cancel(reason):
+            assert asyncio.current_task().get_name() == f"crossover-arm-{instance_id}"
+            entered.set()
+            await release.wait()
+            await cancel(reason)
+
+        def record_thread(**kwargs):
+            sdk_threads.append(current_thread().name)
+            return place(**kwargs)
+
+        monkeypatch.setattr(ctx, "cancel_managed_limits", blocked_cancel)
+        monkeypatch.setattr(sdk, "place_order", record_thread)
+        now += timedelta(seconds=1)
+        await runner.on_tick(account_id, CALL, 100, at=now)
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            exit_action = ctx.opening_exit_action
+            await runner.on_tick(account_id, CALL, 99, at=now)
+            await asyncio.wait_for(inst.ticks.join(), 2)
+            assert inst.last_price == 99
+            assert ctx.opening_exit_action is exit_action
+            assert len(sdk.calls) == 2
+        finally:
+            release.set()
+        await asyncio.wait_for(exit_action, 2)
+        assert len(sdk.calls) == 3
+        order = sdk.calls[-1]
+        assert str(order["transaction_type"]) == "S" and order["quantity"] == 65
+        assert sdk_threads[0].startswith("arrow-placement_")
+
+    run(client, scenario)
 
 
 def test_arrow_option_greeks_and_exact_product_positions(monkeypatch):

@@ -982,8 +982,10 @@ class StrategyContext:
     def opening_exit_action_pending(self) -> bool:
         return self.opening_exit_action is not None
 
-    def start_opening_exit_action(self, action: Callable[..., Awaitable[object]], *args) -> None:
-        self._start_opening_action("exit", action, *args)
+    def start_opening_exit_action(
+        self, action: Callable[..., Awaitable[object]], *args, wake_on_finish: bool = True,
+    ) -> None:
+        self._start_opening_action("exit", action, *args, wake_on_finish=wake_on_finish)
 
     def _start_eager_order_action(
         self, action: Coroutine[None, None, object], *, name: str,
@@ -1028,7 +1030,7 @@ class StrategyContext:
         self._start_opening_action("entry", action, *args, **kwargs)
 
     def _start_opening_action(
-        self, name: str, action: Callable[..., Awaitable[object]], *args, **kwargs,
+        self, name: str, action: Callable[..., Awaitable[object]], *args, wake_on_finish: bool = True, **kwargs,
     ) -> None:
         if name in self._opening_actions:
             return
@@ -1043,7 +1045,7 @@ class StrategyContext:
                 if name == "exit":
                     self._crossover_decision = None
                 self._opening_actions.pop(name, None)
-                if self._runner.running.get(inst.id) is inst and inst.ticks.empty():
+                if wake_on_finish and self._runner.running.get(inst.id) is inst and inst.ticks.empty():
                     inst.enqueue(Clock(utcnow()))
 
         if name == "exit" and self._crossover_dispatcher is not None:
@@ -3740,7 +3742,10 @@ class StrategyRunner:
             if runtime is not None:
                 await runtime.ledger.prepare_fast_flat_reversal()
         self.running[instance_id] = inst
-        if service.name == "arrow" and PAIR_BY_LEG.get(config.deployment_key) == OPEN_REFERENCE_TP50_KEY:
+        if service.name == "arrow" and (
+            PAIR_BY_LEG.get(config.deployment_key) == OPEN_REFERENCE_TP50_KEY
+            or config.deployment_key in PREVIOUS_BODY_SIDES
+        ):
             context.start_crossover_dispatcher()
         for order_id in inst.pending_order_ids:
             key = (config.account_id, order_id)
