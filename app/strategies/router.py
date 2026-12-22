@@ -26,7 +26,7 @@ from app.brokers import OrderError
 from app.core import db
 from app.core.http import broker_errors, broker_or_503
 from app.strategies.backtest import DEFAULT_CAPITAL, DEFAULT_SIZE_PCT, DEPLOYMENT_SIZE, Backtester, BacktestError, Run
-from app.strategies.base import OPENING_EXECUTION_BROKERS
+from app.strategies.base import MARKET_OPEN, OPENING_EXECUTION_BROKERS
 from app.strategies.builtin.nifty_opening_ema_auto import (
     BREAKOUT_FROM, BREAKOUT_LOCKS, BREAKOUT_REFERENCE, BREAKOUT_STOP_POINTS,
 )
@@ -35,7 +35,8 @@ from app.strategies.instruments import option_side, search_future_instruments, s
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.strategies.opening_ema_basket import ARM_AT, EXIT_AT
 from app.strategies.opening_option_pairs import (
-    AUTO_OPTION_PAIR_KEY, OPEN_REFERENCE_KEY, PAIR_BY_LEG, PAIR_KEYS, RETIRED_AUTO_LEGS, SIDES,
+    AUTO_OPTION_PAIR_KEY, AUTO_OPTION_SIDES, AUTO_PAIR_BY_LEG, OPEN_REFERENCE_KEY, PAIR_KEYS,
+    PREVIOUS_BODY_KEY, PREVIOUS_BODY_LEG_KEYS, RETIRED_AUTO_LEGS, STRIKE_OFFSET,
     opening_lot_settings, opening_lot_size, opening_quantity_settings,
 )
 from app.strategies.opening_reference_hedges import HEDGE_KEY
@@ -83,6 +84,7 @@ class InstanceUpdate(Sizing):
 class OpeningOptionPairCreate(BaseModel):
     account_id: int
     deployment_key: str = AUTO_OPTION_PAIR_KEY
+    timeframe: str | None = None
     ce_quantity: int | None = Field(default=None, gt=0, strict=True)
     pe_quantity: int | None = Field(default=None, gt=0, strict=True)
     ce_lots: int | None = Field(default=None, gt=0, strict=True)
@@ -217,7 +219,7 @@ async def _check_available_capital(row: StrategyInstance, sizing: dict, runner: 
 def _instance_dict(row: StrategyInstance, runner: StrategyRunner) -> dict:
     live = runner.running.get(row.id)
     dep = runner.deployments.get(row.deployment_key)
-    side = SIDES.get(row.deployment_key)
+    side = AUTO_OPTION_SIDES.get(row.deployment_key)
     # Strategies that trade derivative contracts expose their deployment quantity as one lot
     # (for example NIFTY: 65). Cash instruments use the broker's exchange lot, normally 1.
     lot_size = (live.lot_size if live and live.lot_size > 1 else
@@ -269,12 +271,13 @@ def _instance_dict(row: StrategyInstance, runner: StrategyRunner) -> dict:
                 lots = 1
             elif row.fixed_quantity % lot_size == 0:
                 lots = row.fixed_quantity // lot_size
+        opening_status = getattr(live.strategy, "opening_status", None) if live else None
         data["opening_option"] = {
             "side": side, "armed": row.auto_armed, "selected_on": state.get("selection_day"),
-            "deployment_key": PAIR_BY_LEG[row.deployment_key],
+            "deployment_key": AUTO_PAIR_BY_LEG[row.deployment_key],
             "retired": row.deployment_key in RETIRED_AUTO_LEGS,
             "lots": lots, "max_lots": min(row.max_order_qty, row.max_position) // lot_size,
-            "status": (live.strategy.opening_status(db.utcnow()) if live and live.strategy else None),
+            "status": opening_status(db.utcnow()) if opening_status else None,
         }
     return data
 
@@ -367,7 +370,7 @@ async def list_strategies(request: Request, include_hidden: bool = False, accoun
             {"key": d.key, "strategy": d.strategy.name, "description": d.strategy.description,
              "default_symbol": d.symbol, "default_timeframe": d.timeframe,
              "timeframes": list(d.strategy.timeframes)}
-            for d in runner.deployments.values() if d.key not in SIDES and d.key != HEDGE_KEY
+            for d in runner.deployments.values() if d.key not in AUTO_OPTION_SIDES and d.key != HEDGE_KEY
         ],
         "strategies": [_instance_dict(r, runner) for r in rows],
         "pagination": _pagination(
@@ -453,7 +456,7 @@ async def list_catalog(request: Request, page: int = Query(1, ge=1),
                        page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
                        user: User = Depends(require_user)):
     """Strategies defined in code, paginated for the strategy library."""
-    hidden = {*SIDES, HEDGE_KEY, OPEN_REFERENCE_KEY}
+    hidden = {*AUTO_OPTION_SIDES, HEDGE_KEY, OPEN_REFERENCE_KEY}
     deployments = [d for d in _runner(request).deployments.values() if d.key not in hidden]
     start = (page - 1) * page_size
     return {
@@ -530,6 +533,21 @@ async def get_catalog(request: Request, key: str, user: User = Depends(require_u
             "params": [dict(name=name, title=title, value=value, default=value, description=None)
                        for name, title, value in parameters],
         }
+    elif key == PREVIOUS_BODY_KEY and (leg := runner.deployments.get(PREVIOUS_BODY_LEG_KEYS["CE"])):
+        parameters = (
+            ("selection_time", "Option selection (IST)", MARKET_OPEN.isoformat(timespec="minutes")),
+            ("strike_offset", "ITM strike offset (points)", STRIKE_OFFSET),
+        )
+        catalog["opening_option_details"] = {
+            "description": leg.strategy.description,
+            "tags": list(leg.strategy.tags),
+            "rules": leg.strategy.rules(leg.params),
+            "params": [
+                *[dict(name=name, title=title, value=value, default=value, description=None)
+                  for name, title, value in parameters],
+                *catalog["params"],
+            ],
+        }
     return catalog
 
 
@@ -598,7 +616,7 @@ async def add_instance(request: Request, body: InstanceCreate, user: User = Depe
     runner = _runner(request)
     if not owns(user, await store.get_account(body.account_id)):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")
-    if body.deployment_key in SIDES:
+    if body.deployment_key in AUTO_OPTION_SIDES:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Add these legs using Auto CE + PE")
     if body.deployment_key == HEDGE_KEY:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The opening strategies manage this hedge instance automatically")
@@ -635,15 +653,18 @@ async def arm_opening_option_pair(request: Request, body: OpeningOptionPairCreat
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Auto CE + PE requires a FYERS or Arrow account")
     runner = _runner(request)
     _deployment(runner, body.deployment_key)
-    if body.deployment_key != AUTO_OPTION_PAIR_KEY:
+    if body.deployment_key not in (AUTO_OPTION_PAIR_KEY, PREVIOUS_BODY_KEY):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This strategy has no auto option pair")
+    if body.timeframe is not None:
+        _check_timeframe(runner, body.deployment_key, body.timeframe)
+    selector = runner.option_pair_selector(body.deployment_key)
     lots = {side: count for side, count in (("CE", body.ce_lots), ("PE", body.pe_lots)) if count is not None}
     quantities = {side: getattr(body, field) for side, field in (("CE", "ce_quantity"), ("PE", "pe_quantity"))
                   if field in body.model_fields_set}
     if lots.keys() & quantities.keys():
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Set either lots or units per leg")
     try:
-        rows = await runner.opening_options.arm_pair(body.account_id, lots, quantities, body.deployment_key)
+        rows = await selector.arm_pair(body.account_id, lots, quantities, body.deployment_key, body.timeframe)
     except ValueError as e:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
     return {"strategies": [_instance_dict(row, runner) for row in rows]}
@@ -735,11 +756,11 @@ async def update_instance(request: Request, instance_id: int, body: InstanceUpda
     row = await _get(instance_id, user)
     if row.deployment_key == HEDGE_KEY:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The opening strategies manage this hedge instance automatically")
-    if row.deployment_key in SIDES:
+    if row.deployment_key in AUTO_OPTION_SIDES:
         if body.symbol is not None or body.timeframe is not None:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
-                                "The 09:20 selector owns this leg's instrument and timeframe")
-        async with runner.opening_options.locks[row.account_id]:
+                                "Use the auto pair form to configure this leg's instrument and timeframe")
+        async with runner.option_pair_selector(row.deployment_key).locks[row.account_id]:
             return await _update_instance(runner, await _get(instance_id, user), body)
     if body.opening_lots is not None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Opening lots apply to the auto option legs")
@@ -785,7 +806,7 @@ async def _update_instance(runner: StrategyRunner, row: StrategyInstance, body: 
             sizing = opening_lot_settings(row, body.opening_lots, live.lot_size if live else 0)
         except ValueError as e:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
-    elif row.deployment_key in SIDES and "fixed_quantity" in body.model_fields_set:
+    elif row.deployment_key in AUTO_OPTION_SIDES and "fixed_quantity" in body.model_fields_set:
         try:
             sizing = opening_quantity_settings(row, body.fixed_quantity, live.lot_size if live else 0)
         except ValueError as e:
@@ -798,7 +819,7 @@ async def _update_instance(runner: StrategyRunner, row: StrategyInstance, body: 
         if total % lot_size:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 f"Quantity must be a whole number of {lot_size}-unit lots")
-    if row.deployment_key not in SIDES:
+    if row.deployment_key not in AUTO_OPTION_SIDES:
         await _check_available_capital(row, sizing, runner, dep)
 
     # Serialize a live edit with order submission. Once the database commit completes, the
@@ -829,9 +850,9 @@ async def archive_instance(request: Request, instance_id: int, user: User = Depe
     account, symbol and timeframe again brings it back."""
     runner = _runner(request)
     row = await _get(instance_id, user)
-    if row.deployment_key in SIDES:
+    if row.deployment_key in AUTO_OPTION_SIDES:
         try:
-            await runner.opening_options.archive(row)
+            await runner.option_pair_selector(row.deployment_key).archive(row)
         except ValueError as e:
             raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
         return _instance_dict(await _get(instance_id, user), runner)
@@ -848,8 +869,8 @@ async def start_instance(request: Request, instance_id: int, user: User = Depend
     runner = _runner(request)
     row = await _get(instance_id, user)
     try:
-        if row.deployment_key in SIDES:
-            await runner.opening_options.set_armed(row, True)
+        if row.deployment_key in AUTO_OPTION_SIDES:
+            await runner.option_pair_selector(row.deployment_key).set_armed(row, True)
         else:
             await runner.start(instance_id, manual_start=True)
     except (StrategyError, ValueError) as e:
@@ -862,9 +883,9 @@ async def stop_instance(request: Request, instance_id: int, user: User = Depends
     runner = _runner(request)
     row = await _get(instance_id, user)
     if row.status not in HIDDEN:
-        if row.deployment_key in SIDES:
+        if row.deployment_key in AUTO_OPTION_SIDES:
             try:
-                await runner.opening_options.set_armed(row, False)
+                await runner.option_pair_selector(row.deployment_key).set_armed(row, False)
             except ValueError as e:
                 raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
         else:

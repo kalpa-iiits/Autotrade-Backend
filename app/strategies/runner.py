@@ -58,7 +58,8 @@ from app.strategies.deployment import Deployment
 from app.strategies.instruments import ARROW_FUTURE, NIFTY_OPTION_SYMBOL, OPTION_SYMBOL
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.strategies.opening_option_pairs import (
-    BROKER_STOP_REASON, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, PAIR_BY_LEG, RETIRED_AUTO_LEGS, SIDES,
+    AUTO_OPTION_SIDES, BROKER_STOP_REASON, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, PAIR_BY_LEG,
+    PREVIOUS_BODY_KEY, PREVIOUS_BODY_SIDES, RETIRED_AUTO_LEGS, SIDES, MarketOpenOptionPairs,
     OpeningOptionPairs,
 )
 from app.strategies.opening_reference_hedges import HEDGE_KEY, NIFTY_FUTURE
@@ -1556,6 +1557,7 @@ class StrategyRunner:
         self._stopping: dict[int, RunningInstance] = {}
         self.deployments: dict[str, Deployment] = {}
         self.opening_options = OpeningOptionPairs(self)
+        self.market_open_options = MarketOpenOptionPairs(self, self.opening_options)
         self.backtester = Backtester()  # the strategy pages' performance reports
         # (account id, order id) -> instance that placed it. Order ids are only unique per account.
         self._order_owner: dict[tuple[int, str], int] = {}
@@ -2065,6 +2067,7 @@ class StrategyRunner:
             inst.symbol for inst in instances.values()
         }
         symbols.update(self.opening_options.watches.get(account_id, ()))
+        symbols.update(self.market_open_options.watches.get(account_id, ()))
         symbols.update(
             pending.request.symbol
             for pending in submissions
@@ -2108,7 +2111,7 @@ class StrategyRunner:
                     # An auto option leg's display name does not affect its trading settings.
                     changed = any(
                         getattr(row, k) != v for k, v in wanted.items()
-                        if k != "label" or dep.key not in SIDES
+                        if k != "label" or dep.key not in AUTO_OPTION_SIDES
                     )
                     for k, v in wanted.items():
                         setattr(row, k, v)
@@ -3875,6 +3878,11 @@ class StrategyRunner:
             except Exception:
                 pass
 
+    def option_pair_selector(self, deployment_key: str) -> OpeningOptionPairs:
+        if deployment_key == PREVIOUS_BODY_KEY or deployment_key in PREVIOUS_BODY_SIDES:
+            return self.market_open_options
+        return self.opening_options
+
     async def stop_all(self, account_ids: set[int] | None = None) -> list[int]:
         """Kill switch: stop every running instance (of these accounts only, if given)."""
         ids = [i for i, inst in self.running.items() if account_ids is None or inst.account_id in account_ids]
@@ -5445,6 +5453,13 @@ class StrategyRunner:
         )
         if reduces_only:
             return None  # persistence/risk limits must never stop a protective exit
+        if inst.config.deployment_key in PREVIOUS_BODY_SIDES:
+            if side == Side.SELL:
+                return "The auto option leg only allows sells that reduce an existing long"
+            if not self.market_open_options.can_open(inst.config):
+                return "The auto option leg is disarmed or has no current opening selection"
+            if not inst.lot_size or quantity % inst.lot_size:
+                return "The auto option order must use whole exchange lots"
         durability_key = (inst.account_id, symbol)
         unbound = self._unbound_submission_ids.get(durability_key, {})
 
@@ -6642,7 +6657,10 @@ class StrategyRunner:
             if (not closing and inst.config.deployment_key in SIDES
                     and not self.opening_options.entry_enabled(inst.config)):
                 raise OrderError("The auto option leg was disarmed before dispatch")
-            if (opening and not closing and
+            if (not closing and inst.config.deployment_key in PREVIOUS_BODY_SIDES
+                    and not self.market_open_options.can_open(inst.config)):
+                raise OrderError("The auto option leg was disarmed or its opening selection expired")
+            if ((opening or inst.config.deployment_key in PREVIOUS_BODY_SIDES) and not closing and
                     (self._shutting_down or self.running.get(inst.id) is not inst)):
                 raise OrderError("The opening strategy stopped before entry dispatch")
             if not closing and basket_entry is not None:

@@ -12,7 +12,7 @@ from app.core.market import IST
 from app.orders.models import OrderRecord
 from app.orders.schemas import OrderStatus
 from app.strategies.models import StrategyInstance, StrategySignal
-from app.strategies.opening_option_pairs import SIDES
+from app.strategies.opening_option_pairs import AUTO_OPTION_SIDES
 from app.trades.models import Position
 
 
@@ -58,13 +58,13 @@ async def check_opening_strategy_restart(now: datetime | None = None) -> None:
     try:
         async with asyncio.timeout(10), engine.connect() as connection:
             active = await connection.scalar(select(select(StrategyInstance.id).where(
-                StrategyInstance.deployment_key.in_(SIDES),
+                StrategyInstance.deployment_key.in_(AUTO_OPTION_SIDES),
                 or_(StrategyInstance.auto_armed.is_(True), StrategyInstance.status == "running"),
             ).exists()))
     finally:
         await engine.dispose()
     if active:
-        raise RuntimeError("Release staged. Restart after 15:45 IST while TP50 or TP100 is armed or running.")
+        raise RuntimeError("Release staged. Restart after 15:45 IST while an opening option pair is armed or running.")
 
 
 async def check_0922_option_chart_migration(now: datetime | None = None) -> None:
