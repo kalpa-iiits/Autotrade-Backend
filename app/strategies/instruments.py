@@ -1,11 +1,17 @@
 """Search broker-native cash and option catalogues."""
 
 import re
+from dataclasses import dataclass
 from datetime import date
 from heapq import nsmallest
 from typing import Literal
 
 from app.brokers.base import Instrument, OptionContract
+
+
+@dataclass(frozen=True)
+class OptionInstrument(Instrument):
+    lot_size: int
 
 # Arrow names NSE F&O as NFO:<root><DD><MON><YY><C|P><strike> or ...<YY>F.
 _ARROW_EXPIRY = r"\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}"
@@ -89,7 +95,7 @@ def search_option_instruments(
                         continue
                     relevance = 1 if terms[0] == root or symbol.startswith(needle) else 2
                 rank = (relevance, contract.expiry, contract.strike, contract.kind, contract.symbol)
-                yield rank, Instrument(contract.symbol, ticker, name, "option")
+                yield rank, OptionInstrument(contract.symbol, ticker, name, "option", contract.lot)
 
     return [item for _, item in nsmallest(limit, matches(), key=lambda match: match[0])]
 

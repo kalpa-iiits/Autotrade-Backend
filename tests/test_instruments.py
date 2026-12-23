@@ -98,6 +98,7 @@ def test_instrument_search_suggests_listed_options(client, monkeypatch, prefix):
     assert [item["symbol"] for item in search("nifty")] == ["NSE:NIFTY50-INDEX", call, put]
     assert search("nifty 26000 ce") == [{
         "symbol": call, "ticker": "NIFTY", "kind": "option", "name": f"NIFTY {expiry:%d %b %Y} 26000 CE",
+        "lot_size": 65,
     }]
     assert [item["symbol"] for item in search(put.lower())] == [put]
     assert [item["kind"] for item in search("nifty", include_options=False)] == ["index"]
