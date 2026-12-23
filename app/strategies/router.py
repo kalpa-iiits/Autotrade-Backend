@@ -546,6 +546,7 @@ async def get_catalog(request: Request, key: str, user: User = Depends(require_u
         )
         catalog["opening_option_details"] = {
             "description": leg.strategy.description,
+            "default_lot_size": leg.quantity,
             "tags": list(leg.strategy.tags),
             "rules": leg.strategy.rules(leg.params),
             "params": [

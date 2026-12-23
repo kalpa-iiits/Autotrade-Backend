@@ -22,14 +22,16 @@ def test_api_arms_previous_body_at_one_of_its_seven_timeframes(client):
     endpoint = "/api/strategies/opening-option-pair"
     params = {"account_id": created["id"], "deployment_key": PREVIOUS_BODY_KEY, "timeframe": "30m"}
     assert client.post(endpoint, headers=AUTH, json=params | {"timeframe": "2m"}).status_code == 422
-    response = client.post(endpoint, headers=AUTH, json=params)
+    response = client.post(endpoint, headers=AUTH, json=params | {"ce_quantity": 65, "pe_quantity": 65})
     assert response.status_code == 201, response.text
     legs = response.json()["strategies"]
     assert {leg["opening_option"]["side"] for leg in legs} == {"CE", "PE"}
     assert all(leg["status"] == "stopped" and leg["opening_option"]["armed"] for leg in legs)
     assert all(leg["timeframe"] == "30m" and len(leg["timeframes"]) == 7 for leg in legs)
+    assert all(leg["fixed_quantity"] == leg["lot_size"] == 65 and leg["opening_option"]["lots"] == 1 for leg in legs)
 
     detail = client.get(f"/api/strategies/catalog/{PREVIOUS_BODY_KEY}", headers=AUTH).json()
+    assert detail["opening_option_details"]["default_lot_size"] == 65
     settings = {item["name"]: item["value"] for item in detail["opening_option_details"]["params"]}
     assert settings["selection_time"] == "09:15"
     assert settings["strike_offset"] == 200
@@ -93,7 +95,7 @@ def test_market_open_buys_each_leg_and_can_reenter_in_the_same_candle(client, mo
 
     monkeypatch.setattr(broker, "get_history", history)
 
-    rows = run(client, selector.arm_pair, ACCOUNT, {}, {"PE": 130}, PREVIOUS_BODY_KEY, f"{minutes}m")
+    rows = run(client, selector.arm_pair, ACCOUNT, {}, {"CE": 65, "PE": 130}, PREVIOUS_BODY_KEY, f"{minutes}m")
     crossover = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {}, OPEN_REFERENCE_TP50_KEY)
     run(client, selector.prepare, OPEN - timedelta(seconds=10))
     assert not runner.running
@@ -107,6 +109,7 @@ def test_market_open_buys_each_leg_and_can_reenter_in_the_same_candle(client, mo
     assert (call.symbol, put.symbol) == (ce.symbol, pe.symbol)
     assert call.config.strategy_state["spot"] == 24340
     assert call.config.strategy_state["spot_epoch"] == int(OPEN.timestamp())
+    assert call.config.fixed_quantity == call.lot_size == 65
     assert put.config.fixed_quantity == 130
     assert all(leg.config.timeframe == f"{minutes}m" for leg in (call, put))
 
