@@ -27,7 +27,7 @@ from app.brokers.base import (
 )
 from app.core.execution_affinity import pin_arrow_placement_worker
 from app.core.ratelimit import RateLimiter
-from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Position, Product, Side, _now
+from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Position, Product, Side, _now, moves_backwards
 
 log = logging.getLogger(__name__)
 PLACEMENT_WORKERS = 2
@@ -181,7 +181,9 @@ class ArrowBroker(Broker):
         self._catalogue_lock = asyncio.Lock()
         self._market_limit = RateLimiter(8, rolling_limits=((1, 10, 0),))
         self._history_limit = RateLimiter(4, rolling_limits=((1, 5, 0),))
-        self._order_limit = RateLimiter(10, rolling_limits=((1, 10, 0),))
+        # Leave room for two order actions (e.g. simultaneous CE and PE exits) when
+        # order-book polling is busy. All requests still share Arrow's 10/s ceiling.
+        self._order_limit = RateLimiter(10, rolling_limits=((1, 10, 2),))
         self._placement_executor = ThreadPoolExecutor(
             max_workers=PLACEMENT_WORKERS, thread_name_prefix="arrow-placement",
             initializer=pin_arrow_placement_worker if placement_cpu is not None else None,
@@ -196,7 +198,8 @@ class ArrowBroker(Broker):
         self._order_connected = False
         self._depth = ArrowDepthFeed(app_id, token, self._resolve, self._on_tick)
         self._socket = ArrowOrderSocket(ConnectionConfig(appID=app_id, token=token))
-        self._socket.on_order_update = lambda row: self._schedule(self._updates.put_nowait, row)
+        self._protective_cancel_updates: dict[str, Order | None] = {}
+        self._socket.on_order_update = lambda row: self._schedule(self._receive_order_update, row)
         self._socket.on_connect = lambda: self._schedule(self._order_connection, True)
         self._socket.on_disconnect = lambda: self._schedule(self._order_connection, False)
         self._socket.on_error = lambda _: self._schedule(self._order_connection, False)
@@ -223,7 +226,7 @@ class ArrowBroker(Broker):
         on_request_started: Callable[[str, int], None] | None = None,
         before_queue: Callable[[], None] | None = None, **kwargs,
     ) -> asyncio.Future:
-        await self._order_limit.acquire()
+        await self._order_limit.acquire(priority=True)
         if before_queue is not None:
             before_queue()
 
@@ -302,6 +305,21 @@ class ArrowBroker(Broker):
             if self._ever_connected and (self._resync_task is None or self._resync_task.done()):
                 self._resync_task = asyncio.create_task(self._emit_reconnect())
             self._ever_connected = True
+
+    def _receive_order_update(self, row: dict) -> None:
+        order_id = str(row.get("id", ""))
+        if order_id in self._protective_cancel_updates:
+            try:
+                order = parse_order(row)
+            except (KeyError, TypeError, ValueError):
+                pass  # The regular stream consumer reports invalid updates.
+            else:
+                previous = self._protective_cancel_updates[order_id] or self._orders.get(order_id)
+                if previous is None or not moves_backwards(
+                    previous.status, previous.filled_quantity, order.status, order.filled_quantity,
+                ):
+                    self._protective_cancel_updates[order_id] = order
+        self._updates.put_nowait(row)
 
     async def _consume_orders(self) -> None:
         while True:
@@ -590,7 +608,7 @@ class ArrowBroker(Broker):
 
     async def _order_row(self, order_id: str, *, executor: ThreadPoolExecutor | None = None) -> dict:
         self._validate_order_id(order_id)
-        await self._order_limit.acquire()
+        await self._order_limit.acquire(priority=True)
         rows = await self._read(self._client.get_order_details, order_id, executor=executor)
         if not rows:
             raise OrderError("Arrow order not found")
@@ -600,12 +618,29 @@ class ArrowBroker(Broker):
     async def cancel_order(self, order_id: str, *, protective: bool = False) -> Order:
         self._validate_order_id(order_id)
         executor = self._placement_executor if protective else None
-        await self._write(self._client.cancel_order, order_id=order_id, executor=executor)
-        order = parse_order(await self._order_row(order_id, executor=executor))
+        capture_update = protective and order_id not in self._protective_cancel_updates
+        if capture_update:
+            self._protective_cancel_updates[order_id] = None
+        streamed = None
+        try:
+            await self._write(self._client.cancel_order, order_id=order_id, executor=executor)
+        finally:
+            if capture_update:
+                streamed = self._protective_cancel_updates.pop(order_id)
+        # Use a terminal socket update received during this cancel, even when its
+        # ledger consumer is busy. Fall back to REST immediately otherwise.
+        known = self._orders.get(order_id)
+        if (streamed is not None and streamed.status == OrderStatus.CANCELLED and streamed.filled_quantity == 0
+                and (known is None or known.filled_quantity == 0)):
+            order = streamed
+        else:
+            order = parse_order(await self._order_row(order_id, executor=executor))
+            known = self._orders.get(order_id)
         # Only a confirmed zero-fill cancellation can release the target before ledger delivery.
         # A fill racing the cancel retains the ordinary durability barrier.
         defer_record = (protective and order.id == order_id
-                        and order.status == OrderStatus.CANCELLED and order.filled_quantity == 0)
+                        and order.status == OrderStatus.CANCELLED and order.filled_quantity == 0
+                        and (known is None or known.filled_quantity == 0))
         return await self._record(order, wait_for_deferred=not defer_record)
 
     async def modify_order(self, order_id: str, limit_price: float) -> Order:

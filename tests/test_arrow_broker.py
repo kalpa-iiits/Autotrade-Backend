@@ -113,7 +113,10 @@ def test_arrow_warms_both_placement_workers_with_cpu_affinity(monkeypatch):
 
 
 @pytest.mark.parametrize("filled", [0, 25])
-def test_protective_arrow_cancel_uses_placement_workers_and_preserves_fill_barrier(monkeypatch, filled):
+@pytest.mark.parametrize("stream_update", [False, True])
+def test_protective_arrow_cancel_uses_placement_workers_and_preserves_fill_barrier(
+    monkeypatch, filled, stream_update,
+):
     sdk = FakeArrow()
     monkeypatch.setattr("app.brokers.arrow.new_client", lambda *_: sdk)
     broker = ArrowBroker("app", "token", "TRADER1")
@@ -122,28 +125,42 @@ def test_protective_arrow_cancel_uses_placement_workers_and_preserves_fill_barri
     def cancel(order_id):
         workers.append(current_thread().name)
         assert order_id == "target"
+        if stream_update:
+            broker._socket.on_order_update(order_row(order_id))
+            if filled:
+                # An out-of-order zero-fill update cannot erase a fill already seen.
+                broker._socket.on_order_update(order_row(order_id) | {"cumulativeFillQty": 0})
 
-    def details(order_id):
-        workers.append(current_thread().name)
-        return [{
+    def order_row(order_id):
+        return {
             "id": order_id, "exchange": "NFO", "symbol": "NIFTY29DEC26C24000",
             "orderStatus": "CANCELLED", "transactionType": "S", "order": "LMT",
             "quantity": 65, "price": 300, "product": "I",
             "cumulativeFillQty": filled, "averagePrice": 300 if filled else 0,
-        }]
+        }
+
+    def details(order_id):
+        workers.append(current_thread().name)
+        return [order_row(order_id)]
 
     monkeypatch.setattr(sdk, "cancel_order", cancel)
     monkeypatch.setattr(sdk, "get_order_details", details)
     record = AsyncMock(side_effect=lambda order, **_: order)
     monkeypatch.setattr(broker, "_record", record)
 
+    async def scenario():
+        broker._loop = asyncio.get_running_loop()
+        return await broker.cancel_order("target", protective=True)
+
     try:
-        order = asyncio.run(broker.cancel_order("target", protective=True))
+        order = asyncio.run(scenario())
     finally:
         broker._placement_executor.shutdown()
 
     assert order.filled_quantity == filled
-    assert len(workers) == 2 and all(name.startswith("arrow-placement") for name in workers)
+    assert len(workers) == (1 if stream_update and not filled else 2)
+    assert all(name.startswith("arrow-placement") for name in workers)
+    assert not broker._protective_cancel_updates
     record.assert_awaited_once_with(order, wait_for_deferred=bool(filled))
 
 

@@ -195,7 +195,8 @@ def test_crossover_arm_arrow_dispatches_before_persisting(deploy, monkeypatch, c
             sdk_threads.append(current_thread())
             return send(**kwargs)
 
-        async def acquire():
+        async def acquire(*, priority=False):
+            assert priority
             limiter_reached.set()
             await release_request.wait()
 
