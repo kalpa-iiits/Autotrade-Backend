@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from functools import partial
 from threading import Barrier, current_thread
 from time import monotonic_ns
 from zoneinfo import ZoneInfo
@@ -207,8 +208,12 @@ class ArrowBroker(Broker):
         if self._loop is not None:
             self._loop.call_soon_threadsafe(callback, *args)
 
-    async def _read(self, method, *args, **kwargs):
+    async def _read(self, method, *args, executor: ThreadPoolExecutor | None = None, **kwargs):
         try:
+            if executor is not None:
+                return await asyncio.get_running_loop().run_in_executor(
+                    executor, copy_context().run, partial(method, *args, **kwargs),
+                )
             return await asyncio.to_thread(method, *args, **kwargs)
         except Exception:
             raise OrderError("Arrow could not complete this lookup") from None
@@ -583,19 +588,25 @@ class ArrowBroker(Broker):
         if not re.fullmatch(r"[A-Za-z0-9_-]+", order_id):
             raise OrderError("Invalid Arrow order ID")
 
-    async def _order_row(self, order_id: str) -> dict:
+    async def _order_row(self, order_id: str, *, executor: ThreadPoolExecutor | None = None) -> dict:
         self._validate_order_id(order_id)
         await self._order_limit.acquire()
-        rows = await self._read(self._client.get_order_details, order_id)
+        rows = await self._read(self._client.get_order_details, order_id, executor=executor)
         if not rows:
             raise OrderError("Arrow order not found")
         # Arrow returns the order's event history newest first.
         return rows[0]
 
-    async def cancel_order(self, order_id: str) -> Order:
+    async def cancel_order(self, order_id: str, *, protective: bool = False) -> Order:
         self._validate_order_id(order_id)
-        await self._write(self._client.cancel_order, order_id=order_id)
-        return await self._record(parse_order(await self._order_row(order_id)))
+        executor = self._placement_executor if protective else None
+        await self._write(self._client.cancel_order, order_id=order_id, executor=executor)
+        order = parse_order(await self._order_row(order_id, executor=executor))
+        # Only a confirmed zero-fill cancellation can release the target before ledger delivery.
+        # A fill racing the cancel retains the ordinary durability barrier.
+        defer_record = (protective and order.id == order_id
+                        and order.status == OrderStatus.CANCELLED and order.filled_quantity == 0)
+        return await self._record(order, wait_for_deferred=not defer_record)
 
     async def modify_order(self, order_id: str, limit_price: float) -> Order:
         row = await self._order_row(order_id)

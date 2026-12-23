@@ -7174,9 +7174,12 @@ class StrategyRunner:
 
         try:
             symbol = self._order_symbols.get((inst.account_id, order_id), inst.symbol)
+            protective_target = (inst.config.deployment_key in PREVIOUS_BODY_SIDES
+                                 and self._order_closing.get((inst.account_id, order_id)) is True)
             order = await self.service(inst.account_id).cancel_order(
                 order_id, wait_for_order_record=not self._opening_leg(inst, symbol),
                 on_dispatch=before_cancel if require_opening_exit_clear else None,
+                **({"protective_arrow_cancel": True} if protective_target else {}),
             )
         except Exception as e:  # e.g. it filled just now: its update clears pending_order_id
             update = self._recent_orders.get((inst.account_id, order_id))

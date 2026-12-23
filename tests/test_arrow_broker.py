@@ -4,6 +4,9 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta
 from threading import current_thread
 from time import monotonic_ns
+from unittest.mock import AsyncMock
+
+import pytest
 
 from app.accounts import registry, store
 from app.brokers import create_broker
@@ -107,6 +110,41 @@ def test_arrow_warms_both_placement_workers_with_cpu_affinity(monkeypatch):
             await broker.stop()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("filled", [0, 25])
+def test_protective_arrow_cancel_uses_placement_workers_and_preserves_fill_barrier(monkeypatch, filled):
+    sdk = FakeArrow()
+    monkeypatch.setattr("app.brokers.arrow.new_client", lambda *_: sdk)
+    broker = ArrowBroker("app", "token", "TRADER1")
+    workers = []
+
+    def cancel(order_id):
+        workers.append(current_thread().name)
+        assert order_id == "target"
+
+    def details(order_id):
+        workers.append(current_thread().name)
+        return [{
+            "id": order_id, "exchange": "NFO", "symbol": "NIFTY29DEC26C24000",
+            "orderStatus": "CANCELLED", "transactionType": "S", "order": "LMT",
+            "quantity": 65, "price": 300, "product": "I",
+            "cumulativeFillQty": filled, "averagePrice": 300 if filled else 0,
+        }]
+
+    monkeypatch.setattr(sdk, "cancel_order", cancel)
+    monkeypatch.setattr(sdk, "get_order_details", details)
+    record = AsyncMock(side_effect=lambda order, **_: order)
+    monkeypatch.setattr(broker, "_record", record)
+
+    try:
+        order = asyncio.run(broker.cancel_order("target", protective=True))
+    finally:
+        broker._placement_executor.shutdown()
+
+    assert order.filled_quantity == filled
+    assert len(workers) == 2 and all(name.startswith("arrow-placement") for name in workers)
+    record.assert_awaited_once_with(order, wait_for_deferred=bool(filled))
 
 
 def test_arrow_catalogue_warm_reads_skip_lock_but_new_session_refreshes(monkeypatch):

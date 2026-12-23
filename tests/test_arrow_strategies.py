@@ -355,9 +355,11 @@ def test_previous_body_auto_stop_uses_arrow_exit_dispatcher_without_blocking_tic
 
         entered = asyncio.Event()
         release = asyncio.Event()
-        sdk_threads = []
+        sdk_actions = []
         cancel = ctx.cancel_managed_limits
         place = sdk.place_order
+        cancel_order = sdk.cancel_order
+        order_details = sdk.get_order_details
 
         async def blocked_cancel(reason):
             assert asyncio.current_task().get_name() == f"crossover-arm-{instance_id}"
@@ -365,12 +367,16 @@ def test_previous_body_auto_stop_uses_arrow_exit_dispatcher_without_blocking_tic
             await release.wait()
             await cancel(reason)
 
-        def record_thread(**kwargs):
-            sdk_threads.append(current_thread().name)
-            return place(**kwargs)
+        def record_thread(name, method):
+            def call(*args, **kwargs):
+                sdk_actions.append((name, current_thread().name))
+                return method(*args, **kwargs)
+            return call
 
         monkeypatch.setattr(ctx, "cancel_managed_limits", blocked_cancel)
-        monkeypatch.setattr(sdk, "place_order", record_thread)
+        monkeypatch.setattr(sdk, "cancel_order", record_thread("cancel", cancel_order))
+        monkeypatch.setattr(sdk, "get_order_details", record_thread("confirm", order_details))
+        monkeypatch.setattr(sdk, "place_order", record_thread("sell", place))
         now += timedelta(seconds=1)
         await runner.on_tick(account_id, CALL, 100, at=now)
         try:
@@ -387,7 +393,8 @@ def test_previous_body_auto_stop_uses_arrow_exit_dispatcher_without_blocking_tic
         assert len(sdk.calls) == 3
         order = sdk.calls[-1]
         assert str(order["transaction_type"]) == "S" and order["quantity"] == 65
-        assert sdk_threads[0].startswith("arrow-placement_")
+        assert [action for action, _ in sdk_actions] == ["cancel", "confirm", "sell"]
+        assert all(thread.startswith("arrow-placement_") for _, thread in sdk_actions)
 
     run(client, scenario)
 
