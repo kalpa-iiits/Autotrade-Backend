@@ -786,6 +786,7 @@ class BrokerService:
     async def cancel_order(
         self, order_id: str, *, priority: bool = True, wait_for_order_record: bool = True,
         on_dispatch: Callable[[], None] | None = None, protective_arrow_cancel: bool = False,
+        on_arrow_confirmation_path: Callable[[str], None] | None = None,
     ) -> Order:
         """Every cancel goes through here (rate-limited like placements)."""
         broker = self.require()
@@ -800,7 +801,9 @@ class BrokerService:
             from app.brokers.arrow import ArrowBroker
 
             if isinstance(broker, ArrowBroker):
-                return await broker.cancel_order(order_id, protective=True)
+                return await broker.cancel_order(
+                    order_id, protective=True, on_confirmation_path=on_arrow_confirmation_path,
+                )
         return await broker.cancel_order(order_id)
 
     async def modify_order(

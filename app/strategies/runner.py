@@ -54,6 +54,7 @@ from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Produc
 from app.strategies.backtest import Backtester
 from app.strategies.base import ENTRY_LEDGER_PAUSED, TIMEFRAMES, OptionEntryLimits, Strategy, Tick
 from app.strategies.broker_exit_reconciliation import EXIT_RECONCILIATION_SOURCE, attribute_broker_exits
+from app.strategies.builtin.previous_body_breakout import BODY_STOP_REASON
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import ARROW_FUTURE, NIFTY_OPTION_SYMBOL, OPTION_SYMBOL
 from app.strategies.models import StrategyInstance, StrategySignal
@@ -6729,6 +6730,13 @@ class StrategyRunner:
                 inst.account_id, prepared_key[1], worker, started_ns, elapsed_ns,
                 timing["submission_arrow_sdk_timing_origin"],
             )
+            if signal.reason == BODY_STOP_REASON and inst.config.deployment_key in PREVIOUS_BODY_SIDES:
+                paths = submission_trace.values.get("target_cancel_confirmation", {}) if submission_trace else {}
+                db.order_timing_log.info(
+                    "arrow_breakout_stop_sdk account_id=%s client_order_id=%s symbol=%s worker=%s "
+                    "started_ns=%s signal_to_sdk_ns=%s target_cancel_confirmation=%s",
+                    inst.account_id, prepared_key[1], signal.symbol, worker, started_ns, elapsed_ns, paths,
+                )
 
         try:
             order = await service.place_order(
@@ -7172,6 +7180,11 @@ class StrategyRunner:
             if blocked := self._opening_order_reconciliation_block(inst):
                 raise OrderError(blocked)
 
+        def mark_confirmation_path(path: str) -> None:
+            if trace is not None:
+                trace.values.setdefault("target_cancel_confirmation", {})[order_id] = path
+
+        trace = inst.execution_trace
         try:
             symbol = self._order_symbols.get((inst.account_id, order_id), inst.symbol)
             protective_target = (inst.config.deployment_key in PREVIOUS_BODY_SIDES
@@ -7179,7 +7192,8 @@ class StrategyRunner:
             order = await self.service(inst.account_id).cancel_order(
                 order_id, wait_for_order_record=not self._opening_leg(inst, symbol),
                 on_dispatch=before_cancel if require_opening_exit_clear else None,
-                **({"protective_arrow_cancel": True} if protective_target else {}),
+                **({"protective_arrow_cancel": True, "on_arrow_confirmation_path": mark_confirmation_path}
+                   if protective_target else {}),
             )
         except Exception as e:  # e.g. it filled just now: its update clears pending_order_id
             update = self._recent_orders.get((inst.account_id, order_id))

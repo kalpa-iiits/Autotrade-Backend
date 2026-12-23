@@ -615,7 +615,10 @@ class ArrowBroker(Broker):
         # Arrow returns the order's event history newest first.
         return rows[0]
 
-    async def cancel_order(self, order_id: str, *, protective: bool = False) -> Order:
+    async def cancel_order(
+        self, order_id: str, *, protective: bool = False,
+        on_confirmation_path: Callable[[str], None] | None = None,
+    ) -> Order:
         self._validate_order_id(order_id)
         executor = self._placement_executor if protective else None
         capture_update = protective and order_id not in self._protective_cancel_updates
@@ -633,7 +636,11 @@ class ArrowBroker(Broker):
         if (streamed is not None and streamed.status == OrderStatus.CANCELLED and streamed.filled_quantity == 0
                 and (known is None or known.filled_quantity == 0)):
             order = streamed
+            if on_confirmation_path is not None:
+                on_confirmation_path("stream")
         else:
+            if on_confirmation_path is not None:
+                on_confirmation_path("rest")
             order = parse_order(await self._order_row(order_id, executor=executor))
             known = self._orders.get(order_id)
         # Only a confirmed zero-fill cancellation can release the target before ledger delivery.

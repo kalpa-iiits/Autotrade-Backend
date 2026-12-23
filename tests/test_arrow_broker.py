@@ -150,14 +150,16 @@ def test_protective_arrow_cancel_uses_placement_workers_and_preserves_fill_barri
 
     async def scenario():
         broker._loop = asyncio.get_running_loop()
-        return await broker.cancel_order("target", protective=True)
+        return await broker.cancel_order("target", protective=True, on_confirmation_path=paths.append)
 
+    paths = []
     try:
         order = asyncio.run(scenario())
     finally:
         broker._placement_executor.shutdown()
 
     assert order.filled_quantity == filled
+    assert paths == ["stream" if stream_update and not filled else "rest"]
     assert len(workers) == (1 if stream_update and not filled else 2)
     assert all(name.startswith("arrow-placement") for name in workers)
     assert not broker._protective_cancel_updates

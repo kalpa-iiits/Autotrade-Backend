@@ -212,10 +212,17 @@ class PreviousBodyBreakout(Strategy):
                 self.ctx.checkpoint_in_background(state, publish=False)
 
     async def _close_after_cancelling_limits(self, reason: str, cancel_reason: str) -> None:
-        if self.ctx.order_pending:
-            await self.ctx.cancel_managed_limits(cancel_reason)
-        if self.ctx.position and not self.ctx.order_pending:
-            await self.ctx.close_position(self.ctx.symbol, self.ctx.position, reason)
+        trace_stop = self.buy_only and reason == BODY_STOP_REASON and self.ctx.broker_name == "arrow"
+        if trace_stop:
+            self.ctx.start_execution_trace("exit")
+        try:
+            if self.ctx.order_pending:
+                await self.ctx.cancel_managed_limits(cancel_reason)
+            if self.ctx.position and not self.ctx.order_pending:
+                await self.ctx.close_position(self.ctx.symbol, self.ctx.position, reason)
+        finally:
+            if trace_stop:
+                self.ctx.discard_execution_trace("exit")
 
     async def _route_live_exit(self, reason: str, cancel_reason: str) -> None:
         if self.buy_only and self.ctx.broker_name == "arrow":

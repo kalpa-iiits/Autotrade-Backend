@@ -317,7 +317,7 @@ def test_previous_body_breakout_queues_arrow_inline_from_the_order_action(deploy
 @pytest.mark.parametrize("eager", [False, pytest.param(True, marks=pytest.mark.skipif(
     not hasattr(asyncio, "eager_task_factory"), reason="Requires Python 3.12",
 ))])
-def test_previous_body_auto_stop_uses_arrow_exit_dispatcher_without_blocking_ticks(deploy, monkeypatch, eager):
+def test_previous_body_auto_stop_uses_arrow_exit_dispatcher_without_blocking_ticks(deploy, monkeypatch, eager, caplog):
     key = PREVIOUS_BODY_LEG_KEYS["CE"]
     deployment = replace(next(item for item in DEPLOYMENTS if item.key == key), symbol=CALL)
     client = deploy(deployment)
@@ -389,6 +389,7 @@ def test_previous_body_auto_stop_uses_arrow_exit_dispatcher_without_blocking_tic
             assert ctx.opening_exit_action is exit_action
             assert len(sdk.calls) == 2
         finally:
+            released_ns = monotonic_ns()
             release.set()
         await asyncio.wait_for(exit_action, 2)
         assert len(sdk.calls) == 3
@@ -396,8 +397,17 @@ def test_previous_body_auto_stop_uses_arrow_exit_dispatcher_without_blocking_tic
         assert str(order["transaction_type"]) == "S" and order["quantity"] == 65
         assert [action for action, _ in sdk_actions] == ["cancel", "confirm", "sell"]
         assert all(thread.startswith("arrow-placement_") for _, thread in sdk_actions)
+        stop, = [record for record in caplog.records if record.msg.startswith("arrow_breakout_stop_sdk ")]
+        _, tag, symbol, worker, sdk_started_ns, signal_to_sdk_ns, paths = stop.args
+        assert (tag, symbol, worker) == (order["remarks"], CALL, sdk_actions[-1][1])
+        assert sdk_started_ns - signal_to_sdk_ns < released_ns < sdk_started_ns
+        assert paths == {str(sdk.orders[1]["id"]): "rest"}
+        sql_starts = [record.args[4] for record in caplog.records
+                      if record.msg.startswith("arrow_order_sql_start") and record.args[1] == tag]
+        assert sql_starts and sdk_started_ns < min(sql_starts)
 
-    run(client, scenario)
+    with caplog.at_level("INFO", logger="uvicorn.error"):
+        run(client, scenario)
 
 
 def test_arrow_option_greeks_and_exact_product_positions(monkeypatch):
