@@ -42,6 +42,27 @@ def test_api_arms_previous_body_at_one_of_its_seven_timeframes(client):
     assert manual.status_code == 201, manual.text
 
 
+def test_single_option_breakout_adds_only_the_selected_put(client):
+    account_id = client.post("/api/accounts", headers=AUTH, json={
+        "broker": "arrow", "label": "Offline Arrow", "credentials": CREDENTIALS,
+    }).json()["id"]
+    key = body.PREVIOUS_BODY_SINGLE_OPTION_KEY
+    params = {"account_id": account_id, "deployment_key": key, "timeframe": "3m"}
+    assert client.post("/api/strategies", headers=AUTH,
+                       json=params | {"symbol": NIFTY_SPOT}).status_code == 422
+    symbol = "NFO:NIFTY29DEC26P25000"
+    added = client.post("/api/strategies", headers=AUTH, json=params | {"symbol": symbol})
+    assert added.status_code == 201, added.text
+    strategy = added.json()
+    assert strategy["symbol"] == symbol and strategy["status"] == "stopped"
+    assert strategy.get("opening_option") is None
+
+    rows = client.get("/api/strategies", headers=AUTH, params={"account_id": account_id}).json()["strategies"]
+    assert [(row["deployment_key"], row["symbol"]) for row in rows] == [(key, symbol)]
+    detail = client.get(f"/api/strategies/catalog/{key}", headers=AUTH).json()
+    assert {rule["kind"] for rule in detail["rules"]} == {"entry_long", "exit", "risk"}
+
+
 @pytest.mark.parametrize("minutes", [1, 3, 5, 10, 15, 30, 60])
 def test_market_open_buys_each_leg_and_can_reenter_in_the_same_candle(client, monkeypatch, minutes):
     runner = client.app.state.strategy_runner

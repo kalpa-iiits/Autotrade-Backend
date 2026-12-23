@@ -317,29 +317,39 @@ def test_previous_body_breakout_queues_arrow_inline_from_the_order_action(deploy
 @pytest.mark.parametrize("eager", [False, pytest.param(True, marks=pytest.mark.skipif(
     not hasattr(asyncio, "eager_task_factory"), reason="Requires Python 3.12",
 ))])
-def test_previous_body_auto_stop_uses_arrow_exit_dispatcher_without_blocking_ticks(deploy, monkeypatch, eager, caplog):
-    key = PREVIOUS_BODY_LEG_KEYS["CE"]
+@pytest.mark.parametrize("key", [PREVIOUS_BODY_LEG_KEYS["CE"], body.PREVIOUS_BODY_SINGLE_OPTION_KEY])
+def test_previous_body_option_stop_uses_arrow_exit_dispatcher_without_blocking_ticks(
+    deploy, monkeypatch, eager, caplog, key,
+):
     deployment = replace(next(item for item in DEPLOYMENTS if item.key == key), symbol=CALL)
     client = deploy(deployment)
     account_id, sdk, broker = connect_arrow(client, monkeypatch)
-    run(client, ensure_instance, deployment, account_id)
+    opening = datetime(2026, 12, 22, 9, 15, tzinfo=START.tzinfo)
+    monkeypatch.setattr(broker, "get_history", AsyncMock(return_value=[Candle(opening, 100, 104, 99, 101)]))
+    if key == body.PREVIOUS_BODY_SINGLE_OPTION_KEY:
+        response = client.post("/api/strategies", headers=AUTH, json={
+            "deployment_key": key, "account_id": account_id, "symbol": CALL, "timeframe": "1m",
+        })
+        assert response.status_code == 201, response.text
+        assert response.json().get("opening_option") is None
+    else:
+        run(client, ensure_instance, deployment, account_id)
     rows = client.get("/api/strategies", headers=AUTH).json()["strategies"]
     instance_id = next(row["id"] for row in rows if row["account_id"] == account_id)
     runner = client.app.state.strategy_runner
     monkeypatch.setattr(runner.settings, "crossover_eager_actions", eager)
-    opening = datetime(2026, 12, 22, 9, 15, tzinfo=START.tzinfo)
     now = opening + timedelta(seconds=1)
     for module in (body, db, broker_service, strategy_runner):
         monkeypatch.setattr(module, "utcnow", lambda: now)
-    monkeypatch.setattr(broker, "get_history", AsyncMock(return_value=[Candle(opening, 100, 104, 99, 101)]))
 
     async def scenario():
         nonlocal now
-        async with db.session() as session, session.begin():
-            row = await session.get(StrategyInstance, instance_id)
-            row.auto_armed = True
-            row.strategy_state = {"selection_day": opening.date().isoformat(), "contract": CALL}
-        await runner.start(instance_id)
+        if key == PREVIOUS_BODY_LEG_KEYS["CE"]:
+            async with db.session() as session, session.begin():
+                row = await session.get(StrategyInstance, instance_id)
+                row.auto_armed = True
+                row.strategy_state = {"selection_day": opening.date().isoformat(), "contract": CALL}
+        await runner.start(instance_id, manual_start=key == body.PREVIOUS_BODY_SINGLE_OPTION_KEY)
         inst = runner.running[instance_id]
         ctx = inst.strategy.ctx
         now = opening + timedelta(minutes=1, seconds=1)

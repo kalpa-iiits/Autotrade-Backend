@@ -17,7 +17,7 @@ from app.brokers.base import Candle
 from app.orders.schemas import Product, Side
 from app.core.db import utcnow
 from app.strategies.base import MARKET_OPEN, OPENING_EXECUTION_BROKERS, Bar, Strategy, Tick
-from app.strategies.instruments import NIFTY_OPTION_SYMBOL
+from app.strategies.instruments import NIFTY_OPTION_SYMBOL, OPTION_SYMBOL
 
 if TYPE_CHECKING:
     from app.strategies.backtest import BacktestContext
@@ -31,6 +31,7 @@ TARGET_POINTS = 200
 TARGET_REASON = "TP +200"
 BODY_STOP_REASON = "Previous candle body stop"
 SQUARE_OFF_REASON = "15:00 IST square-off"
+PREVIOUS_BODY_SINGLE_OPTION_KEY = "previous-body-breakout-single-option"
 
 
 @dataclass(frozen=True)
@@ -426,29 +427,22 @@ class PreviousBodyBreakoutLongOnly(PreviousBodyBreakout):
     )
 
 
-class PreviousBodyBreakoutOptionLeg(PreviousBodyBreakoutLongOnly):
-    """Run the breakout on one of the option premiums chosen at the NIFTY open."""
+class PreviousBodyBreakoutSingleOption(PreviousBodyBreakoutLongOnly):
+    """Run the buy-only breakout on the selected option's premium candles."""
 
-    name = "previous_body_breakout_option_leg"
-    description = "Buy breakouts on the nearest-expiry NIFTY CE and PE selected 200 points ITM at 09:15 IST."
-    tags = ("NIFTY Options", "Intraday", "Long only")
-    required_execution_brokers = OPENING_EXECUTION_BROKERS
+    name = "previous_body_breakout_single_option"
+    description = "Buy breakouts on one selected NSE call or put using its own premium candles."
+    tags = ("NSE Options", "Intraday", "Long only")
+    backtest_note = "Buy-only replay of the selected option's premium candles."
 
     @classmethod
     def check_symbol(cls, symbol: str) -> None:
-        if not NIFTY_OPTION_SYMBOL.fullmatch(symbol):
-            raise ValueError("The market-open selector must bind a listed NIFTY option.")
+        if not symbol.startswith(("NSE:", "NFO:")) or not OPTION_SYMBOL.search(symbol):
+            raise ValueError("Select a listed NSE call or put option.")
 
     @classmethod
-    def rules(cls, params: PreviousBodyBreakout.Params) -> list[dict]:
-        return [
-            {"kind": "filter", "title": "09:15 IST option selection", "conditions": [
-                "Round the 09:15 NIFTY 50 opening price to the nearest 100 points, rounding halfway values up.",
-                "Select the nearest-expiry CE at ATM minus 200 and PE at ATM plus 200.",
-                "Each leg reads its own option candles and evaluates buy signals independently.",
-            ]},
-            *super().rules(params),
-        ]
+    def check_backtest_symbol(cls, symbol: str) -> None:
+        cls.check_symbol(symbol)
 
     async def on_start(self) -> None:
         await super().on_start()
@@ -498,3 +492,33 @@ class PreviousBodyBreakoutOptionLeg(PreviousBodyBreakoutLongOnly):
     async def on_clock(self, now: datetime) -> None:
         await self._load_opening_body(now)
         await super().on_clock(now)
+
+
+class PreviousBodyBreakoutOptionLeg(PreviousBodyBreakoutSingleOption):
+    """Run the breakout on one of the option premiums chosen at the NIFTY open."""
+
+    name = "previous_body_breakout_option_leg"
+    description = "Buy breakouts on the nearest-expiry NIFTY CE and PE selected 200 points ITM at 09:15 IST."
+    tags = ("NIFTY Options", "Intraday", "Long only")
+    required_execution_brokers = OPENING_EXECUTION_BROKERS
+    backtest_note = PreviousBodyBreakoutLongOnly.backtest_note
+
+    @classmethod
+    def check_symbol(cls, symbol: str) -> None:
+        if not NIFTY_OPTION_SYMBOL.fullmatch(symbol):
+            raise ValueError("The market-open selector must bind a listed NIFTY option.")
+
+    @classmethod
+    def check_backtest_symbol(cls, symbol: str) -> None:
+        PreviousBodyBreakoutLongOnly.check_backtest_symbol(symbol)
+
+    @classmethod
+    def rules(cls, params: PreviousBodyBreakout.Params) -> list[dict]:
+        return [
+            {"kind": "filter", "title": "09:15 IST option selection", "conditions": [
+                "Round the 09:15 NIFTY 50 opening price to the nearest 100 points, rounding halfway values up.",
+                "Select the nearest-expiry CE at ATM minus 200 and PE at ATM plus 200.",
+                "Each leg reads its own option candles and evaluates buy signals independently.",
+            ]},
+            *super().rules(params),
+        ]

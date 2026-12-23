@@ -55,7 +55,10 @@ from app.strategies.builtin.nifty_trailing_reversal_hedged_futures import (
 from app.strategies.builtin.nifty_trailing_reversal_itm_option_seller import (
     NiftyTrailingReversalOptimizedITMOptionSeller,
 )
-from app.strategies.builtin.previous_body_breakout import PreviousBodyBreakout, PreviousBodyBreakoutOptionLeg
+from app.strategies.builtin.previous_body_breakout import (
+    PREVIOUS_BODY_SINGLE_OPTION_KEY, PreviousBodyBreakout, PreviousBodyBreakoutOptionLeg,
+    PreviousBodyBreakoutSingleOption,
+)
 from app.strategies.builtin.smart_money_concepts_options import InternalChoch3RCalls
 from app.strategies.deployment import Deployment
 
@@ -109,6 +112,8 @@ PREVIOUS_BODY_BREAKOUT = Deployment(
 
 DEPLOYMENTS: list[Deployment] = [
     PREVIOUS_BODY_BREAKOUT,
+    replace(PREVIOUS_BODY_BREAKOUT, key=PREVIOUS_BODY_SINGLE_OPTION_KEY, strategy=PreviousBodyBreakoutSingleOption,
+            label="Previous Body Breakout · Single Option"),
     *[replace(PREVIOUS_BODY_BREAKOUT, key=key, strategy=PreviousBodyBreakoutOptionLeg,
               symbol=NIFTY_SPOT, quantity=65, label=f"Previous Body Breakout · Auto {side}")
       for side, key in PREVIOUS_BODY_LEG_KEYS.items()],

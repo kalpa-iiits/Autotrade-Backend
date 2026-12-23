@@ -54,7 +54,7 @@ from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Produc
 from app.strategies.backtest import Backtester
 from app.strategies.base import ENTRY_LEDGER_PAUSED, TIMEFRAMES, OptionEntryLimits, Strategy, Tick
 from app.strategies.broker_exit_reconciliation import EXIT_RECONCILIATION_SOURCE, attribute_broker_exits
-from app.strategies.builtin.previous_body_breakout import BODY_STOP_REASON
+from app.strategies.builtin.previous_body_breakout import BODY_STOP_REASON, PREVIOUS_BODY_SINGLE_OPTION_KEY
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import ARROW_FUTURE, NIFTY_OPTION_SYMBOL, OPTION_SYMBOL
 from app.strategies.models import StrategyInstance, StrategySignal
@@ -73,6 +73,7 @@ log = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 TERMINAL = {OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED}
 OPEN_REFERENCE_DEPLOYMENTS = {OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, *SIDES}
+PREVIOUS_BODY_OPTION_DEPLOYMENTS = {*PREVIOUS_BODY_SIDES, PREVIOUS_BODY_SINGLE_OPTION_KEY}
 OPTION_TICK = Decimal("0.05")
 # An option-chain response was just observed by CloudTrader and already contains executable
 # bid/ask fields. Reusing that very recent book avoids a redundant depth REST round trip on
@@ -3745,7 +3746,7 @@ class StrategyRunner:
         self.running[instance_id] = inst
         if service.name == "arrow" and (
             PAIR_BY_LEG.get(config.deployment_key) == OPEN_REFERENCE_TP50_KEY
-            or config.deployment_key in PREVIOUS_BODY_SIDES
+            or config.deployment_key in PREVIOUS_BODY_OPTION_DEPLOYMENTS
         ):
             context.start_crossover_dispatcher()
         for order_id in inst.pending_order_ids:
@@ -5459,13 +5460,14 @@ class StrategyRunner:
         )
         if reduces_only:
             return None  # persistence/risk limits must never stop a protective exit
-        if inst.config.deployment_key in PREVIOUS_BODY_SIDES:
+        if inst.config.deployment_key in PREVIOUS_BODY_OPTION_DEPLOYMENTS:
             if side == Side.SELL:
-                return "The auto option leg only allows sells that reduce an existing long"
-            if not self.market_open_options.can_open(inst.config):
+                return "This option strategy only allows sells that reduce an existing long"
+            if (inst.config.deployment_key in PREVIOUS_BODY_SIDES
+                    and not self.market_open_options.can_open(inst.config)):
                 return "The auto option leg is disarmed or has no current opening selection"
             if not inst.lot_size or quantity % inst.lot_size:
-                return "The auto option order must use whole exchange lots"
+                return "The option order must use whole exchange lots"
         durability_key = (inst.account_id, symbol)
         unbound = self._unbound_submission_ids.get(durability_key, {})
 
@@ -6666,7 +6668,7 @@ class StrategyRunner:
             if (not closing and inst.config.deployment_key in PREVIOUS_BODY_SIDES
                     and not self.market_open_options.can_open(inst.config)):
                 raise OrderError("The auto option leg was disarmed or its opening selection expired")
-            if ((opening or inst.config.deployment_key in PREVIOUS_BODY_SIDES) and not closing and
+            if ((opening or inst.config.deployment_key in PREVIOUS_BODY_OPTION_DEPLOYMENTS) and not closing and
                     (self._shutting_down or self.running.get(inst.id) is not inst)):
                 raise OrderError("The opening strategy stopped before entry dispatch")
             if not closing and basket_entry is not None:
@@ -6730,7 +6732,7 @@ class StrategyRunner:
                 inst.account_id, prepared_key[1], worker, started_ns, elapsed_ns,
                 timing["submission_arrow_sdk_timing_origin"],
             )
-            if signal.reason == BODY_STOP_REASON and inst.config.deployment_key in PREVIOUS_BODY_SIDES:
+            if signal.reason == BODY_STOP_REASON and inst.config.deployment_key in PREVIOUS_BODY_OPTION_DEPLOYMENTS:
                 paths = submission_trace.values.get("target_cancel_confirmation", {}) if submission_trace else {}
                 db.order_timing_log.info(
                     "arrow_breakout_stop_sdk account_id=%s client_order_id=%s symbol=%s worker=%s "
@@ -7187,7 +7189,7 @@ class StrategyRunner:
         trace = inst.execution_trace
         try:
             symbol = self._order_symbols.get((inst.account_id, order_id), inst.symbol)
-            protective_target = (inst.config.deployment_key in PREVIOUS_BODY_SIDES
+            protective_target = (inst.config.deployment_key in PREVIOUS_BODY_OPTION_DEPLOYMENTS
                                  and self._order_closing.get((inst.account_id, order_id)) is True)
             order = await self.service(inst.account_id).cancel_order(
                 order_id, wait_for_order_record=not self._opening_leg(inst, symbol),
