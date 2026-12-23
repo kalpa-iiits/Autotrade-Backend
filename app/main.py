@@ -26,6 +26,7 @@ from app.auth.throttle import LoginThrottle
 from app.core import db
 from app.core.config import obsolete_settings, production_config_errors, settings
 from app.core.execution_affinity import execution_tuning
+from app.core.execution_gc import execution_gc
 from app.core.instance_lock import InstanceLock, lock_path
 from app.orders.router import router as orders_router
 from app.strategies import deployments
@@ -44,7 +45,7 @@ async def lifespan(app: FastAPI):
     lock.acquire()  # one server process only: see app/core/instance_lock.py
     try:
         with execution_tuning(settings):
-            async with _services(app):
+            async with execution_gc(settings), _services(app):
                 yield
     finally:
         lock.release()

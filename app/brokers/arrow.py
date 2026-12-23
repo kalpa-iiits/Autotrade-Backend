@@ -32,6 +32,7 @@ from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Positi
 log = logging.getLogger(__name__)
 PLACEMENT_WORKERS = 2
 TICKS_PER_TURN = 8
+ORDER_BOOK_ROWS_PER_TURN = 32
 IST = ZoneInfo("Asia/Kolkata")
 SEGMENTS = {
     "NSECM": (Exchange.NSE, 0),
@@ -61,6 +62,21 @@ STATUSES = {
 
 class ArrowOrderSocket(VerifiedArrowSocket, OrderStream):
     pass
+
+
+@dataclass
+class ProtectiveCancel:
+    ready: asyncio.Future[None]
+    observed: Order | None = None
+
+    def wake(self) -> None:
+        if not self.ready.done():
+            self.ready.set_result(None)
+
+    def request_finished(self, pending: asyncio.Future) -> None:
+        if not pending.cancelled():
+            pending.exception()  # The stream can have confirmed the cancel before this reply.
+        self.wake()
 
 
 @dataclass(frozen=True)
@@ -189,6 +205,13 @@ class ArrowBroker(Broker):
             initializer=pin_arrow_placement_worker if placement_cpu is not None else None,
             initargs=(placement_cpu,),
         )
+        # A confirmed target can release its stop while the cancel HTTP reply
+        # is still pending. Keep those requests out of the placement pool.
+        self._protective_cancel_executor = ThreadPoolExecutor(
+            max_workers=PLACEMENT_WORKERS, thread_name_prefix="arrow-protective-cancel",
+            initializer=pin_arrow_placement_worker if placement_cpu is not None else None,
+            initargs=(placement_cpu,),
+        )
         self._symbols: set[str] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._updates: asyncio.Queue[dict] = asyncio.Queue()
@@ -198,7 +221,7 @@ class ArrowBroker(Broker):
         self._order_connected = False
         self._depth = ArrowDepthFeed(app_id, token, self._resolve, self._on_tick)
         self._socket = ArrowOrderSocket(ConnectionConfig(appID=app_id, token=token))
-        self._protective_cancel_updates: dict[str, Order | None] = {}
+        self._protective_cancel_updates: dict[str, ProtectiveCancel] = {}
         self._socket.on_order_update = lambda row: self._schedule(self._receive_order_update, row)
         self._socket.on_connect = lambda: self._schedule(self._order_connection, True)
         self._socket.on_disconnect = lambda: self._schedule(self._order_connection, False)
@@ -263,14 +286,17 @@ class ArrowBroker(Broker):
             raise MissingCredentials("Arrow could not validate your session. Log in again.") from None
         self._loop = asyncio.get_running_loop()
         # Start every placement thread before this account can accept a signal.
-        ready = Barrier(PLACEMENT_WORKERS, timeout=5)
+        executors = (self._placement_executor, self._protective_cancel_executor)
+        ready = Barrier(PLACEMENT_WORKERS * len(executors), timeout=5)
         try:
             await asyncio.gather(*(
-                self._loop.run_in_executor(self._placement_executor, ready.wait)
+                self._loop.run_in_executor(executor, ready.wait)
+                for executor in executors
                 for _ in range(PLACEMENT_WORKERS)
             ))
         except BaseException:
-            self._placement_executor.shutdown(wait=False, cancel_futures=True)
+            for executor in executors:
+                executor.shutdown(wait=False, cancel_futures=True)
             self._client.req_session.close()
             raise
         self._tasks = [asyncio.create_task(self._consume_orders()), asyncio.create_task(self._consume_ticks())]
@@ -278,8 +304,10 @@ class ArrowBroker(Broker):
 
     async def stop(self) -> None:
         # Let placement calls finish before closing the SDK session or draining updates.
-        self._placement_executor.shutdown(wait=False)
-        await asyncio.to_thread(self._placement_executor.shutdown)
+        executors = (self._placement_executor, self._protective_cancel_executor)
+        for executor in executors:
+            executor.shutdown(wait=False)
+        await asyncio.gather(*(asyncio.to_thread(executor.shutdown) for executor in executors))
         self._loop = None
         self._symbols.clear()
         await self._depth.stop()
@@ -308,17 +336,19 @@ class ArrowBroker(Broker):
 
     def _receive_order_update(self, row: dict) -> None:
         order_id = str(row.get("id", ""))
-        if order_id in self._protective_cancel_updates:
+        if (cancel := self._protective_cancel_updates.get(order_id)) is not None:
             try:
                 order = parse_order(row)
             except (KeyError, TypeError, ValueError):
                 pass  # The regular stream consumer reports invalid updates.
             else:
-                previous = self._protective_cancel_updates[order_id] or self._orders.get(order_id)
+                previous = cancel.observed or self._orders.get(order_id)
                 if previous is None or not moves_backwards(
                     previous.status, previous.filled_quantity, order.status, order.filled_quantity,
                 ):
-                    self._protective_cancel_updates[order_id] = order
+                    cancel.observed = order
+                    if order.status == OrderStatus.CANCELLED and order.filled_quantity == 0:
+                        cancel.wake()
         self._updates.put_nowait(row)
 
     async def _consume_orders(self) -> None:
@@ -620,29 +650,34 @@ class ArrowBroker(Broker):
         on_confirmation_path: Callable[[str], None] | None = None,
     ) -> Order:
         self._validate_order_id(order_id)
-        executor = self._placement_executor if protective else None
-        capture_update = protective and order_id not in self._protective_cancel_updates
-        if capture_update:
-            self._protective_cancel_updates[order_id] = None
-        streamed = None
+        executor = self._protective_cancel_executor if protective else None
+        cancel = None
+        if protective and order_id not in self._protective_cancel_updates:
+            cancel = ProtectiveCancel(asyncio.get_running_loop().create_future())
+            self._protective_cancel_updates[order_id] = cancel
         try:
-            await self._write(self._client.cancel_order, order_id=order_id, executor=executor)
-        finally:
-            if capture_update:
-                streamed = self._protective_cancel_updates.pop(order_id)
-        # Use a terminal socket update received during this cancel, even when its
-        # ledger consumer is busy. Fall back to REST immediately otherwise.
-        known = self._orders.get(order_id)
-        if (streamed is not None and streamed.status == OrderStatus.CANCELLED and streamed.filled_quantity == 0
-                and (known is None or known.filled_quantity == 0)):
-            order = streamed
-            if on_confirmation_path is not None:
-                on_confirmation_path("stream")
-        else:
-            if on_confirmation_path is not None:
-                on_confirmation_path("rest")
-            order = parse_order(await self._order_row(order_id, executor=executor))
+            pending = await self._queue_write(self._client.cancel_order, order_id=order_id, executor=executor)
+            if cancel is not None:
+                pending.add_done_callback(cancel.request_finished)
+                await cancel.ready
+            streamed = cancel.observed if cancel is not None else None
             known = self._orders.get(order_id)
+            if (streamed is not None and streamed.status == OrderStatus.CANCELLED and streamed.filled_quantity == 0
+                    and (known is None or known.filled_quantity == 0)):
+                # The stream confirms the exact target is terminal. The HTTP reply adds
+                # no protection here and may still be waiting on the SDK or the event loop.
+                order = streamed
+                if on_confirmation_path is not None:
+                    on_confirmation_path("stream")
+            else:
+                await self._write_result(pending)
+                if on_confirmation_path is not None:
+                    on_confirmation_path("rest")
+                order = parse_order(await self._order_row(order_id, executor=executor))
+                known = self._orders.get(order_id)
+        finally:
+            if cancel is not None:
+                self._protective_cancel_updates.pop(order_id)
         # Only a confirmed zero-fill cancellation can release the target before ledger delivery.
         # A fill racing the cancel retains the ordinary durability barrier.
         defer_record = (protective and order.id == order_id
@@ -667,8 +702,13 @@ class ArrowBroker(Broker):
     async def get_orders(self) -> list[Order]:
         await self._order_limit.acquire()
         rows = await self._read(self._client.get_order_book)
+        orders = []
         try:
-            orders = [parse_order(row) for row in rows]
+            for index, row in enumerate(rows):
+                if index and index % ORDER_BOOK_ROWS_PER_TURN == 0:
+                    # A large background snapshot can arrive alongside a stop confirmation.
+                    await asyncio.sleep(0)
+                orders.append(parse_order(row))
         except (KeyError, TypeError, ValueError):
             raise OrderError("Arrow sent an unrecognized order book response") from None
         self._unknown_tags.difference_update(order.client_order_id for order in orders)

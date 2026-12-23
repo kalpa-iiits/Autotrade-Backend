@@ -326,7 +326,10 @@ class BrokerService:
                     orders = await broker.get_orders()
                 known = await recorded_states(self.account_id, [o.id for o in orders])
                 replayed = 0
-                for order in orders:
+                for index, order in enumerate(orders):
+                    if self.name == "arrow" and index and index % 32 == 0:
+                        # Comparisons that skip an unchanged order do not otherwise yield.
+                        await asyncio.sleep(0)
                     if self.broker is not broker:
                         return replayed
                     state = _state(order)

@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 from contextlib import nullcontext
 from datetime import datetime, timedelta
-from threading import current_thread
+from threading import Event, current_thread
 from time import monotonic_ns
 from unittest.mock import AsyncMock
 
@@ -10,6 +10,7 @@ import pytest
 
 from app.accounts import registry, store
 from app.brokers import create_broker
+from app.brokers import arrow
 from app.brokers.arrow import TICKS_PER_TURN, ArrowBroker, ArrowOrderSocket, parse_contracts
 from app.core.config import settings
 from tests.conftest import run, runtime, sign_in
@@ -93,7 +94,7 @@ class FakeArrow:
         self.orders[-1] |= {"orderStatus": "CANCELLED"}
 
 
-def test_arrow_warms_both_placement_workers_with_cpu_affinity(monkeypatch):
+def test_arrow_warms_placement_and_protective_cancel_workers_with_cpu_affinity(monkeypatch):
     workers = {}
     monkeypatch.setattr("app.brokers.arrow.new_client", lambda *_: FakeArrow())
     monkeypatch.setattr("app.brokers.arrow.pin_arrow_placement_worker",
@@ -105,7 +106,10 @@ def test_arrow_warms_both_placement_workers_with_cpu_affinity(monkeypatch):
         broker = ArrowBroker("app", "token", "TRADER1", placement_cpu=1)
         await broker.start()
         try:
-            assert workers == {"arrow-placement_0": 1, "arrow-placement_1": 1}
+            assert workers == {
+                "arrow-placement_0": 1, "arrow-placement_1": 1,
+                "arrow-protective-cancel_0": 1, "arrow-protective-cancel_1": 1,
+            }
         finally:
             await broker.stop()
 
@@ -114,13 +118,15 @@ def test_arrow_warms_both_placement_workers_with_cpu_affinity(monkeypatch):
 
 @pytest.mark.parametrize("filled", [0, 25])
 @pytest.mark.parametrize("stream_update", [False, True])
-def test_protective_arrow_cancel_uses_placement_workers_and_preserves_fill_barrier(
+def test_protective_arrow_cancel_confirms_from_stream_or_rest_and_preserves_fill_barrier(
     monkeypatch, filled, stream_update,
 ):
     sdk = FakeArrow()
     monkeypatch.setattr("app.brokers.arrow.new_client", lambda *_: sdk)
     broker = ArrowBroker("app", "token", "TRADER1")
     workers = []
+    ack_release = Event()
+    use_stream = stream_update and not filled
 
     def cancel(order_id):
         workers.append(current_thread().name)
@@ -130,6 +136,8 @@ def test_protective_arrow_cancel_uses_placement_workers_and_preserves_fill_barri
             if filled:
                 # An out-of-order zero-fill update cannot erase a fill already seen.
                 broker._socket.on_order_update(order_row(order_id) | {"cumulativeFillQty": 0})
+            elif use_stream:
+                assert ack_release.wait(5)
 
     def order_row(order_id):
         return {
@@ -150,18 +158,22 @@ def test_protective_arrow_cancel_uses_placement_workers_and_preserves_fill_barri
 
     async def scenario():
         broker._loop = asyncio.get_running_loop()
-        return await broker.cancel_order("target", protective=True, on_confirmation_path=paths.append)
+        return await asyncio.wait_for(
+            broker.cancel_order("target", protective=True, on_confirmation_path=paths.append), timeout=2,
+        )
 
     paths = []
     try:
         order = asyncio.run(scenario())
     finally:
+        ack_release.set()
+        broker._protective_cancel_executor.shutdown()
         broker._placement_executor.shutdown()
 
     assert order.filled_quantity == filled
-    assert paths == ["stream" if stream_update and not filled else "rest"]
-    assert len(workers) == (1 if stream_update and not filled else 2)
-    assert all(name.startswith("arrow-placement") for name in workers)
+    assert paths == ["stream" if use_stream else "rest"]
+    assert len(workers) == (1 if use_stream else 2)
+    assert all(name.startswith("arrow-protective-cancel_") for name in workers)
     assert not broker._protective_cancel_updates
     record.assert_awaited_once_with(order, wait_for_deferred=bool(filled))
 
@@ -221,6 +233,46 @@ def test_arrow_tick_burst_yields_without_reordering_ticks(monkeypatch):
         finally:
             consumer.cancel()
             await asyncio.gather(consumer, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_arrow_order_book_yields_to_a_cancel_stream_update(monkeypatch):
+    monkeypatch.setattr(arrow, "new_client", lambda *_: FakeArrow())
+    broker = ArrowBroker("app", "token", "TRADER1")
+    parsed = []
+    parse_order = arrow.parse_order
+    row = {
+        "id": "target", "exchange": "NFO", "symbol": "NIFTY29DEC26C24000",
+        "orderStatus": "CANCELLED", "transactionType": "S", "order": "LMT",
+        "quantity": 65, "price": 300, "product": "I", "cumulativeFillQty": 0,
+    }
+    rows = [row | {"id": str(i)} for i in range(arrow.ORDER_BOOK_ROWS_PER_TURN + 1)]
+
+    def inspect_parse(item):
+        parsed.append(item["id"])
+        return parse_order(item)
+
+    async def read(_method):
+        broker._socket.on_order_update(row)
+        return rows
+
+    async def scenario():
+        broker._loop = asyncio.get_running_loop()
+        receive = broker._receive_order_update
+        parsed_at_confirmation = []
+
+        def inspect_receive(update):
+            parsed_at_confirmation.append(len(parsed))
+            receive(update)
+
+        monkeypatch.setattr(broker, "_receive_order_update", inspect_receive)
+        monkeypatch.setattr(broker, "_read", read)
+        monkeypatch.setattr(arrow, "parse_order", inspect_parse)
+        orders = await broker.get_orders()
+        assert [order.id for order in orders] == [item["id"] for item in rows]
+        assert parsed_at_confirmation == [arrow.ORDER_BOOK_ROWS_PER_TURN]
+        assert broker._updates.get_nowait()["id"] == "target"
 
     asyncio.run(scenario())
 

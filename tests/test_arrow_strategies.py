@@ -396,7 +396,8 @@ def test_previous_body_auto_stop_uses_arrow_exit_dispatcher_without_blocking_tic
         order = sdk.calls[-1]
         assert str(order["transaction_type"]) == "S" and order["quantity"] == 65
         assert [action for action, _ in sdk_actions] == ["cancel", "confirm", "sell"]
-        assert all(thread.startswith("arrow-placement_") for _, thread in sdk_actions)
+        assert all(thread.startswith("arrow-protective-cancel_") for _, thread in sdk_actions[:2])
+        assert sdk_actions[-1][1].startswith("arrow-placement_")
         stop, = [record for record in caplog.records if record.msg.startswith("arrow_breakout_stop_sdk ")]
         _, tag, symbol, worker, sdk_started_ns, signal_to_sdk_ns, paths = stop.args
         assert (tag, symbol, worker) == (order["remarks"], CALL, sdk_actions[-1][1])
