@@ -446,6 +446,8 @@ class PreviousBodyBreakoutSingleOption(PreviousBodyBreakoutLongOnly):
 
     async def on_start(self) -> None:
         await super().on_start()
+        if getattr(self.ctx, "strategy_state", None) is None:
+            return  # Candle replay initializes the body from historical data.
         now = utcnow().astimezone(IST)
         self._opening_start = datetime.combine(now.date(), MARKET_OPEN, IST)
         self._opening_end = self._opening_start + self._interval

@@ -9,7 +9,9 @@ from app.brokers.base import Candle
 from app.orders.schemas import OrderStatus, OrderType, Side
 from app.strategies import runner as runner_module
 from app.strategies.backtest import Simulation
-from app.strategies.builtin.previous_body_breakout import IST, SQUARE_OFF_REASON, TARGET_REASON
+from app.strategies.builtin.previous_body_breakout import (
+    IST, PREVIOUS_BODY_SINGLE_OPTION_KEY, SQUARE_OFF_REASON, TARGET_REASON,
+)
 from app.strategies.deployments import DEPLOYMENTS
 from tests.conftest import ACCOUNT, run, runtime
 from tests.test_strategies import AUTH, SYM, deploy, start_strategy  # noqa: F401
@@ -120,8 +122,11 @@ def test_catalog_deployment_and_strategy_tester_expose_all_timeframes(deploy):
         assert (response.json()["timeframe"], response.json()["status"]) == (timeframe, "stopped")
 
 
-def test_strategy_tester_replays_buy_only_with_same_candle_reentry(deploy, monkeypatch):
-    client = deploy(replace(DEPLOYMENT, symbol=SYM))
+@pytest.mark.parametrize("key", [DEPLOYMENT.key, PREVIOUS_BODY_SINGLE_OPTION_KEY])
+def test_strategy_tester_replays_buy_only_with_same_candle_reentry(deploy, monkeypatch, key):
+    symbol = "NFO:NIFTY29DEC26C25300" if key == PREVIOUS_BODY_SINGLE_OPTION_KEY else "NSE:NIFTY25JAN24000CE"
+    deployment = replace(next(dep for dep in DEPLOYMENTS if dep.key == key), symbol=symbol)
+    client = deploy(deployment)
     broker = runtime(client).service.broker
     opening = (datetime.now(IST) - timedelta(days=1)).replace(hour=9, minute=15, second=0, microsecond=0)
     candles = [
@@ -134,10 +139,9 @@ def test_strategy_tester_replays_buy_only_with_same_candle_reentry(deploy, monke
             candles if resolution == "1" and start <= opening.date() <= end else []
         ),
     ))
-    symbol = "NSE:NIFTY25JAN24000CE"
     params = {"account_id": ACCOUNT, "symbol": symbol, "timeframe": "1m",
               "start": opening.date(), "end": opening.date()}
-    response = client.get(f"/api/strategies/catalog/{DEPLOYMENT.key}/performance", params=params, headers=AUTH)
+    response = client.get(f"/api/strategies/catalog/{key}/performance", params=params, headers=AUTH)
     assert response.status_code == 200, response.text
     report = response.json()
     assert report["symbol"] == symbol
@@ -146,7 +150,7 @@ def test_strategy_tester_replays_buy_only_with_same_candle_reentry(deploy, monke
     assert first_trade["direction"] == second_trade["direction"] == "LONG"
     assert first_trade["exit_price"] == 800
     assert first_trade["exit_at"][:16] == second_trade["entry_at"][:16]
-    assert client.app.state.strategy_runner.deployments[DEPLOYMENT.key].strategy is DEPLOYMENT.strategy
+    assert client.app.state.strategy_runner.deployments[key].strategy is deployment.strategy
 
 
 @pytest.mark.parametrize("timeframe, minutes, cutoff_minute", TIMEFRAME_CASES)
