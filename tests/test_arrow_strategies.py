@@ -321,12 +321,13 @@ def test_previous_body_breakout_queues_arrow_inline_from_the_order_action(deploy
 def test_previous_body_option_stop_uses_arrow_exit_dispatcher_without_blocking_ticks(
     deploy, monkeypatch, eager, caplog, key,
 ):
+    single_option = key == body.PREVIOUS_BODY_SINGLE_OPTION_KEY
     deployment = replace(next(item for item in DEPLOYMENTS if item.key == key), symbol=CALL)
     client = deploy(deployment)
     account_id, sdk, broker = connect_arrow(client, monkeypatch)
     opening = datetime(2026, 12, 22, 9, 15, tzinfo=START.tzinfo)
     monkeypatch.setattr(broker, "get_history", AsyncMock(return_value=[Candle(opening, 100, 104, 99, 101)]))
-    if key == body.PREVIOUS_BODY_SINGLE_OPTION_KEY:
+    if single_option:
         response = client.post("/api/strategies", headers=AUTH, json={
             "deployment_key": key, "account_id": account_id, "symbol": CALL, "timeframe": "1m",
         })
@@ -341,6 +342,7 @@ def test_previous_body_option_stop_uses_arrow_exit_dispatcher_without_blocking_t
     now = opening + timedelta(seconds=1)
     for module in (body, db, broker_service, strategy_runner):
         monkeypatch.setattr(module, "utcnow", lambda: now)
+    monkeypatch.setattr(broker_base, "_now", lambda: now)
 
     async def scenario():
         nonlocal now
@@ -349,7 +351,7 @@ def test_previous_body_option_stop_uses_arrow_exit_dispatcher_without_blocking_t
                 row = await session.get(StrategyInstance, instance_id)
                 row.auto_armed = True
                 row.strategy_state = {"selection_day": opening.date().isoformat(), "contract": CALL}
-        await runner.start(instance_id, manual_start=key == body.PREVIOUS_BODY_SINGLE_OPTION_KEY)
+        await runner.start(instance_id, manual_start=single_option)
         inst = runner.running[instance_id]
         ctx = inst.strategy.ctx
         now = opening + timedelta(minutes=1, seconds=1)
@@ -362,21 +364,30 @@ def test_previous_body_option_stop_uses_arrow_exit_dispatcher_without_blocking_t
         assert inst.position == 65
         await runner.on_tick(account_id, CALL, 101.10, at=now)
         await runner.drain()
-        assert len(sdk.calls) == 2  # The entry and its resting target.
+        submitted = 1 if single_option else 2
+        assert len(sdk.calls) == submitted
 
         entered = asyncio.Event()
         release = asyncio.Event()
         sdk_actions = []
         cancel = ctx.cancel_managed_limits
+        close_position = ctx.close_position
         place = sdk.place_order
         cancel_order = sdk.cancel_order
         order_details = sdk.get_order_details
 
-        async def blocked_cancel(reason):
+        async def pause_exit_dispatcher():
             assert asyncio.current_task().get_name() == f"crossover-arm-{instance_id}"
             entered.set()
             await release.wait()
+
+        async def blocked_cancel(reason):
+            await pause_exit_dispatcher()
             await cancel(reason)
+
+        async def blocked_close(*args, **kwargs):
+            await pause_exit_dispatcher()
+            await close_position(*args, **kwargs)
 
         def record_thread(name, method):
             def call(*args, **kwargs):
@@ -384,12 +395,20 @@ def test_previous_body_option_stop_uses_arrow_exit_dispatcher_without_blocking_t
                 return method(*args, **kwargs)
             return call
 
-        monkeypatch.setattr(ctx, "cancel_managed_limits", blocked_cancel)
+        if single_option:
+            monkeypatch.setattr(ctx, "close_position", blocked_close)
+        else:
+            monkeypatch.setattr(ctx, "cancel_managed_limits", blocked_cancel)
         monkeypatch.setattr(sdk, "cancel_order", record_thread("cancel", cancel_order))
         monkeypatch.setattr(sdk, "get_order_details", record_thread("confirm", order_details))
         monkeypatch.setattr(sdk, "place_order", record_thread("sell", place))
         now += timedelta(seconds=1)
         await runner.on_tick(account_id, CALL, 100, at=now)
+        if single_option:
+            await asyncio.wait_for(inst.ticks.join(), 2)
+            assert ctx.opening_exit_action is None and len(sdk.calls) == submitted
+            now = opening + timedelta(minutes=2)
+            inst.enqueue(strategy_runner.Clock(now))
         try:
             await asyncio.wait_for(entered.wait(), 2)
             exit_action = ctx.opening_exit_action
@@ -397,22 +416,22 @@ def test_previous_body_option_stop_uses_arrow_exit_dispatcher_without_blocking_t
             await asyncio.wait_for(inst.ticks.join(), 2)
             assert inst.last_price == 99
             assert ctx.opening_exit_action is exit_action
-            assert len(sdk.calls) == 2
+            assert len(sdk.calls) == submitted
         finally:
             released_ns = monotonic_ns()
             release.set()
         await asyncio.wait_for(exit_action, 2)
-        assert len(sdk.calls) == 3
+        assert len(sdk.calls) == submitted + 1
         order = sdk.calls[-1]
         assert str(order["transaction_type"]) == "S" and order["quantity"] == 65
-        assert [action for action, _ in sdk_actions] == ["cancel", "confirm", "sell"]
-        assert all(thread.startswith("arrow-protective-cancel_") for _, thread in sdk_actions[:2])
+        assert [action for action, _ in sdk_actions] == (["sell"] if single_option else ["cancel", "confirm", "sell"])
+        assert all(thread.startswith("arrow-protective-cancel_") for _, thread in sdk_actions[:-1])
         assert sdk_actions[-1][1].startswith("arrow-placement_")
         stop, = [record for record in caplog.records if record.msg.startswith("arrow_breakout_stop_sdk ")]
         _, tag, symbol, worker, sdk_started_ns, signal_to_sdk_ns, paths = stop.args
         assert (tag, symbol, worker) == (order["remarks"], CALL, sdk_actions[-1][1])
         assert sdk_started_ns - signal_to_sdk_ns < released_ns < sdk_started_ns
-        assert paths == {str(sdk.orders[1]["id"]): "rest"}
+        assert paths == ({} if single_option else {str(sdk.orders[1]["id"]): "rest"})
         sql_starts = [record.args[4] for record in caplog.records
                       if record.msg.startswith("arrow_order_sql_start") and record.args[1] == tag]
         assert sql_starts and sdk_started_ns < min(sql_starts)
