@@ -53,9 +53,7 @@ from app.orders.models import OrderRecord
 from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Product, Side, moves_backwards
 from app.strategies.backtest import Backtester
 from app.strategies.base import ENTRY_LEDGER_PAUSED, TIMEFRAMES, OptionEntryLimits, Strategy, Tick
-from app.strategies.broker_exit_reconciliation import (
-    EXIT_RECONCILIATION_SOURCE, attribute_broker_exits, strategy_filled_quantity,
-)
+from app.strategies.broker_exit_reconciliation import EXIT_RECONCILIATION_SOURCE, attribute_broker_exits
 from app.strategies.builtin.previous_body_breakout import BODY_STOP_REASON, PREVIOUS_BODY_SINGLE_OPTION_KEY
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import ARROW_FUTURE, NIFTY_OPTION_SYMBOL, OPTION_SYMBOL
@@ -7492,7 +7490,7 @@ class StrategyRunner:
             rows = (await s.execute(
                 select(
                     StrategySignal.instance_id, StrategySignal.symbol, OrderRecord.id,
-                    OrderRecord.side, strategy_filled_quantity(), OrderRecord.status,
+                    OrderRecord.side, OrderRecord.filled_quantity, OrderRecord.status,
                     StrategyInstance.deployment_key,
                 )
                 .join(StrategyInstance, StrategyInstance.id == StrategySignal.instance_id)
@@ -8095,7 +8093,7 @@ class StrategyRunner:
         async with db.session() as s:
             rows = (await s.execute(
                 select(OrderRecord.id, OrderRecord.symbol, OrderRecord.side, OrderRecord.filled_quantity,
-                       strategy_filled_quantity(), OrderRecord.status, OrderRecord.filled_price, first_fill_at)
+                       OrderRecord.status, OrderRecord.filled_price, first_fill_at)
                 .join(StrategySignal, (StrategySignal.order_id == OrderRecord.id)
                       & (OrderRecord.account_id == config.account_id))
                 .where(StrategySignal.instance_id == config.id, StrategySignal.outcome == "placed")
@@ -8104,8 +8102,8 @@ class StrategyRunner:
         position, positions, filled, pending = 0, {}, {}, set()
         auxiliary_entry_order_ids: dict[str, list[str]] = {}
         last_fill, entry_fill_at, entry_order_id = None, None, None
-        for order_id, symbol, side, broker_qty, qty, status, fill_price, first_fill in rows:
-            filled[order_id] = broker_qty or 0
+        for order_id, symbol, side, qty, status, fill_price, first_fill in rows:
+            filled[order_id] = qty or 0
             delta = (qty or 0) if side == Side.BUY.value else -(qty or 0)
             previous_symbol = positions.get(symbol, 0)
             updated_symbol = previous_symbol + delta
