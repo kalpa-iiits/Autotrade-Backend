@@ -426,6 +426,36 @@ def test_broker_exit_with_mixed_position_ownership_is_not_attributed(deploy):
     assert len(signals(c, inst["id"])) == 1
 
 
+def test_single_option_recovers_only_its_share_of_a_combined_broker_exit(deploy):
+    from app.strategies.builtin.previous_body_breakout import PREVIOUS_BODY_SINGLE_OPTION_KEY
+
+    c = deploy(dep(PREVIOUS_BODY_SINGLE_OPTION_KEY, quantity=2))
+    inst = start_strategy(c, PREVIOUS_BODY_SINGLE_OPTION_KEY)
+    SCRIPT.append(("buy",))
+    tick(c)
+    runner = c.app.state.strategy_runner
+    service = c.app.state.accounts.get(1).service
+    service.name = "fyers"
+    manual_buy, combined_sell = [
+        run(c, service.broker.place_order, PlaceOrder(
+            action="place_order", symbol=SYM, quantity=quantity, side=side, order_type=OrderType.MARKET,
+        ))
+        for side, quantity in [(Side.BUY, 1), (Side.SELL, 3)]
+    ]
+    run(c, runner._reconcile_running)
+    run(c, runner._retry_one, inst["id"])
+    assert runner.running[inst["id"]].position == 0
+    attributed = [s for s in signals(c, inst["id"]) if s["reason"] == "Reconciled broker exit"]
+    assert [(s["order_id"], s["quantity"]) for s in attributed] == [(combined_sell.id, 2)]
+    assert manual_buy.id not in {s["order_id"] for s in signals(c, inst["id"])}
+    assert service.broker.orders[combined_sell.id].filled_quantity == 3
+
+    run(c, runner.stop, inst["id"], "running")
+    run(c, runner.resume)
+    assert runner.running[inst["id"]].position == 0
+    assert len(signals(c, inst["id"])) == 2
+
+
 def test_stopping_by_hand_ends_the_retries(deploy, monkeypatch):
     c = deploy(dep("hand-stop"))
     inst = start_strategy(c, "hand-stop")

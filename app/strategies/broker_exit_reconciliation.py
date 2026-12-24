@@ -2,17 +2,26 @@
 
 from collections import defaultdict
 
-from sqlalchemy import or_, select
+from sqlalchemy import case, or_, select
 
 from app.core import db
 from app.core.db import utcnow
 from app.orders.models import OrderRecord
 from app.orders.schemas import Order, OrderStatus, Side
+from app.strategies.builtin.previous_body_breakout import PREVIOUS_BODY_SINGLE_OPTION_KEY
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.trades.models import Fill, Position, PositionFill
 
 
 EXIT_RECONCILIATION_SOURCE = "broker_exit_reconciliation"
+
+
+def strategy_filled_quantity():
+    """A broker exit can include units owned outside this strategy."""
+    return case(
+        (StrategySignal.timings["source"].as_string() == EXIT_RECONCILIATION_SOURCE, StrategySignal.quantity),
+        else_=OrderRecord.filled_quantity,
+    )
 
 
 async def attribute_broker_exits(
@@ -81,19 +90,35 @@ async def _exit_signals(session, config, symbol, quantity, orders):
                 return []
             owners[signal.order_id] = signal.instance_id
 
+    # The opt-in is limited to a fully closed Single Option position with one
+    # combined exit, exactly one strategy owner, and separate manual entry fills.
+    entry_side = Side.BUY if side == Side.SELL else Side.SELL
+    manual_units = 0
+    owned_units = 0
+    owned_exit = False
     exits = defaultdict(list)
     for role, allocated, fill in allocations:
         if fill.account_id != config.account_id or fill.symbol != symbol:
             return []
         owner = owners.get(fill.order_id)
         if owner == config.id:
+            if role == "entry" and allocated == fill.quantity and fill.side == entry_side.value:
+                owned_units += allocated
+            else:
+                owned_exit = True
             continue
-        # Manual entries, other strategies, and fills that also opened a position
-        # make attribution ambiguous. Only allocate complete, otherwise unowned exits.
-        if owner is not None or role != "exit" or allocated != fill.quantity or fill.side != side.value:
+        if owner is not None or allocated != fill.quantity:
+            return []
+        if (config.deployment_key == PREVIOUS_BODY_SINGLE_OPTION_KEY and
+                role == "entry" and fill.side == entry_side.value):
+            manual_units += allocated
+            continue
+        if role != "exit" or fill.side != side.value:
             return []
         exits[fill.order_id].append(fill)
-    if sum(fill.quantity for fills in exits.values() for fill in fills) != abs(quantity):
+    if sum(fill.quantity for fills in exits.values() for fill in fills) != abs(quantity) + manual_units:
+        return []
+    if manual_units and (owned_exit or owned_units != abs(quantity) or len(exits) != 1):
         return []
 
     recovered = []
@@ -110,7 +135,7 @@ async def _exit_signals(session, config, symbol, quantity, orders):
         ):
             return []
         recovered.append(StrategySignal(
-            instance_id=config.id, symbol=symbol, side=side.value, quantity=filled,
+            instance_id=config.id, symbol=symbol, side=side.value, quantity=filled - manual_units,
             at=max(fill.filled_at for fill in fills), broker=record.broker, order_id=order_id,
             outcome="placed", reason="Reconciled broker exit",
             message="Existing broker exit fill attributed from the account ledger",
