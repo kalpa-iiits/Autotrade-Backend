@@ -65,7 +65,6 @@ class PreviousBodyBreakout(Strategy):
     clock_interval = 1.0
     backtest_uses_execution_candles = False
     buy_only = False
-    close_only_exits = False
     backtest_note = (
         "Replay uses the chart candle's assumed price path. Live orders use the selected instrument's "
         "tick feed and actual broker fills. Entry triggers and reversal stops are monitored by Autotrade."
@@ -95,13 +94,7 @@ class PreviousBodyBreakout(Strategy):
                 f"Buy one tick above the previous candle body's high with a {params.max_chase_points:g}-point chase cap.",
             ]},
         ]
-        if cls.close_only_exits:
-            entries[0]["conditions"].append("Allow at most one entry per candle.")
-            exit_rule = {"kind": "exit", "title": "Candle-close stop and target", "conditions": [
-                "Sell if the candle closes at or below the previous candle's body low.",
-                "Sell if the candle closes at least 200 points above the entry fill.",
-            ]}
-        elif cls.buy_only:
+        if cls.buy_only:
             exit_rule = {"kind": "exit", "title": "Body stop and target", "conditions": [
                 "Sell the open long at the previous body low. The stop updates on each confirmed candle.",
                 "The target is 200 points above the entry fill.",
@@ -132,15 +125,10 @@ class PreviousBodyBreakout(Strategy):
             sizing += " Replay uses buy-only entries on the selected instrument."
         else:
             sizing += " Reversals close and open the opposite position in one simulated order."
-        fills = (
-            "Opening gaps use the opening quote. Stops and targets fill at the candle close."
-            if cls.close_only_exits else
-            "Opening gaps use the opening quote. Between candle prices, stop and limit touches use their order prices."
-        )
         return (
             sizing,
             "The open visits the nearer extreme first, then the other extreme, then the close.",
-            fills,
+            "Opening gaps use the opening quote. Between candle prices, stop and limit touches use their order prices.",
             "Replay excludes order-book depth, partial fills, slippage, commission and taxes.",
         )
 
@@ -155,9 +143,6 @@ class PreviousBodyBreakout(Strategy):
         self._armed = False
         self._activated: set[int] = set()
         self._entry_deadline: datetime | None = None
-        self._entry_attempted_at: datetime | None = None
-        self._candle_exit_reason: str | None = None
-        self._candle_exit_retry_at: datetime | None = None
 
     def _ticks(self, price: float) -> int:
         return int((Decimal(str(price)) / self._tick_size).to_integral_value(rounding=ROUND_HALF_UP))
@@ -194,14 +179,6 @@ class PreviousBodyBreakout(Strategy):
     def _same_session(self, at: datetime) -> bool:
         return self._body is not None and self._body.closed_at.astimezone(IST).date() == at.astimezone(IST).date()
 
-    def _body_close_exit(self, close: float, basis: float | None) -> str | None:
-        price = self._ticks(close)
-        if price <= self._body.low:
-            return BODY_STOP_REASON
-        if basis is not None and price >= self._target(1, basis):
-            return TARGET_REASON
-        return None
-
     # Live strategy. The broker owns the submitted limit and Autotrade serializes
     # its cancellation against a reversal or time exit.
     async def on_start(self) -> None:
@@ -231,15 +208,8 @@ class PreviousBodyBreakout(Strategy):
         close_at = bar.start + self._interval
         self._last_close = close_at
         if ENTRY_START <= close_at.astimezone(IST).time() < SQUARE_OFF:
-            if (self.close_only_exits and self.ctx.position and self._same_session(bar.start)
-                    and self._candle_exit_reason is None):
-                entry_at = self.ctx.entry_fill_at
-                if entry_at is None or entry_at < close_at:
-                    basis = self.ctx.symbol_entry_fill(self.ctx.symbol)
-                    self._candle_exit_reason = self._body_close_exit(bar.close, basis[0] if basis else None)
             self._set_body(bar.open, bar.close, close_at)
-            if (self.ctx.position and self._candle_exit_reason is None
-                    and (state := self.submission_recovery_state()) is not None):
+            if self.ctx.position and (state := self.submission_recovery_state()) is not None:
                 self.ctx.checkpoint_in_background(state, publish=False)
 
     async def _close_after_cancelling_limits(self, reason: str, cancel_reason: str) -> None:
@@ -272,17 +242,6 @@ class PreviousBodyBreakout(Strategy):
                 await self._route_live_exit(SQUARE_OFF_REASON, SQUARE_OFF_REASON)
             return
 
-        if self._candle_exit_reason is not None:
-            if position:
-                if not self.ctx.opening_exit_action_pending and (
-                    self._candle_exit_retry_at is None or now >= self._candle_exit_retry_at
-                ):
-                    self._candle_exit_retry_at = now + timedelta(seconds=self.clock_interval)
-                    await self._route_live_exit(self._candle_exit_reason, "Cancel limit before candle-close exit")
-                return
-            self._candle_exit_reason = None
-            self._candle_exit_retry_at = None
-
         if self.buy_only and self.ctx.opening_exit_action_pending:
             if tick is not None and self._same_session(now) and self._ticks(tick.price) >= self._body.trigger(1):
                 self._armed = False
@@ -300,8 +259,6 @@ class PreviousBodyBreakout(Strategy):
                 self._armed = False
             if not self._same_session(now):
                 await self._route_live_exit("No current session body", "Clear orders without a current session body")
-                return
-            if self.close_only_exits:
                 return
             if tick is not None:
                 price = self._ticks(tick.price)
@@ -343,23 +300,17 @@ class PreviousBodyBreakout(Strategy):
         if now >= deadline:
             return
         price = self._ticks(tick.price)
-        if self.close_only_exits:
-            if self._entry_attempted_at == self._body.closed_at:
-                return
-        else:
-            # A target can leave the premium above the trigger. Rearm on a pullback first.
-            if self.buy_only and price < self._body.trigger(1):
-                self._armed = True
-            if not self._armed:
-                return
+        # A target can leave the premium above the trigger. Rearm on a pullback first.
+        if self.buy_only and price < self._body.trigger(1):
+            self._armed = True
+        if not self._armed:
+            return
         direction = 0
         if price >= self._body.trigger(1):
             direction = 1
         elif not self.buy_only and price <= self._body.trigger(-1):
             direction = -1
         if direction and (limit := self._entry_limit(direction)) > 0:
-            if self.close_only_exits:
-                self._entry_attempted_at = self._body.closed_at
             await self.ctx.run_arrow_order_action(self.ctx.place_limit(
                 Side.BUY if direction > 0 else Side.SELL, self.ctx.quantity, self._price(limit),
                 self._entry_reason(direction), submit_before=deadline,
@@ -390,8 +341,6 @@ class PreviousBodyBreakout(Strategy):
         ctx.mark(self._price(price), at)
         position = ctx.position
         if position:
-            if self.close_only_exits:
-                return
             stop = self._body.stop(position)
             target = self._target(position, ctx.average_entry_price)
             if (position > 0 and price <= stop) or (position < 0 and price >= stop):
@@ -404,8 +353,6 @@ class PreviousBodyBreakout(Strategy):
             elif (position > 0 and price >= target) or (position < 0 and price <= target):
                 ctx.fill_at(-position, self._price(price), at, TARGET_REASON)
         else:
-            if self.close_only_exits and self._entry_attempted_at == self._body.closed_at:
-                return
             if self.buy_only and price < self._body.trigger(1):
                 self._armed = True
             if not self._armed:
@@ -417,8 +364,6 @@ class PreviousBodyBreakout(Strategy):
             for direction in (1, -1):
                 limit = self._entry_limit(direction)
                 if direction in self._activated and direction * (price - limit) <= 0:
-                    if self.close_only_exits:
-                        self._entry_attempted_at = self._body.closed_at
                     ctx.fill_at(direction * ctx.quantity, self._price(price), at, self._entry_reason(direction))
                     if ctx.position:
                         self._armed = False
@@ -428,8 +373,6 @@ class PreviousBodyBreakout(Strategy):
     def _replay_levels(self) -> tuple[int, ...]:
         position = self.ctx.position
         if position:
-            if self.close_only_exits:
-                return ()
             return self._body.stop(position), self._target(position, self.ctx.average_entry_price)
         if self._armed:
             if self.buy_only:
@@ -466,10 +409,6 @@ class PreviousBodyBreakout(Strategy):
             for index in range(3):
                 self._replay_segment(prices[index], prices[index + 1], times[index], times[index + 1])
         if ENTRY_START <= end.astimezone(IST).time() < SQUARE_OFF:
-            if self.close_only_exits and self.ctx.position:
-                if reason := self._body_close_exit(candle.close, self.ctx.average_entry_price):
-                    self.ctx.mark(candle.close, end)
-                    self.ctx.fill_at(-self.ctx.position, candle.close, end, reason)
             self._set_body(candle.open, candle.close, end)
         elif end.astimezone(IST).time() >= SQUARE_OFF:
             self._body = None
@@ -494,8 +433,7 @@ class PreviousBodyBreakoutSingleOption(PreviousBodyBreakoutLongOnly):
     name = "previous_body_breakout_single_option"
     description = "Buy breakouts on one selected NSE call or put using its own premium candles."
     tags = ("NSE Options", "Intraday", "Long only")
-    close_only_exits = True
-    backtest_note = "Intrabar buys on the selected option. Stops and targets are checked at the candle close."
+    backtest_note = "Buy-only replay of the selected option's premium candles."
 
     @classmethod
     def check_symbol(cls, symbol: str) -> None:
@@ -565,7 +503,6 @@ class PreviousBodyBreakoutOptionLeg(PreviousBodyBreakoutSingleOption):
     description = "Buy breakouts on the nearest-expiry NIFTY CE and PE selected 200 points ITM at 09:15 IST."
     tags = ("NIFTY Options", "Intraday", "Long only")
     required_execution_brokers = OPENING_EXECUTION_BROKERS
-    close_only_exits = False
     backtest_note = PreviousBodyBreakoutLongOnly.backtest_note
 
     @classmethod

@@ -9,9 +9,8 @@ from app.brokers.base import Candle
 from app.orders.schemas import OrderStatus, OrderType, Side
 from app.strategies import runner as runner_module
 from app.strategies.backtest import Simulation
-from app.strategies.builtin import previous_body_breakout as body
 from app.strategies.builtin.previous_body_breakout import (
-    BODY_STOP_REASON, IST, PREVIOUS_BODY_SINGLE_OPTION_KEY, SQUARE_OFF_REASON, TARGET_REASON,
+    IST, PREVIOUS_BODY_SINGLE_OPTION_KEY, SQUARE_OFF_REASON, TARGET_REASON,
 )
 from app.strategies.deployments import DEPLOYMENTS
 from tests.conftest import ACCOUNT, run, runtime
@@ -124,7 +123,7 @@ def test_catalog_deployment_and_strategy_tester_expose_all_timeframes(deploy):
 
 
 @pytest.mark.parametrize("key", [DEPLOYMENT.key, PREVIOUS_BODY_SINGLE_OPTION_KEY])
-def test_strategy_tester_replays_buy_only_with_the_deployments_exit_rules(deploy, monkeypatch, key):
+def test_strategy_tester_replays_buy_only_with_same_candle_reentry(deploy, monkeypatch, key):
     symbol = "NFO:NIFTY29DEC26C25300" if key == PREVIOUS_BODY_SINGLE_OPTION_KEY else "NSE:NIFTY25JAN24000CE"
     deployment = replace(next(dep for dep in DEPLOYMENTS if dep.key == key), symbol=symbol)
     client = deploy(deployment)
@@ -147,77 +146,11 @@ def test_strategy_tester_replays_buy_only_with_the_deployments_exit_rules(deploy
     report = response.json()
     assert report["symbol"] == symbol
     assert report["summary"]["short"]["trades"] == 0
-    if key == PREVIOUS_BODY_SINGLE_OPTION_KEY:
-        trade, = report["trades"]
-        assert trade["direction"] == "LONG"
-        assert trade["entry_price"] == 802.10
-        assert trade["exit_price"] == 804
-        assert trade["exit_reason"] == "end of backtest"
-    else:
-        first_trade, second_trade = report["trades"]
-        assert first_trade["direction"] == second_trade["direction"] == "LONG"
-        assert first_trade["exit_price"] == 800
-        assert first_trade["exit_at"][:16] == second_trade["entry_at"][:16]
+    first_trade, second_trade = report["trades"]
+    assert first_trade["direction"] == second_trade["direction"] == "LONG"
+    assert first_trade["exit_price"] == 800
+    assert first_trade["exit_at"][:16] == second_trade["entry_at"][:16]
     assert client.app.state.strategy_runner.deployments[key].strategy is deployment.strategy
-
-
-@pytest.mark.parametrize("close, reason", [(99, BODY_STOP_REASON), (303, TARGET_REASON)])
-def test_single_option_places_exit_only_after_the_candle_closes(deploy, monkeypatch, close, reason):
-    symbol = "NFO:NIFTY29DEC26C25300"
-    deployment = next(dep for dep in DEPLOYMENTS if dep.key == PREVIOUS_BODY_SINGLE_OPTION_KEY)
-    now = START
-    for module in (body, runner_module):
-        monkeypatch.setattr(module, "utcnow", lambda: now)
-    client = deploy(replace(deployment, symbol=symbol))
-    broker = runtime(client).service.broker
-    monkeypatch.setattr(broker, "get_lot_size", AsyncMock(return_value=65))
-    monkeypatch.setattr(broker, "get_history", AsyncMock(return_value=[Candle(START, 100, 104, 98, 102)]))
-    row = start_strategy(client, deployment.key)
-    runner = client.app.state.strategy_runner
-    running = runner.running[row["id"]]
-
-    async def publish(price):
-        broker.prices[symbol] = price
-        await broker._match_limit_orders()
-        await runner.on_tick(ACCOUNT, symbol, price, at=now)
-        await running.ticks.join()
-
-    for seconds, price in ((60, 101), (65, 102.10), (70, 99), (75, 303), (110, close)):
-        now = START + timedelta(seconds=seconds)
-        run(client, publish, price)
-
-    entry, = broker.orders.values()
-    assert (entry.side, entry.status, running.position) == (Side.BUY, OrderStatus.FILLED, 65)
-
-    async def close_candle():
-        running.enqueue(runner_module.Clock(now))
-        await running.ticks.join()
-
-    now = START + timedelta(minutes=2)
-    run(client, close_candle)
-    entry, exit_order = broker.orders.values()
-    assert (exit_order.side, exit_order.status, exit_order.quantity) == (
-        Side.SELL, OrderStatus.FILLED, 65,
-    )
-    assert running.position == 0
-    run(client, runner.drain)
-    response = client.get(f"/api/strategies/{row['id']}/signals", headers=AUTH)
-    assert response.status_code == 200, response.text
-    assert next(signal for signal in response.json() if signal["order_id"] == exit_order.id)["reason"] == reason
-
-    body_high = max(101, close)
-    now += timedelta(seconds=5)
-    run(client, publish, body_high + 5)
-    pending_entry = list(broker.orders.values())[-1]
-    assert pending_entry.side == Side.BUY and pending_entry.status == OrderStatus.OPEN
-    run(client, broker.cancel_order, pending_entry.id)
-    now += timedelta(seconds=5)
-    run(client, publish, round(body_high + 0.1, 2))
-    assert len(broker.orders) == 3 and running.position == 0
-
-    now = START + timedelta(minutes=3)
-    run(client, publish, round(body_high + 5.1, 2))
-    assert len(broker.orders) == 4 and running.position == 65
 
 
 @pytest.mark.parametrize("timeframe, minutes, cutoff_minute", TIMEFRAME_CASES)
