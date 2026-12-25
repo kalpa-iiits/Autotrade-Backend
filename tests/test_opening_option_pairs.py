@@ -120,7 +120,7 @@ def test_catalog_has_one_opening_reference_entry_and_keeps_direct_manual_access(
     assert {rule["kind"] for rule in auto["rules"]} == {"filter", "entry_long", "exit"}
     assert {param["name"]: param["value"] for param in auto["params"]} == {
         "selection_time": "09:20", "reference_candle": "09:22", "evaluation_start": "09:23:00 IST", "stop_offset": 5,
-        "trade_target": 80, "session_exit": "15:00",
+        "trade_target": 120, "entry_cutoff": "13:00", "session_exit": "15:00",
     }
     assert all(rule["kind"] != "entry_short" for rule in detail["rules"])
 
@@ -372,7 +372,7 @@ def test_selector_warms_provisional_option_books_before_0920_without_binding_str
 @pytest.mark.parametrize(("exit_kind", "expected_gain"), [
     ("initial_stop", -7),
     ("stop_after_75_points", -7),
-    ("target", 80),
+    ("target", 120),
 ])
 @pytest.mark.parametrize("broker_name", ["fyers", "arrow"])
 def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
@@ -430,6 +430,7 @@ def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
     run(client, trade, ce, 120, 100)
     run(client, trade, pe, 121, 200)
     run(client, trade, ce, 170, 90)
+    run(client, trade, pe, 170, 190)
     run(client, trade, ce, 179, 99)
     assert not broker.orders
 
@@ -464,9 +465,9 @@ def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
         assert ce.position == 65
         run(client, trade, ce, 184, 95)
     else:
-        run(client, trade, ce, 181, 181.95)
+        run(client, trade, ce, 181, 221.95)
         assert ce.position == 65
-        run(client, trade, ce, 182, 182)
+        run(client, trade, ce, 182, 222)
     assert ce.strategy.points.realized == pytest.approx(expected_gain)
     assert (ce.position, pe.position) == (0, 130)
     assert ce.strategy.basket.halt_reason is None
@@ -506,7 +507,7 @@ def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
         ce = runner.running[ce.id]
         assert ce.strategy.reference_low == 90
     if exit_kind == "target":
-        for legacy_reason in ("200-point breakout target", "440-point breakout target"):
+        for legacy_reason in ("80-point breakout target", "200-point breakout target", "440-point breakout target"):
             legacy = ce.strategy_state | {"breakout_exit_reason": legacy_reason}
             run(client, runner.save_strategy_state, ce, legacy)
             run(client, runner.stop, ce.id)
@@ -530,6 +531,19 @@ def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
     run(client, trade, ce, 197, 103)
     assert ce.position == 65
     assert list(broker.orders.values())[-1].side == Side.BUY
+
+    cutoff = int(timedelta(hours=3, minutes=40).total_seconds())
+    run(client, trade, pe, cutoff - 2, 199)
+    run(client, trade, pe, cutoff - 1, 205)
+    assert pe.position == 130
+    run(client, trade, ce, cutoff, 95)
+    assert (ce.position, pe.position) == (0, 130)
+    run(client, trade, ce, cutoff + 1, 97)
+    run(client, trade, ce, cutoff + 2, 103)
+    assert ce.position == 0
+    assert ce.strategy.opening_status(now[0]) == "Entry window closed at 13:00 IST"
+    run(client, trade, pe, cutoff + 3, 325)
+    assert pe.position == 0
 
 
 @pytest.mark.parametrize("deployment_key", [OPEN_REFERENCE_KEY])

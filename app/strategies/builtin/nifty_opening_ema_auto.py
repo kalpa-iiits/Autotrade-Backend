@@ -25,13 +25,14 @@ SESSION_REASON = "15:00 IST EMA basket square-off"
 REVERSAL_REASON = "Opposite one-second EMA confirmation"
 BREAKOUT_REFERENCE = time(9, 22)
 BREAKOUT_FROM = time(9, 23)
+BREAKOUT_ENTRY_CUTOFF = time(13, 0)
 BREAKOUT_STOP_POINTS = 5
-BREAKOUT_TARGET_POINTS = 80
+BREAKOUT_TARGET_POINTS = 120
 BREAKOUT_ENTRY_REASON = "09:22 option high breakout"
 BREAKOUT_STOP_REASON = "09:22 option high minus 5-point stop"
 LEGACY_BREAKOUT_LOCK_REASON = "09:22 profit-lock stop"
 BREAKOUT_TARGET_REASON = f"{BREAKOUT_TARGET_POINTS}-point breakout target"
-LEGACY_BREAKOUT_TARGET_REASONS = ("200-point breakout target", "440-point breakout target")
+LEGACY_BREAKOUT_TARGET_REASONS = ("80-point breakout target", "200-point breakout target", "440-point breakout target")
 
 
 @dataclass(frozen=True)
@@ -480,7 +481,8 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
         "Buy each selected NIFTY option when its premium breaks the high of its own 09:22 IST one-minute candle. "
         "After a stop, wait for a trade strictly inside that range before buying a fresh break above the high. "
         f"The stop is {BREAKOUT_STOP_POINTS} points below that high. "
-        f"Take profit at +{BREAKOUT_TARGET_POINTS} premium points from the actual entry fill."
+        f"Take profit at +{BREAKOUT_TARGET_POINTS} premium points from the actual entry fill. "
+        f"New entries close at {BREAKOUT_ENTRY_CUTOFF:%H:%M} IST."
     )
     tags = ("NIFTY Options", "Long only", "Live ticks")
     backtest_unavailable = "This strategy requires intraminute trade data for both selected option contracts."
@@ -500,6 +502,7 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
                 "After a stop-loss exit, wait until this option is flat and its orders are settled.",
                 "A trade strictly between the 09:22 low and high then re-arms a fresh break above the high.",
                 "A take-profit exit ends entries for that option for the session.",
+                f"Stop new entries and re-entries at {BREAKOUT_ENTRY_CUTOFF:%H:%M} IST.",
             ]},
             {"kind": "exit", "title": "Stop, target and square-off", "conditions": [
                 f"Exit when the option premium reaches or falls below the stop, "
@@ -511,6 +514,7 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
 
     async def on_start(self) -> None:
         await super().on_start()
+        self._entry_deadline = datetime.combine(self._selection_day, BREAKOUT_ENTRY_CUTOFF, IST)
         self._breakout_start = datetime.combine(self._selection_day, BREAKOUT_REFERENCE, IST)
         self._breakout_from = self._breakout_start + MINUTE
         self._capture_breakout = utcnow() <= self._breakout_start
@@ -700,6 +704,11 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
                 self._route(0, self.basket.halt_reason, now)
             elif self._risk_exit_reason:
                 self._retry_breakout_exit(now)
+            elif (now >= self._entry_deadline and self.ctx.opening_ema_entry_pending
+                    and not self.ctx.opening_exit_action_pending):
+                self.ctx.start_opening_exit_action(
+                    self.ctx.cancel_symbol_entry, self.ctx.symbol, f"{BREAKOUT_ENTRY_CUTOFF:%H:%M} IST entry cutoff",
+                )
 
     async def on_stop(self) -> None:
         if self._range_task is not None:
@@ -710,6 +719,8 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
     def opening_status(self, now: datetime) -> str:
         if self.basket.halt_reason is not None or now.astimezone(IST).time() >= EXIT_AT:
             return self.basket.halt_reason or "Entry window closed"
+        if now >= self._entry_deadline and not self.ctx.position:
+            return f"Entry window closed at {BREAKOUT_ENTRY_CUTOFF:%H:%M} IST"
         if self._risk_exit_reason:
             if self._risk_exit_reason in (BREAKOUT_STOP_REASON, LEGACY_BREAKOUT_LOCK_REASON) and not self.ctx.position:
                 return "Waiting for a trade inside the 09:22 range after the stop"

@@ -312,7 +312,8 @@ def test_fixed_symbol_tester_uses_spot_even_with_a_stale_option_symbol(deploy):
     assert matrix.json()["timeframes"]["1m"] == report.json()["summary"]["all"]
 
 
-def test_crossover_arm_tester_replays_spot_or_the_two_option_charts(deploy, monkeypatch):
+@pytest.mark.parametrize(("reentry_time", "reenters"), [((12, 59), True), ((13, 0), False)])
+def test_crossover_arm_tester_replays_spot_or_the_two_option_charts(deploy, monkeypatch, reentry_time, reenters):
     parent = "nifty-open-reference-futures-1pt-tp50"
     spot, call, put = "NSE:NIFTY50-INDEX", "NFO:CALL", "NFO:PUT"
     client = deploy(*(
@@ -322,9 +323,9 @@ def test_crossover_arm_tester_replays_spot_or_the_two_option_charts(deploy, monk
     day, expiry = date(2026, 10, 26), date(2026, 10, 29)
     other_expiry = expiry + timedelta(days=7)
     prices = {
-        spot: [(9, 20, 25_000), (9, 22, 25_010), (9, 23, 25_011), (9, 24, 25_200), (15, 0, 25_015)],
+        spot: [(9, 20, 25_000), (9, 22, 25_010), (9, 23, 25_011), (13, 1, 25_200), (15, 0, 25_015)],
         call: [(9, 22, 100), (9, 23, 101), (9, 24, 94), (9, 25, 98),
-               (9, 26, 101), (9, 27, 302), (9, 28, 98), (9, 29, 102), (15, 0, 103)],
+               (*reentry_time, 101), (13, 1, 302), (13, 2, 98), (13, 3, 102), (15, 0, 103)],
         put: [(9, 22, 200), (9, 23, 201), (9, 24, 280), (9, 25, 250), (9, 26, 211), (15, 0, 210)],
     }
 
@@ -365,8 +366,8 @@ def test_crossover_arm_tester_replays_spot_or_the_two_option_charts(deploy, monk
     assert spot_report["fixed_quantity"] == 65
     trade, = spot_report["trades"]
     assert trade["direction"] == "LONG" and trade["quantity"] == 65 and trade["entry_price"] > 25_010
-    assert trade["exit_reason"] == "80-point breakout target"
-    assert trade["pnl"] == 80 * 65
+    assert trade["exit_reason"] == "120-point breakout target"
+    assert trade["pnl"] == 120 * 65
 
     options_query = {**query, "option_expiry": expiry, "option_lots": 2}
     response = client.get(url, params=options_query, headers=AUTH)
@@ -374,17 +375,18 @@ def test_crossover_arm_tester_replays_spot_or_the_two_option_charts(deploy, monk
     report = response.json()
     assert report["option_expiry"] == expiry.isoformat() and report["option_lots"] == 2
     assert not report["buy_hold"]
+    expected = [(call, "LONG", 130, "09:22 option high minus 5-point stop")]
+    if reenters:
+        expected.append((call, "LONG", 130, "120-point breakout target"))
+    expected.append((put, "LONG", 130, "Session square-off"))
     assert [
         (trade["option"]["symbol"], trade["direction"], trade["quantity"], trade["exit_reason"])
         for trade in report["trades"]
-    ] == [
-        (call, "LONG", 130, "09:22 option high minus 5-point stop"),
-        (call, "LONG", 130, "80-point breakout target"),
-        (put, "LONG", 130, "Session square-off"),
-    ]
-    target_trade = report["trades"][1]
-    assert target_trade["exit_price"] - target_trade["entry_price"] == pytest.approx(80)
-    assert target_trade["pnl"] == 80 * 130
+    ] == expected
+    if reenters:
+        target_trade = report["trades"][1]
+        assert target_trade["exit_price"] - target_trade["entry_price"] == pytest.approx(120)
+        assert target_trade["pnl"] == 120 * 130
     matrix = client.get(f"{url}/matrix", params=options_query, headers=AUTH)
     assert matrix.is_success, matrix.text
     assert matrix.json()["timeframes"]["1m"] == report["summary"]["all"]

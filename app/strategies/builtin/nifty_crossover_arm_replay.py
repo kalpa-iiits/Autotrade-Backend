@@ -15,7 +15,7 @@ from app.strategies.backtest import (
 from app.strategies.backtest_execution import adverse_price
 from app.strategies.base import Strategy
 from app.strategies.builtin.nifty_opening_ema_auto import (
-    BREAKOUT_ENTRY_REASON, BREAKOUT_FROM, BREAKOUT_REFERENCE,
+    BREAKOUT_ENTRY_CUTOFF, BREAKOUT_ENTRY_REASON, BREAKOUT_FROM, BREAKOUT_REFERENCE,
     BREAKOUT_STOP_POINTS, BREAKOUT_STOP_REASON, BREAKOUT_TARGET_POINTS, BREAKOUT_TARGET_REASON,
 )
 from app.strategies.deployment import Deployment
@@ -26,6 +26,7 @@ REPLAY_ASSUMPTIONS = (
     f"Entry breaks the 09:22 high. The stop is {BREAKOUT_STOP_POINTS} points below that high, "
     f"and the take-profit is +{BREAKOUT_TARGET_POINTS} points from the entry fill",
     "After a stop, the chart must trade strictly inside the reference range before re-entry",
+    f"Entries and re-entries stop at {BREAKOUT_ENTRY_CUTOFF:%H:%M} IST",
     "Five-second candles are used where available, with a one-minute OHLC path elsewhere. "
     "Simulated market fills include one adverse tick. Take-profit fills use the fixed target price",
     "Positions close at the 15:00 open or the last available pre-cutoff quote. "
@@ -101,7 +102,7 @@ class NiftyCrossoverArmReplay(Strategy):
             if opening or exit_price == price:
                 return
             start = exit_price
-        if self._done:
+        if self._done or at.astimezone(IST).time() >= BREAKOUT_ENTRY_CUTOFF:
             return
         high, low = self._reference.high, self._reference.low
         if min(start, price) < high and max(start, price) > low:
