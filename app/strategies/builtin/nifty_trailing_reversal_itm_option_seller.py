@@ -14,10 +14,9 @@ from pydantic import Field
 
 from app.brokers.base import OptionContract
 from app.orders.schemas import Product
-from app.strategies.instruments import option_side
 from app.strategies.base import MARKET_OPEN, Tick
-from app.strategies.builtin.intraday_breakout_options import pick_contract
 from app.strategies.builtin.nifty_trailing_reversal_optimized import IST, NiftyTrailingReversalOptimized
+from app.strategies.instruments import option_side, pick_contract
 
 EXPIRY_TIME = time(15, 30)
 EXPIRY_EXIT_TIME = time(15, 10)

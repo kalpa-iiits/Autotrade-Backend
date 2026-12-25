@@ -9,9 +9,6 @@ from app.orders.schemas import Product
 from app.strategies.base import Tick
 from app.strategies.backtest import Simulation
 from app.strategies.deployment import Deployment
-from app.strategies.builtin.nifty_trailing_reversal_hedged_futures import (
-    NiftyTrailingReversalOptimizedHedgedFutures,
-)
 from app.strategies.builtin.nifty_adaptive_premium_reset_13l import (
     SyntheticWeeklyOptionLegs,
 )
@@ -23,7 +20,7 @@ from app.strategies.builtin.nifty_trailing_reversal_itm_option_seller import (
     classify_reset,
 )
 from app.strategies.builtin import nifty_trailing_reversal_itm_option_seller as seller_module
-from app.strategies.builtin.nifty_trailing_reversal_optimized import IST
+from app.strategies.builtin.nifty_trailing_reversal_optimized import IST, NiftyTrailingReversalOptimized
 
 
 EXPIRY = date(2026, 11, 24)
@@ -1596,7 +1593,7 @@ def test_opening_gap_reversal_stays_latched_and_uses_gap_reference_until_quote_a
     assert not strategy._reversal_pending
 
 
-def test_option_seller_backtest_signals_exactly_match_perfected_optimized_futures_strategy():
+def test_option_seller_backtest_matches_the_optimized_signal_engine():
     first = datetime(2026, 11, 2, 9, 15, tzinfo=IST)
     candles = [
         Candle(first, 24_950, 25_000, 24_900, 24_980),
@@ -1627,13 +1624,12 @@ def test_option_seller_backtest_signals_exactly_match_perfected_optimized_future
             for trade in simulation.trades
         ]
 
-    futures = asyncio.run(replay(
-        NiftyTrailingReversalOptimizedHedgedFutures,
-        NiftyTrailingReversalOptimizedHedgedFutures.Params(hedge_points=500),
+    signals = asyncio.run(replay(
+        NiftyTrailingReversalOptimized, NiftyTrailingReversalOptimized.Params(),
     ))
     options = asyncio.run(replay(
         NiftyTrailingReversalOptimizedITMOptionSeller,
         NiftyTrailingReversalOptimizedITMOptionSeller.Params(itm_points=900),
     ))
 
-    assert options == futures
+    assert options == signals

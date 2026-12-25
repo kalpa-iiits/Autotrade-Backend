@@ -2,7 +2,7 @@ import asyncio
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from threading import current_thread
-from time import monotonic, monotonic_ns
+from time import monotonic_ns
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,13 +12,12 @@ from app.accounts import registry
 from app.brokers import OrderError, create_broker
 from app.brokers import base as broker_base
 from app.brokers.arrow import ArrowBroker, ArrowOrderSocket
-from app.brokers.base import Candle, Depth
+from app.brokers.base import Candle
 from app.core import broker_service, db
 from app.orders.models import OrderRecord
 from app.orders.schemas import OrderStatus, Product, Side
 from app.strategies import runner as strategy_runner
 from app.strategies.base import TIMEFRAMES
-from app.strategies.builtin import nifty_opening_close_reversal_atm_options as reversal
 from app.strategies.builtin.nifty_opening_ema_auto import NiftyAutoOpeningEmaLegTP50
 from app.strategies.builtin import previous_body_breakout as body
 from app.strategies.deployments import DEPLOYMENTS
@@ -26,7 +25,6 @@ from app.strategies.models import StrategyInstance
 from app.strategies.opening_option_pairs import PREVIOUS_BODY_LEG_KEYS
 from tests.conftest import AUTH, run, runtime
 from tests.test_arrow_broker import CREDENTIALS, FakeArrow
-from tests.test_nifty_opening_close_reversal_atm_options import REFERENCE_READY, START
 from tests.test_strategies import SCRIPT, dep, deploy, ensure_instance
 
 
@@ -297,7 +295,7 @@ def test_previous_body_breakout_queues_arrow_inline_from_the_order_action(deploy
     monkeypatch.setattr(service, "place_order", observe_place)
 
     async def breakout():
-        opening = datetime(2030, 1, 2, 9, 15, tzinfo=START.tzinfo)
+        opening = datetime(2030, 1, 2, 9, 15, tzinfo=body.IST)
         close = opening + timedelta(seconds=TIMEFRAMES[timeframe])
         await runner.on_tick(account_id, CALL, 800, at=opening)
         await runner.on_tick(account_id, CALL, 802, at=close - timedelta(seconds=1))
@@ -317,23 +315,16 @@ def test_previous_body_breakout_queues_arrow_inline_from_the_order_action(deploy
 @pytest.mark.parametrize("eager", [False, pytest.param(True, marks=pytest.mark.skipif(
     not hasattr(asyncio, "eager_task_factory"), reason="Requires Python 3.12",
 ))])
-@pytest.mark.parametrize("key", [PREVIOUS_BODY_LEG_KEYS["CE"], body.PREVIOUS_BODY_SINGLE_OPTION_KEY])
 def test_previous_body_option_stop_uses_arrow_exit_dispatcher_without_blocking_ticks(
-    deploy, monkeypatch, eager, caplog, key,
+    deploy, monkeypatch, eager, caplog,
 ):
+    key = PREVIOUS_BODY_LEG_KEYS["CE"]
     deployment = replace(next(item for item in DEPLOYMENTS if item.key == key), symbol=CALL)
     client = deploy(deployment)
     account_id, sdk, broker = connect_arrow(client, monkeypatch)
-    opening = datetime(2026, 12, 22, 9, 15, tzinfo=START.tzinfo)
+    opening = datetime(2026, 12, 22, 9, 15, tzinfo=body.IST)
     monkeypatch.setattr(broker, "get_history", AsyncMock(return_value=[Candle(opening, 100, 104, 99, 101)]))
-    if key == body.PREVIOUS_BODY_SINGLE_OPTION_KEY:
-        response = client.post("/api/strategies", headers=AUTH, json={
-            "deployment_key": key, "account_id": account_id, "symbol": CALL, "timeframe": "1m",
-        })
-        assert response.status_code == 201, response.text
-        assert response.json().get("opening_option") is None
-    else:
-        run(client, ensure_instance, deployment, account_id)
+    run(client, ensure_instance, deployment, account_id)
     rows = client.get("/api/strategies", headers=AUTH).json()["strategies"]
     instance_id = next(row["id"] for row in rows if row["account_id"] == account_id)
     runner = client.app.state.strategy_runner
@@ -344,12 +335,11 @@ def test_previous_body_option_stop_uses_arrow_exit_dispatcher_without_blocking_t
 
     async def scenario():
         nonlocal now
-        if key == PREVIOUS_BODY_LEG_KEYS["CE"]:
-            async with db.session() as session, session.begin():
-                row = await session.get(StrategyInstance, instance_id)
-                row.auto_armed = True
-                row.strategy_state = {"selection_day": opening.date().isoformat(), "contract": CALL}
-        await runner.start(instance_id, manual_start=key == body.PREVIOUS_BODY_SINGLE_OPTION_KEY)
+        async with db.session() as session, session.begin():
+            row = await session.get(StrategyInstance, instance_id)
+            row.auto_armed = True
+            row.strategy_state = {"selection_day": opening.date().isoformat(), "contract": CALL}
+        await runner.start(instance_id, manual_start=False)
         inst = runner.running[instance_id]
         ctx = inst.strategy.ctx
         now = opening + timedelta(minutes=1, seconds=1)
@@ -450,93 +440,3 @@ def test_arrow_option_greeks_and_exact_product_positions(monkeypatch):
             await broker.get_position_quantity(CALL, Product.INTRADAY)
 
     asyncio.run(scenario())
-
-
-def test_opening_close_reversal_uses_arrow_fills_to_close_and_reverse(deploy, monkeypatch):
-    now = [START]
-
-    class MarketClock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return now[0].astimezone(tz)
-
-    monkeypatch.setattr(reversal, "datetime", MarketClock)
-    tick_ns = monotonic_ns()
-    for module in (broker_base, broker_service, strategy_runner, reversal):
-        monkeypatch.setattr(module, "monotonic_ns", lambda: tick_ns)
-    for module in (db, strategy_runner, broker_service):
-        monkeypatch.setattr(module, "utcnow", lambda: now[0])
-    deployment = dep(key="arrow-opening-close", strategy=reversal.NiftyOpeningCloseReversalATMOptions,
-                     symbol=CALL, quantity=65, max_position=65)
-    client = deploy(deployment)
-    account_id, sdk, broker = connect_arrow(client, monkeypatch)
-    run(client, ensure_instance, deployment, account_id)
-    strategies = client.get("/api/strategies", headers=AUTH).json()["strategies"]
-    instance_id = next(row["id"] for row in strategies if row["account_id"] == account_id)
-    response = client.post(f"/api/strategies/{instance_id}/start", headers=AUTH)
-    assert response.status_code == 200, response.text
-
-    runner = client.app.state.strategy_runner
-    inst = runner.running[instance_id]
-    place_order = sdk.place_order
-    fill_next_entry = True
-
-    def place_and_maybe_fill(**kwargs):
-        order_id = place_order(**kwargs)
-        if fill_next_entry:
-            sdk.orders[-1] |= {"orderStatus": "COMPLETE", "cumulativeFillQty": "65", "averagePrice": "100"}
-            broker._socket.on_order_update(dict(sdk.orders[-1]))
-        return order_id
-
-    sdk.place_order = place_and_maybe_fill
-    submit = broker.place_order
-    close_recorded = False
-
-    async def assert_close_recorded(req, **kwargs):
-        nonlocal close_recorded
-        if len(sdk.orders) == 2:
-            async with db.session() as session:
-                closed = await session.get(OrderRecord, (account_id, sdk.orders[1]["id"]))
-                assert closed.status == OrderStatus.FILLED and closed.filled_quantity == 65
-            close_recorded = True
-        return await submit(req, **kwargs)
-
-    monkeypatch.setattr(broker, "place_order", assert_close_recorded)
-
-    async def tick(at, price):
-        now[0] = at
-        broker._depth._books[CALL] = (monotonic(), Depth(99.95, 100.0, source="stream"))
-        await runner.on_tick(account_id, CALL, price, at=at, received_ns=tick_ns)
-        await runner.drain()
-        await broker._updates.join()
-
-    async def fill(index):
-        sdk.orders[index] |= {"orderStatus": "COMPLETE", "cumulativeFillQty": "65", "averagePrice": "100"}
-        broker._socket.on_order_update(dict(sdk.orders[index]))
-        await asyncio.sleep(0)  # Allow the socket callback to enqueue the update.
-        await broker._updates.join()
-
-    async def scenario():
-        nonlocal fill_next_entry
-        at = REFERENCE_READY
-        await tick(at - timedelta(seconds=40), 99)
-        await tick(at - timedelta(seconds=1), 100)
-        await tick(at, 100.5)
-        assert not sdk.orders
-        await tick(at + timedelta(seconds=1), 100)
-        assert [row["transactionType"] for row in sdk.orders] == ["S"]
-        assert sdk.orders[0]["product"] == "I"
-        assert inst.position == -65
-
-        fill_next_entry = False
-        await tick(at + timedelta(seconds=2), 101)
-        assert [row["transactionType"] for row in sdk.orders] == ["S", "B"]
-        assert inst.position == -65
-        fill_next_entry = True
-        await fill(1)
-        await tick(at + timedelta(seconds=2, milliseconds=1), 101)
-        assert [row["transactionType"] for row in sdk.orders] == ["S", "B", "B"]
-        assert close_recorded
-        assert inst.position == 65
-
-    run(client, scenario)

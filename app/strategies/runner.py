@@ -33,7 +33,6 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
-from itertools import chain
 from math import isfinite
 from time import monotonic, monotonic_ns
 from typing import TYPE_CHECKING
@@ -54,7 +53,7 @@ from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Produc
 from app.strategies.backtest import Backtester
 from app.strategies.base import ENTRY_LEDGER_PAUSED, TIMEFRAMES, OptionEntryLimits, Strategy, Tick
 from app.strategies.broker_exit_reconciliation import EXIT_RECONCILIATION_SOURCE, attribute_broker_exits
-from app.strategies.builtin.previous_body_breakout import BODY_STOP_REASON, PREVIOUS_BODY_SINGLE_OPTION_KEY
+from app.strategies.builtin.previous_body_breakout import BODY_STOP_REASON
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import ARROW_FUTURE, NIFTY_OPTION_SYMBOL, OPTION_SYMBOL
 from app.strategies.models import StrategyInstance, StrategySignal
@@ -73,7 +72,6 @@ log = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 TERMINAL = {OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED}
 OPEN_REFERENCE_DEPLOYMENTS = {OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, *SIDES}
-PREVIOUS_BODY_OPTION_DEPLOYMENTS = {*PREVIOUS_BODY_SIDES, PREVIOUS_BODY_SINGLE_OPTION_KEY}
 OPTION_TICK = Decimal("0.05")
 # An option-chain response was just observed by CloudTrader and already contains executable
 # bid/ask fields. Reusing that very recent book avoids a redundant depth REST round trip on
@@ -1427,41 +1425,6 @@ class StrategyContext:
         broker = service.require()
         return await broker.get_history(symbol or self.symbol, resolution, today - timedelta(days=days), today)
 
-    def take_opening_close_recovery_day(self) -> date | None:
-        recoveries = self._runner._opening_close_recoveries
-        recovery = recoveries.get(self._inst.id)
-        if recovery is None or recovery.deployment_key != self._inst.config.deployment_key:
-            return None
-        del recoveries[self._inst.id]
-        return recovery.trading_day
-
-    def spot_feed_recovery_is_flat(self) -> bool:
-        """Check ownership recorded in memory before rearming after a spot-feed pause."""
-        inst = self._inst
-        runner = self._runner
-
-        def shares_spot(peer: RunningInstance) -> bool:
-            return peer is inst or (
-                peer.account_id == inst.account_id
-                and peer.symbol == inst.symbol
-                and peer.config.deployment_key in {
-                    "nifty-opening-close-reversal-atm-options",
-                    "nifty-immediate-100-reversal-atm-options",
-                }
-            )
-
-        peers = chain(
-            (inst,), runner.running.values(), runner._stopping.values(), runner._order_instances.values(),
-        )
-        if any(
-            shares_spot(peer)
-            and (peer.position or peer.positions or peer.pending_order_ids or peer.unknown_submission_ids)
-            for peer in peers
-        ):
-            return False
-        # An order may be dispatched before its first broker update creates a pending order ID.
-        return not any(shares_spot(submission.instance) for submission in runner._pending_submissions.values())
-
     def log(self, message: str, *, level: int = logging.INFO) -> None:
         log.log(level, "[strategy %s %s] %s", self._inst.id, self._inst.config.label, message)
 
@@ -1589,11 +1552,6 @@ class StrategyRunner:
         self._stopped_entry_cancel_orders: dict[tuple[int, str], Order] = {}
         self._reconcile_task: asyncio.Task | None = None
         self._start_locks: dict[int, asyncio.Lock] = {}  # a retry and a manual start never overlap
-        self._opening_close_recoveries = {
-            recovery.instance_id: recovery for recovery in settings.opening_close_recoveries
-        }
-        if legacy := settings.opening_close_recovery:
-            self._opening_close_recoveries[legacy.instance_id] = legacy
         # Recovery and unrelated strategies take exclusive submission access per account/symbol.
         self._symbol_submission_locks: dict[tuple[int, str], asyncio.Lock] = {}
         self._opening_submissions: dict[tuple[int, str], set[asyncio.Future[None]]] = {}
@@ -3746,7 +3704,7 @@ class StrategyRunner:
         self.running[instance_id] = inst
         if service.name == "arrow" and (
             PAIR_BY_LEG.get(config.deployment_key) == OPEN_REFERENCE_TP50_KEY
-            or config.deployment_key in PREVIOUS_BODY_OPTION_DEPLOYMENTS
+            or config.deployment_key in PREVIOUS_BODY_SIDES
         ):
             context.start_crossover_dispatcher()
         for order_id in inst.pending_order_ids:
@@ -5460,11 +5418,10 @@ class StrategyRunner:
         )
         if reduces_only:
             return None  # persistence/risk limits must never stop a protective exit
-        if inst.config.deployment_key in PREVIOUS_BODY_OPTION_DEPLOYMENTS:
+        if inst.config.deployment_key in PREVIOUS_BODY_SIDES:
             if side == Side.SELL:
                 return "This option strategy only allows sells that reduce an existing long"
-            if (inst.config.deployment_key in PREVIOUS_BODY_SIDES
-                    and not self.market_open_options.can_open(inst.config)):
+            if not self.market_open_options.can_open(inst.config):
                 return "The auto option leg is disarmed or has no current opening selection"
             if not inst.lot_size or quantity % inst.lot_size:
                 return "The option order must use whole exchange lots"
@@ -6668,7 +6625,7 @@ class StrategyRunner:
             if (not closing and inst.config.deployment_key in PREVIOUS_BODY_SIDES
                     and not self.market_open_options.can_open(inst.config)):
                 raise OrderError("The auto option leg was disarmed or its opening selection expired")
-            if ((opening or inst.config.deployment_key in PREVIOUS_BODY_OPTION_DEPLOYMENTS) and not closing and
+            if ((opening or inst.config.deployment_key in PREVIOUS_BODY_SIDES) and not closing and
                     (self._shutting_down or self.running.get(inst.id) is not inst)):
                 raise OrderError("The opening strategy stopped before entry dispatch")
             if not closing and basket_entry is not None:
@@ -6732,7 +6689,7 @@ class StrategyRunner:
                 inst.account_id, prepared_key[1], worker, started_ns, elapsed_ns,
                 timing["submission_arrow_sdk_timing_origin"],
             )
-            if signal.reason == BODY_STOP_REASON and inst.config.deployment_key in PREVIOUS_BODY_OPTION_DEPLOYMENTS:
+            if signal.reason == BODY_STOP_REASON and inst.config.deployment_key in PREVIOUS_BODY_SIDES:
                 paths = submission_trace.values.get("target_cancel_confirmation", {}) if submission_trace else {}
                 db.order_timing_log.info(
                     "arrow_breakout_stop_sdk account_id=%s client_order_id=%s symbol=%s worker=%s "
@@ -7189,7 +7146,7 @@ class StrategyRunner:
         trace = inst.execution_trace
         try:
             symbol = self._order_symbols.get((inst.account_id, order_id), inst.symbol)
-            protective_target = (inst.config.deployment_key in PREVIOUS_BODY_OPTION_DEPLOYMENTS
+            protective_target = (inst.config.deployment_key in PREVIOUS_BODY_SIDES
                                  and self._order_closing.get((inst.account_id, order_id)) is True)
             order = await self.service(inst.account_id).cancel_order(
                 order_id, wait_for_order_record=not self._opening_leg(inst, symbol),

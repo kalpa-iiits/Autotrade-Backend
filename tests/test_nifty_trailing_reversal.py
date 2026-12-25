@@ -9,10 +9,6 @@ from app.brokers.base import Candle
 from app.strategies.backtest import Simulation
 from app.strategies.base import Tick
 from app.strategies.builtin.nifty_trailing_reversal import NiftyTrailingReversal
-from app.strategies.builtin.nifty_trailing_reversal_hedged_futures import (
-    NiftyTrailingReversalHedgedFutures,
-    NiftyTrailingReversalOptimizedHedgedFutures,
-)
 from app.strategies.builtin.nifty_trailing_reversal_optimized import NiftyTrailingReversalOptimized
 from app.strategies.builtin.nifty_trailing_reversal_itm_option_seller import (
     NiftyTrailingReversalOptimizedITMOptionSeller,
@@ -391,20 +387,7 @@ def test_live_stop_waits_for_market_open_then_fires_on_the_first_tick():
     asyncio.run(replay())
 
 
-def test_percentage_reversal_futures_deployments_remain_unchanged_and_option_seller_is_separate():
-    original = next(d for d in DEPLOYMENTS if d.key == "nifty-percentage-reversal")
-    optimized = next(d for d in DEPLOYMENTS if d.key == "nifty-percentage-reversal-optimized")
-
-    assert original.strategy is NiftyTrailingReversalHedgedFutures
-    assert optimized.strategy is NiftyTrailingReversalOptimizedHedgedFutures
-    assert original.symbol == optimized.symbol == "NSE:NIFTY26NOVFUT"
-    assert original.label == "NIFTY Percentage Trailing Reversal · Hedged Current-Month Futures"
-    assert optimized.label.endswith("Hedged Current-Month Futures · Optimized")
-    assert original.timeframe == optimized.timeframe == "5m"
-    assert original.quantity == optimized.quantity == 65
-    assert original.max_order_qty == optimized.max_order_qty == 10_000
-    assert original.max_position == optimized.max_position == 1_800
-    assert original.params.hedge_points == optimized.params.hedge_points == 500
+def test_percentage_reversal_option_seller_deployment():
     option = next(
         d for d in DEPLOYMENTS
         if d.key == "nifty-percentage-reversal-optimized-option-seller"
@@ -417,7 +400,7 @@ def test_percentage_reversal_futures_deployments_remain_unchanged_and_option_sel
     assert option.params.itm_points == 900
 
 
-def test_optimized_futures_variant_keeps_the_point_four_percent_initial_stop():
+def test_optimized_reversal_signal_uses_point_four_percent_stops():
     assert NiftyTrailingReversal.initial_stop_pct == 0.8
     assert NiftyTrailingReversalOptimized.initial_stop_pct == 0.4
     assert NiftyTrailingReversalOptimized.trailing_stop_pct == 0.4

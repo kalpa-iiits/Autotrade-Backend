@@ -351,11 +351,10 @@ timeframe, on as many at once as they like. Users only see and control their own
 ```python
 DEPLOYMENTS = [
     Deployment(
-        key="nifty-1m-breakout",            # stable id; keep it the same across edits
-        strategy=IntradayBreakout,
-        symbol="NSE:NIFTY26NOVFUT",         # suggested symbol in the "add" form
+        key="sbin-sma-crossover",           # stable id; keep it the same across edits
+        strategy=SmaCrossover,
+        symbol="NSE:SBIN-EQ",               # suggested symbol in the "add" form
         timeframe="1m",                     # suggested timeframe
-        params=IntradayBreakout.Params(...),
         quantity=65, max_position=65, max_orders_per_day=20,
     ),
 ]
@@ -407,9 +406,6 @@ recorded orders are the durable simulation history.
 | `nifty_second_candle_breakout_options` | Freeze the high and low of the 09:16 IST one-minute NIFTY spot candle. From 09:17 through 15:09, sell a weekly PE above the range or a weekly CE below it. Choose a strike at least 200 points ITM and prefer strikes divisible by 100. Entries use preloaded contracts and a fresh streaming book, with a measured local dispatch target of 2 ms. Broker audits reconcile manually held NIFTY longs separately, and the strategy can enter before a manual hedge fills. Hedge orders and expiry exits are managed manually. The initial spot stop is 5 points, the target is 440, and the profit locks are +50 at +80 and +120 at +190. After an exit, re-arm on a spot tick strictly inside the range. The breakout leg is closed at 15:10 IST. The Strategy Tester reports spot points × quantity. |
 | `nifty_0922_range_breakout_options` | Uses the 09:22 IST one-minute NIFTY spot range and starts entering at 09:23. Shares the Second-Candle Breakout's 200+ ITM weekly option shorts, 2 ms local dispatch target, manual hedge reconciliation, spot re-entry, stops, target, and 15:10 IST cutoff. |
 | `sma_crossover` | fast/slow moving average cross on bar closes; long-only or with shorts |
-| `intraday_breakout` | port of the TradingView "NIFTY 1-minute breakout": from 10:30, trade the first break of the last 5 one-minute candles' high/low; stop 0.25x and trail 0.40x the 14-day average daily range; skip if the 5-candle range is wider than 0.4x it; max 8 entries/day; entries until 14:45; square-off 15:15 (IST). Deployed as `nifty-1m-breakout` on the NIFTY future, 1 lot (65). Roll the symbol to the next contract before monthly expiry. |
-| `nifty_trailing_reversal_hedged_futures` | current-month NIFTY futures long/short reversal on 5-minute candles: 0.8% initial stop, 0.4% scheduled-close trail and overnight holding. A long future first buys a current-month PE about 500 points OTM; a short future first buys a corresponding CE to reduce margin. Deployed as `nifty-percentage-reversal` with `NSE:NIFTY26NOVFUT`; update the future symbol before the monthly roll. |
-| `nifty_trailing_reversal_optimized_hedged_futures` | the same hedged current-month futures execution with a 0.4% initial stop, deployed as `nifty-percentage-reversal-optimized`. |
 
 Strategies can read the broker's candle history with `await self.ctx.history("D" or "1", days=...)`
 (Fyers, Zerodha; the paper broker makes up candles for its own symbols).

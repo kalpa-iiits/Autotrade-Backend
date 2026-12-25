@@ -35,6 +35,21 @@ def option_side(symbol: str) -> Literal["CE", "PE"] | None:
     return None
 
 
+def pick_contract(
+    contracts: list[OptionContract], kind: str, spot: float, itm_points: float, today: date,
+) -> OptionContract | None:
+    """The `kind` option `itm_points` in the money (strike below the index for a call, above it
+    for a put), on the nearest expiry on or after today. The listed strike closest to that target;
+    a tie goes to the deeper in-the-money one."""
+    expiries = sorted({c.expiry for c in contracts if c.kind == kind and c.expiry >= today})
+    if not expiries:
+        return None
+    chain = [c for c in contracts if c.kind == kind and c.expiry == expiries[0]]
+    target = spot - itm_points if kind == "CE" else spot + itm_points
+    deeper = 1 if kind == "CE" else -1  # lower strikes are deeper for calls, higher for puts
+    return min(chain, key=lambda c: (abs(c.strike - target), deeper * c.strike))
+
+
 def _normalise(value: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", value.upper())
 

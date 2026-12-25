@@ -1,11 +1,11 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from app.brokers.base import Instrument, OptionContract
 from app.brokers.fyers import parse_nse_instruments, parse_symbol_specs
-from app.strategies.instruments import search_instruments
+from app.strategies.instruments import pick_contract, search_instruments
 from tests.conftest import AUTH
 
 
@@ -107,3 +107,26 @@ def test_instrument_search_suggests_listed_options(client, monkeypatch, prefix):
     ]
     assert [item["symbol"] for item in search("nifty dec fut", include_futures=True)] == [future]
     assert [item["symbol"] for item in search(future.lower(), include_futures=True)] == [future]
+
+
+TODAY = date(2026, 10, 27)  # a weekly expiry day
+
+
+def _strike_chain():
+    out = []
+    for expiry in (date(2026, 10, 27), date(2026, 11, 3), date(2026, 11, 9)):
+        for strike in range(24500, 25600, 50):
+            for kind in ("CE", "PE"):
+                out.append(OptionContract(f"NSE:NIFTY{expiry:%d%m}{strike}{kind}", kind, float(strike), expiry, 65))
+    return out
+
+
+def test_picks_300_points_in_the_money_on_todays_expiry():
+    ce = pick_contract(_strike_chain(), "CE", 25012.4, 300, TODAY)
+    pe = pick_contract(_strike_chain(), "PE", 25012.4, 300, TODAY)
+    assert (ce.kind, ce.strike, ce.expiry) == ("CE", 24700.0, TODAY)
+    assert (pe.kind, pe.strike, pe.expiry) == ("PE", 25300.0, TODAY)
+    # Halfway between strikes: the deeper in-the-money one.
+    assert pick_contract(_strike_chain(), "CE", 25025.0, 300, TODAY).strike == 24700.0
+    assert pick_contract(_strike_chain(), "PE", 25025.0, 300, TODAY).strike == 25350.0
+    assert pick_contract(_strike_chain(), "CE", 25000, 300, date(2026, 11, 10)) is None  # nothing after the last expiry

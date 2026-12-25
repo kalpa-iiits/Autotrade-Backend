@@ -11,12 +11,12 @@ from sqlalchemy import select
 
 from app.brokers.base import Depth, OptionContract
 from app.core.config import settings
+from app.core.market import IST
 from app.core.preflight import check_0922_option_chart_migration
 from app.main import app
 from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Position, Product, Side
 from app.strategies import deployments
 from app.strategies.base import Bar, BarBuilder, Strategy, Tick
-from app.strategies.builtin.nifty_previous_candle_reversal_atm_options import IST, NiftyPreviousCandleReversalATMOptions
 from app.strategies.builtin.sma_crossover import SmaCrossover
 from app.strategies.deployment import Deployment
 from app.strategies.models import StrategySignal
@@ -227,29 +227,6 @@ def test_second_candle_reconciles_external_longs_without_adopting_their_orders(d
     assert response.json()["external_long_options"] == hedges
 
 
-def test_1100_breakout_starts_with_manual_fyers_hedges(deploy, monkeypatch):
-    key = "nifty-1100-ce-pe-breakout"
-    deployment = next(item for item in deployments.DEPLOYMENTS if item.key == key)
-    client = deploy(deployment)
-    service = runtime(client).service
-    hedges = {"NSE:NIFTY26D1525000PE": 130, "NSE:NIFTY26D1527000CE": 130}
-    positions = [Position(symbol=symbol, quantity=qty, avg_price=10) for symbol, qty in hedges.items()]
-    monkeypatch.setattr(service, "name", "fyers")
-    monkeypatch.setattr(service, "resync", AsyncMock(return_value=0))
-    monkeypatch.setattr(service.broker, "get_positions", AsyncMock(return_value=positions))
-    monkeypatch.setattr(service.broker, "get_orders", AsyncMock(return_value=[]))
-
-    row = start_strategy(client, key)
-    runner = client.app.state.strategy_runner
-    running = runner.running[row["id"]]
-    assert set(running.strategy.ctx.external_long_options) == set(hedges)
-    assert running.positions == {}
-    assert not running.pending_order_ids
-    assert not signals(client, row["id"])
-    run(client, runner._reconcile_running)
-    assert runner.running[row["id"]] is running
-
-
 def test_second_candle_bbo_is_owner_scoped_and_reads_only_cached_stream_depth(deploy, monkeypatch):
     key = "nifty-second-candle-breakout-options"
     client = deploy(dep(key), dep("other"))
@@ -388,71 +365,6 @@ def test_changed_settings_come_back_stopped(deploy):
     assert (a["status"], a["max_orders_per_day"]) == ("stopped", 7)
     assert "changed in code" in a["last_error"]
     assert b["status"] == "running"  # unchanged: resumes
-
-
-def test_previous_candle_strategy_deploys_a_listed_option_as_its_signal_symbol(deploy, monkeypatch):
-    key = "nifty-previous-candle-reversal-atm-options"
-    symbol = "NSE:NIFTY26D1525500CE"
-    put, call = "NSE:NIFTY26D1525000PE", "NSE:NIFTY26D1527000CE"
-    c = deploy(dep(key, strategy=NiftyPreviousCandleReversalATMOptions, quantity=65, max_position=65),
-               dep("other", symbol=put))
-    service = c.app.state.accounts.get(ACCOUNT).service
-    broker = service.broker
-    broker.prices.update({symbol: 100, put: 100})
-    monkeypatch.setattr(service, "name", "fyers")
-    monkeypatch.setattr(service, "resync", AsyncMock(return_value=0))
-    get_positions = AsyncMock(return_value=[])
-    monkeypatch.setattr(broker, "get_positions", get_positions)
-    other = start_strategy(c, "other")
-    hedges = [Position(symbol=contract, quantity=130, avg_price=10) for contract in (put, call)]
-    get_positions.return_value = hedges
-    option = OptionContract(symbol, "CE", 25_500, datetime.now(IST).date() + timedelta(days=2), 65)
-    monkeypatch.setattr(broker, "get_option_catalogue", AsyncMock(return_value={"NIFTY": [option]}))
-    chain = AsyncMock(side_effect=AssertionError("Selected options must not be resolved as an underlying"))
-    monkeypatch.setattr(broker, "get_option_contracts", chain)
-    response = c.post("/api/strategies", headers=AUTH, json={
-        "deployment_key": key, "account_id": ACCOUNT, "symbol": symbol, "timeframe": "1m",
-    })
-    assert response.status_code == 201, response.text
-    row = response.json()
-    response = c.post(f"/api/strategies/{row['id']}/start", headers=AUTH)
-    assert response.status_code == 200, response.text
-    assert response.json()["symbol"] == symbol
-    assert symbol in c.app.state.accounts.get(ACCOUNT).service.watched_symbols()
-    chain.assert_not_called()
-
-    runner = c.app.state.strategy_runner
-    run(c, runner._reconcile_running)
-    assert instance(c, row["id"])["status"] == "running"
-    assert instance(c, other["id"])["status"] == "error"
-    get_positions.return_value = [*hedges, Position(symbol=symbol, quantity=65, avg_price=100)]
-    run(c, runner._reconcile_running)
-    stopped = instance(c, row["id"])
-    assert stopped["status"] == "error"
-    assert f"{symbol}: database 0, broker 65" in stopped["last_error"]
-    assert not signals(c, row["id"])
-
-
-def test_previous_candle_atm_starts_with_separate_manual_hedges(deploy, monkeypatch):
-    key = "nifty-previous-candle-reversal-atm-options"
-    c = deploy(dep(key, strategy=NiftyPreviousCandleReversalATMOptions, quantity=65, max_position=65))
-    service = runtime(c).service
-    put, call = "NSE:NIFTY26D1525000PE", "NSE:NIFTY26D1527000CE"
-    expiry = datetime.now(IST).date() + timedelta(days=2)
-    chain = [OptionContract(put, "PE", 25_000, expiry, 65), OptionContract(call, "CE", 27_000, expiry, 65)]
-    hedges = [Position(symbol=contract, quantity=130, avg_price=10) for contract in (put, call)]
-    monkeypatch.setattr(service, "name", "fyers")
-    monkeypatch.setattr(service, "resync", AsyncMock(return_value=0))
-    monkeypatch.setattr(service.broker, "get_option_contracts", AsyncMock(return_value=chain))
-    monkeypatch.setattr(service.broker, "get_positions", AsyncMock(return_value=hedges))
-    row = start_strategy(c, key)
-
-    runner = c.app.state.strategy_runner
-    run(c, runner._reconcile_running)
-    running = runner.running[row["id"]]
-    assert set(running.strategy.ctx.external_long_options) == {put, call}
-    assert not running.positions
-    assert not signals(c, row["id"])
 
 
 def test_removed_and_readded(deploy):
@@ -4936,14 +4848,23 @@ def test_timeframe_sets_the_bar_length(deploy):
     assert running.strategy.bar_seconds == 900 and running.strategy.ctx.timeframe == "15m"
 
 
-def test_strategy_can_restrict_timeframes(deploy):
-    from app.strategies.builtin.intraday_breakout import IntradayBreakout
+def test_strategy_history_reaches_the_broker(deploy):
+    client = deploy(dep())
+    row = start_strategy(client, "test")
+    running = client.app.state.strategy_runner.running[row["id"]]
+    candles = run(client, running.strategy.ctx.history, "D", 30)
+    assert len(candles) >= 14 and all(candle.high > candle.low for candle in candles)
 
-    c = deploy(dep("brk", strategy=IntradayBreakout))
-    assert add(c, "brk", "NSE:TCS-EQ", "60m").status_code == 422  # breakout allows up to 15m
+
+def test_strategy_can_restrict_timeframes(deploy):
+    class LimitedTimeframes(Scripted):
+        timeframes = ("1m", "5m")
+
+    c = deploy(dep("brk", strategy=LimitedTimeframes))
+    assert add(c, "brk", "NSE:TCS-EQ", "60m").status_code == 422
     assert add(c, "brk", "NSE:TCS-EQ", "5m").status_code == 201
     with pytest.raises(ValueError, match="supports"):
-        dep("x", strategy=IntradayBreakout, timeframe="60m")
+        dep("x", strategy=LimitedTimeframes, timeframe="60m")
 
 
 def test_change_symbol_and_timeframe_while_stopped(deploy):
@@ -5236,9 +5157,11 @@ def test_strategy_product_override_reaches_entry_and_exit_orders(deploy):
 
 
 def test_option_strategies_take_fixed_quantity_only(deploy):
-    from app.strategies.builtin.intraday_breakout_options import IntradayBreakoutOptions
+    class FixedQuantity(Scripted):
+        capital_sizing = False
+        backtest_note = "Use fixed units."
 
-    c = deploy(dep("opt", strategy=IntradayBreakoutOptions, quantity=65, max_position=650, max_order_qty=650))
+    c = deploy(dep("opt", strategy=FixedQuantity, quantity=65, max_position=650, max_order_qty=650))
     inst = by_key(c, "opt")
     r = c.patch(f"/api/strategies/{inst['id']}", json={"size_mode": "capital", "capital_per_trade": 100000}, headers=AUTH)
     assert r.status_code == 422 and "fixed quantity" in r.json()["detail"]
@@ -5247,18 +5170,20 @@ def test_option_strategies_take_fixed_quantity_only(deploy):
     assert catalog["opt"]["capital_sizing"] is False and catalog["opt"]["backtest_note"]
 
 
-def test_previous_candle_five_minute_quantity_is_fixed_in_the_api(deploy):
-    production = next(
-        value for value in deployments.DEPLOYMENTS
-        if value.key == "nifty-previous-candle-reversal-atm-options"
-    )
-    c = deploy(replace(production, timeframe="5m"))
-    instance = by_key(c, production.key)
+def test_timeframe_can_lock_quantity_in_the_api(deploy):
+    class LockedQuantity(Scripted):
+        @classmethod
+        def fixed_quantity_for_timeframe(cls, timeframe):
+            return 65 if timeframe == "5m" else None
+
+    key = "locked-quantity"
+    client = deploy(dep(key, strategy=LockedQuantity, timeframe="5m", quantity=65, max_position=650))
+    instance = by_key(client, key)
     assert instance["fixed_quantity"] == instance["total_quantity"] == 65
     url = f"/api/strategies/{instance['id']}"
-    rejected = c.patch(url, json={"fixed_quantity": 130}, headers=AUTH)
+    rejected = client.patch(url, json={"fixed_quantity": 130}, headers=AUTH)
     assert rejected.status_code == 422 and "65 units" in rejected.json()["detail"]
-    allowed = c.patch(url, json={"fixed_quantity": 65}, headers=AUTH)
+    allowed = client.patch(url, json={"fixed_quantity": 65}, headers=AUTH)
     assert allowed.status_code == 200 and allowed.json()["fixed_quantity"] == 65
 
 

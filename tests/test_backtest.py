@@ -7,10 +7,9 @@ import pytest
 from pydantic import BaseModel
 
 from app.brokers.base import Candle, OptionContract
-from app.strategies.backtest import Simulation, _aggregate, summarize, trade_rows
+from app.strategies.backtest import Backtester, History, SimTrade, Simulation, _aggregate, summarize, trade_rows
 from app.strategies.base import Bar, Strategy
 from app.strategies.builtin.sma_crossover import SmaCrossover
-from app.strategies.builtin.intraday_breakout import IntradayBreakout
 from app.strategies.deployment import Deployment
 from app.strategies.deployments import DEPLOYMENTS
 from tests.test_strategies import AUTH, SYM, deploy  # noqa: F401  (fixture)
@@ -68,7 +67,8 @@ def test_size_comes_from_equity_and_compounds():
     assert broke.trades == [] and broke.blocked > 0
 
 
-def test_new_tick_strategy_uses_shared_five_second_fills_and_execution_sizing():
+@pytest.mark.parametrize("complete_seconds", [True, False])
+def test_backtester_uses_five_second_fills_or_minute_fallback(monkeypatch, complete_seconds):
     start = datetime(2026, 10, 20, 4, 0, tzinfo=timezone.utc)
     minute = candles((100, 100, 110), start)
     entry = minute[1].start
@@ -80,12 +80,27 @@ def test_new_tick_strategy_uses_shared_five_second_fills_and_execution_sizing():
         Candle(exit + timedelta(seconds=5), 109, 109, 109, 109),
     )
     deployment = Deployment(key="new", strategy=EveryBar, symbol=SYM, quantity=1)
-    sim = Simulation(deployment, SYM, "1m", daily=[], capital=1000, tick_size=0.05)
-    asyncio.run(sim.run(minute, fine))
+    tester = Backtester()
 
-    trade, = sim.trades
-    assert (trade.entry_at, trade.entry_price, trade.quantity) == (fine[1].start, 101.05, 9)
-    assert (trade.exit_at, trade.exit_price) == (fine[3].start, 108.95)
+    class Broker:
+        async def get_backtest_execution_history(self, symbol, first, last):
+            assert (symbol, first, last) == (SYM, start.date(), start.date())
+            return fine if complete_seconds else fine[1::2]
+
+    async def history(*args):
+        return History(minute, daily=[], since=start.date(), tick_size=0.05)
+
+    monkeypatch.setattr(tester, "_history", history)
+    report = asyncio.run(tester.run(1, Broker(), deployment, SYM, "1m", start.date(), start.date(), capital=1000))
+    trade, = report.trades
+    if complete_seconds:
+        assert (trade.entry_at, trade.entry_price, trade.quantity) == (fine[1].start, 101.05, 9)
+        assert (trade.exit_at, trade.exit_price) == (fine[3].start, 108.95)
+        assert "covers 2 of 3" in report.assumptions[-1]
+    else:
+        assert (trade.entry_at, trade.entry_price, trade.quantity) == (entry, 100.05, 9)
+        assert (trade.exit_at, trade.exit_price) == (exit, 109.95)
+        assert "covers 0 of 3" in report.assumptions[-1]
 
 
 def test_tick_reversal_can_close_and_open_on_the_same_five_second_quote():
@@ -183,6 +198,16 @@ def test_summary():
     assert s["profit_factor"] == round(4 / 6, 2)
 
 
+def test_realized_drawdown_resets_each_year():
+    trades = [
+        SimTrade("LONG", 65, start, 25_050, None, start + timedelta(minutes=1), 25_001, low=25_000)
+        for start in (datetime(2026, 12, 31, 9, 17, tzinfo=IST), datetime(2027, 1, 4, 9, 17, tzinfo=IST))
+    ]
+    stats = summarize(trades, capital=500_000, realized_drawdown=True)
+    assert stats["net_pnl"] == -98 * 65
+    assert stats["max_drawdown"] == 49 * 65
+
+
 def test_trade_excursions():
     # Long at the second candle's open (101); that candle dips to 95 and spikes to 110.
     c = candles((100, 101, 101, 101))
@@ -202,28 +227,6 @@ def test_minute_candles_aggregate_to_selected_timeframe():
     assert (grouped[1].open, grouped[1].close) == (115, 115)
 
 
-def test_intraday_breakout_matches_pine_stop_fills_and_reports_gross():
-    day = datetime(2026, 10, 26, tzinfo=IST)
-    daily = [Candle(day - timedelta(days=i), 1000, 1100, 1000, 1050) for i in range(20, 0, -1)]
-    minute_bars = []
-    for minute in range(25, 30):
-        at = day.replace(hour=10, minute=minute)
-        minute_bars.append(Candle(at, 1000.5, 1001, 1000, 1000.5))
-    # The resting buy-stop fills at 1001 (not this candle's 1005 high). TradingView's
-    # open->high->low path then hits the pre-placed 976 stop in the same candle.
-    minute_bars.append(Candle(day.replace(hour=10, minute=30), 1000.5, 1005, 970, 980))
-    dep = Deployment(
-        key="pine-breakout", strategy=IntradayBreakout, symbol=SYM, timeframe="1m", quantity=65,
-        backtest_fixed_quantity=65,
-    )
-    sim = Simulation(dep, SYM, "1m", daily=daily, capital=100_000)
-    asyncio.run(sim.run(minute_bars))
-
-    first = sim.trades[0]
-    assert (first.direction, first.quantity, first.entry_price, first.exit_price) == ("LONG", 65, 1001, 976)
-    assert first.pnl == (976 - 1001) * 65
-
-
 def test_trade_log_reports_gross_short_loss_and_break_even():
     dep = Deployment(key="gross", strategy=EveryBar, symbol=SYM, quantity=65)
     sim = Simulation(dep, SYM, "1m", daily=[], fixed_quantity=65)
@@ -239,35 +242,6 @@ def test_trade_log_reports_gross_short_loss_and_break_even():
     ]
     stats = summarize(sim.trades)
     assert (stats["trades"], stats["losses"], stats["net_pnl"]) == (2, 1, -6.50)
-
-
-def test_intraday_breakout_rounds_stops_to_the_tick_like_pine():
-    # Average range 99.9 puts the stop at 1001 - 24.975 = 976.025: off the 0.05 grid.
-    day = datetime(2026, 10, 26, tzinfo=IST)
-    daily = [Candle(day - timedelta(days=i), 1000, 1099.9, 1000, 1050) for i in range(20, 0, -1)]
-    minute_bars = [Candle(day.replace(hour=10, minute=m), 1000.5, 1001, 1000, 1000.5) for m in range(25, 30)]
-    minute_bars.append(Candle(day.replace(hour=10, minute=30), 1000.5, 1005, 970, 980))
-    dep = Deployment(key="pine-breakout", strategy=IntradayBreakout, symbol=SYM, timeframe="1m", quantity=65,
-                     backtest_fixed_quantity=65)
-
-    def exit_price(tick_size):
-        sim = Simulation(dep, SYM, "1m", daily=daily, capital=100_000, tick_size=tick_size)
-        asyncio.run(sim.run(minute_bars))
-        return sim.trades[0].exit_price
-
-    assert exit_price(None) == 976.025  # tick unknown: unrounded
-    assert exit_price(0.05) == 975.95  # stop rounded to 976.00, then one adverse execution tick
-
-
-def test_tick_stop_rounds_against_the_position():
-    strategy = object.__new__(IntradayBreakout)
-    strategy.ctx = type("Ctx", (), {"tick_size": 0.05})()
-    assert strategy._tick_stop(706.852, long=True) == 706.85
-    assert strategy._tick_stop(689.74, long=True) == 689.7
-    assert strategy._tick_stop(685.43, long=False) == 685.45
-    assert strategy._tick_stop(697.85, long=False) == 697.85  # already on the grid
-    strategy.ctx.tick_size = None
-    assert strategy._tick_stop(685.43, long=False) == 685.43
 
 
 def test_catalog_and_performance(deploy):
@@ -312,9 +286,14 @@ def test_catalog_and_performance(deploy):
     assert status(f"account_id=999&symbol={SYM}&timeframe=1m") == 404
 
 
-def test_immediate_100_tester_uses_spot_even_with_a_stale_option_symbol(deploy):
-    key = "nifty-immediate-100-reversal-atm-options"
-    client = deploy(next(dep for dep in DEPLOYMENTS if dep.key == key))
+def test_fixed_symbol_tester_uses_spot_even_with_a_stale_option_symbol(deploy):
+    class FixedSpot(EveryBar):
+        backtest_symbol = "NSE:NIFTY50-INDEX"
+
+    key = "fixed-spot-test"
+    client = deploy(Deployment(
+        key=key, strategy=FixedSpot, symbol=FixedSpot.backtest_symbol, timeframe="1m", quantity=1,
+    ))
     path = f"/api/strategies/catalog/{key}"
     catalog = client.get(path, headers=AUTH).json()
     assert catalog["backtest_symbol"] == "NSE:NIFTY50-INDEX"
@@ -331,32 +310,6 @@ def test_immediate_100_tester_uses_spot_even_with_a_stale_option_symbol(deploy):
     assert matrix.status_code == 200, matrix.text
     assert matrix.json()["symbol"] == report.json()["symbol"]
     assert matrix.json()["timeframes"]["1m"] == report.json()["summary"]["all"]
-
-
-@pytest.mark.parametrize("symbol", ["NSE:RELIANCE-EQ", "NSE:RELIANCE26DEC1400CE"])
-def test_opening_close_tester_replays_the_selected_chart(deploy, monkeypatch, symbol):
-    key = "nifty-opening-close-reversal-atm-options"
-    client = deploy(next(dep for dep in DEPLOYMENTS if dep.key == key))
-    broker = client.app.state.accounts.get(ACCOUNT).service.broker
-    day = datetime.now(IST).date() - timedelta(days=7)
-
-    async def history(instrument, resolution, start, end):
-        assert instrument == symbol
-        if resolution == "D":
-            return []
-        return [Candle(datetime.combine(day, at, IST), price, price, price, price) for at, price in (
-            (time(9, 16), 100), (time(9, 17), 103), (time(9, 22), 100), (time(15, 29), 99),
-        )]
-
-    monkeypatch.setattr(broker, "get_history", history)
-    path = f"/api/strategies/catalog/{key}"
-    assert client.get(path, headers=AUTH).json()["backtest_symbol"] is None
-    report = client.get(f"{path}/performance", params={
-        "account_id": ACCOUNT, "symbol": symbol, "timeframe": "1m", "start": day, "end": day,
-    }, headers=AUTH)
-    assert report.status_code == 200, report.text
-    assert report.json()["symbol"] == symbol
-    assert [trade["direction"] for trade in report.json()["trades"]] == ["LONG", "SHORT"]
 
 
 def test_breakout_options_reports_premium_fills_through_the_tester(deploy, monkeypatch):
@@ -480,10 +433,11 @@ def test_0922_tester_handles_duplicate_chart_candles(deploy, monkeypatch, symbol
 @pytest.mark.parametrize("symbol", [
     "NSE:NIFTY26OCT26000CE", "NFO:NIFTY26OCT26000PE", "NSE:NIFTY26OCTFUT", "NFO:NIFTY26OCTFUT",
 ])
-def test_previous_candle_reversal_runs_on_the_selected_contract_candles(deploy, monkeypatch, symbol):
-    key = "nifty-previous-candle-reversal-atm-options"
-    dep = next(dep for dep in DEPLOYMENTS if dep.key == key)
-    client = deploy(dep)
+def test_tester_loads_the_selected_contract_candles(deploy, monkeypatch, symbol):
+    key = "selected-contract-test"
+    client = deploy(Deployment(
+        key=key, strategy=EveryBar, symbol=SYM, timeframe="1m", quantity=1, backtest_fixed_quantity=1,
+    ))
     broker = client.app.state.accounts.get(ACCOUNT).service.broker
     day = date(2026, 10, 26)
 
@@ -514,7 +468,5 @@ def test_previous_candle_reversal_runs_on_the_selected_contract_candles(deploy, 
     assert response.is_success, response.text
     report = response.json()
     assert report["symbol"] == symbol and report["option_expiry"] is None
-    assert [
-        (trade["direction"], trade["entry_price"], trade["exit_price"])
-        for trade in report["trades"]
-    ] == [("LONG", 102, 94.75), ("SHORT", 94.75, 90)]
+    trade, = report["trades"]
+    assert (trade["direction"], trade["entry_price"], trade["exit_price"]) == ("LONG", 102, 90)

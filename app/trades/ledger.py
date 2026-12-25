@@ -80,7 +80,7 @@ class TradeLedger:
             self._fast_flat_postgres = None
 
     async def prepare_fast_flat_reversal(self) -> None:
-        """Prepare an optional writer for the opening-close strategy's verified flat exits."""
+        """Prepare an optional writer for strategies that use verified flat exits."""
         async with self._lock:
             engine = db.engine()
             if self._fast_flat_postgres is None and engine.dialect.name == "postgresql":

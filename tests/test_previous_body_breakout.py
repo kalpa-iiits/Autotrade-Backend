@@ -10,7 +10,7 @@ from app.orders.schemas import OrderStatus, OrderType, Side
 from app.strategies import runner as runner_module
 from app.strategies.backtest import Simulation
 from app.strategies.builtin.previous_body_breakout import (
-    IST, PREVIOUS_BODY_SINGLE_OPTION_KEY, SQUARE_OFF_REASON, TARGET_REASON,
+    IST, SQUARE_OFF_REASON, TARGET_REASON,
 )
 from app.strategies.deployments import DEPLOYMENTS
 from tests.conftest import ACCOUNT, run, runtime
@@ -122,10 +122,10 @@ def test_catalog_deployment_and_strategy_tester_expose_all_timeframes(deploy):
         assert (response.json()["timeframe"], response.json()["status"]) == (timeframe, "stopped")
 
 
-@pytest.mark.parametrize("key", [DEPLOYMENT.key, PREVIOUS_BODY_SINGLE_OPTION_KEY])
-def test_strategy_tester_replays_buy_only_with_same_candle_reentry(deploy, monkeypatch, key):
-    symbol = "NFO:NIFTY29DEC26C25300" if key == PREVIOUS_BODY_SINGLE_OPTION_KEY else "NSE:NIFTY25JAN24000CE"
-    deployment = replace(next(dep for dep in DEPLOYMENTS if dep.key == key), symbol=symbol)
+def test_strategy_tester_replays_buy_only_with_same_candle_reentry(deploy, monkeypatch):
+    symbol = "NSE:NIFTY25JAN24000CE"
+    key = DEPLOYMENT.key
+    deployment = replace(DEPLOYMENT, symbol=symbol)
     client = deploy(deployment)
     broker = runtime(client).service.broker
     opening = (datetime.now(IST) - timedelta(days=1)).replace(hour=9, minute=15, second=0, microsecond=0)
