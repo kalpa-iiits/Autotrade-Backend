@@ -27,7 +27,7 @@ from app.core.db import alembic_config
 from app.core.instance_lock import AlreadyRunning, InstanceLock, lock_path
 from app.core.ratelimit import RateLimiter
 from app.orders.models import OrderRecord
-from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Position, Side
+from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Position, Product, Side
 from app.strategies.base import Strategy, Tick
 from app.strategies.runner import StrategyError
 from app.trades.models import Fill
@@ -133,24 +133,106 @@ def test_renamed_adaptive_seller_reconciles_unrecorded_option_position(deploy):
         run(c, runner._reconcile_broker_state, running.config, service)
 
 
-def test_periodic_reconciliation_stops_strategy_on_broker_mismatch(deploy):
-    c = deploy(dep("periodic-reconcile"))
+@pytest.mark.parametrize("trade_during_reconciliation", [False, True])
+def test_periodic_reconciliation_holds_entries_and_resumes_same_worker(
+    deploy, monkeypatch, trade_during_reconciliation,
+):
+    class AuditStrategy(Scripted):
+        pass
+
+    AuditStrategy.trade_during_reconciliation = trade_during_reconciliation
+    c = deploy(dep("periodic-reconcile", strategy=AuditStrategy))
     inst = start_strategy(c, "periodic-reconcile")
     SCRIPT.append(("buy",))
     tick(c)
     runner = c.app.state.strategy_runner
     service = c.app.state.accounts.get(1).service
     service.name = "fyers"  # exercise the real-account gate with the deterministic fake broker
+    running = runner.running[inst["id"]]
+    worker = running.worker
 
     run(c, runner._reconcile_running)  # matching state stays live
     assert inst["id"] in runner.running
 
     service.broker.positions[SYM].quantity = 2
     run(c, runner._reconcile_running)
-    assert inst["id"] not in runner.running
-    got = c.get(f"/api/strategies/{inst['id']}", headers=AUTH).json()
-    assert got["status"] == "error"
+    assert runner.running[inst["id"]] is running and running.worker is worker and not worker.done()
+    got = _status(c, inst["id"])
+    assert got["status"] == "error" and got["active"] is True
     assert "database 1, broker 2" in got["last_error"]
+    assert not running.strategy.ctx.entry_orders_available
+    active = c.get("/api/strategies?status=running", headers=AUTH).json()["strategies"]
+    assert any(row["id"] == inst["id"] for row in active)
+    for command in [("buy",), ("sell", 2)]:
+        SCRIPT.append(command)
+        tick(c)
+        assert "new entries are paused" in signals(c, inst["id"])[0]["message"]
+    assert len(service.broker.orders) == 1
+
+    with monkeypatch.context() as patch:
+        _break_order_book(service, patch)
+        run(c, runner._reconcile_running)
+        assert runner.running[inst["id"]] is running and running.reconciliation_hold
+
+    service.broker.positions[SYM].quantity = 1
+    run(c, runner._reconcile_running)
+    assert runner.running[inst["id"]] is running and running.worker is worker
+    assert _status(c, inst["id"])["status"] == "running"
+    assert _status(c, inst["id"])["last_error"] is None
+    SCRIPT.append(("buy",))
+    tick(c)
+    assert running.position == 2
+
+
+def test_reconciliation_hold_allows_only_broker_verified_closes(deploy):
+    c = deploy(dep("held-close"))
+    inst = start_strategy(c, "held-close")
+    SCRIPT.append(("buy",))
+    tick(c)
+    runner = c.app.state.strategy_runner
+    service = runtime(c).service
+    service.name = "fyers"
+    running = runner.running[inst["id"]]
+    position = service.broker.positions[SYM]
+    position.product = Product.INTRADAY
+    position.quantity = 2
+    run(c, runner._reconcile_running)
+
+    SCRIPT.append(("exit",))
+    tick(c)
+    assert running.position == 1 and len(service.broker.orders) == 1
+
+    position.quantity = 1
+    SCRIPT.append(("exit",))
+    tick(c)
+    assert running.position == 0 and len(service.broker.orders) == 2
+    assert running.reconciliation_hold
+    run(c, runner._reconcile_running)
+    assert not running.reconciliation_hold
+
+
+def test_fast_audit_only_reconciles_held_strategies_on_a_shared_account(deploy, monkeypatch):
+    c = deploy(dep("held-strategy"), dep("healthy-strategy"))
+    held = start_strategy(c, "held-strategy")
+    healthy = start_strategy(c, "healthy-strategy")
+    runner = c.app.state.strategy_runner
+    runtime(c).service.name = "fyers"
+    runner.running[held["id"]].reconciliation_hold = True
+    reconciled = []
+
+    async def reconcile(config, service, snapshot, *, running):
+        reconciled.append(config.id)
+        return {}
+
+    monkeypatch.setattr(runner, "_reconcile_broker_state", reconcile)
+
+    run(c, lambda: runner._reconcile_running(account_ids={1}, held_only=True))
+    assert reconciled == [held["id"]]
+    assert not runner.running[held["id"]].reconciliation_hold
+
+    reconciled.clear()
+    run(c, runner._reconcile_running)
+    assert set(reconciled) == {held["id"], healthy["id"]}
 
 
 class KeepRunningOnAuditError(Scripted):
@@ -273,7 +355,7 @@ def test_missing_periodic_snapshot_allows_trading_until_confirmed_mismatch(deplo
     assert runner.running[inst["id"]] is running
     service.broker.positions[SYM].quantity = 2
     run(c, runner._reconcile_running)
-    assert inst["id"] not in runner.running
+    assert runner.running[inst["id"]] is running and running.reconciliation_hold
     assert "database 1, broker 2" in _status(c, inst["id"])["last_error"]
 
 
@@ -343,7 +425,7 @@ def test_failed_retry_backs_off_and_keeps_trying(deploy, monkeypatch):
     assert _status(c, inst["id"])["last_error"].endswith("(retrying automatically)")
 
 
-def test_real_mismatch_is_not_retried(deploy):
+def test_reconciliation_hold_survives_worker_reconstruction(deploy):
     c = deploy(dep("mismatch"))
     inst = start_strategy(c, "mismatch")
     SCRIPT.append(("buy",))
@@ -354,7 +436,19 @@ def test_real_mismatch_is_not_retried(deploy):
     service.broker.positions[SYM].quantity = 2  # e.g. changed by hand in the Fyers app
     run(c, runner._reconcile_running)
     assert inst["id"] not in runner._retries
-    assert not _status(c, inst["id"])["last_error"].endswith("(retrying automatically)")
+    held_status = _status(c, inst["id"])
+    run(c, runner.stop, inst["id"], "error", held_status["last_error"])
+    run(c, runner.resume)
+    assert _status(c, inst["id"])["active"] is True
+    assert inst["id"] not in runner.running and inst["id"] in runner._retries
+    assert runner._retries[inst["id"]][1] == 10.0
+    run(c, runner._retry_one, inst["id"])
+    assert runner._retries[inst["id"]][1] == 10.0
+
+    service.broker.positions[SYM].quantity = 1
+    run(c, runner._retry_one, inst["id"])
+    assert runner.running[inst["id"]].position == 1
+    assert _status(c, inst["id"])["status"] == "running"
 
 
 @pytest.mark.parametrize(("entry", "exit_side", "startup"), [
@@ -376,8 +470,8 @@ def test_broker_confirmed_full_exit_is_attributed_and_strategy_resumes(deploy, e
         # A flat position snapshot can precede the broker's order-book update.
         exposure = service.broker.positions.pop(SYM)
         run(c, runner._reconcile_running)
-        assert inst["id"] not in runner.running
-        run(c, runner._retry_one, inst["id"])
+        held_worker = runner.running[inst["id"]].worker
+        assert runner.running[inst["id"]].reconciliation_hold
         assert _status(c, inst["id"])["last_error"].endswith("(retrying automatically)")
         assert len(signals(c, inst["id"])) == 1
         service.broker.positions[SYM] = exposure
@@ -391,7 +485,8 @@ def test_broker_confirmed_full_exit_is_attributed_and_strategy_resumes(deploy, e
     if startup:
         run(c, runner.resume)
     else:
-        run(c, runner._retry_one, inst["id"])
+        run(c, runner._reconcile_running)
+        assert runner.running[inst["id"]].worker is held_worker
     running = runner.running[inst["id"]]
     assert running.position == 0 and running.positions == {}
     assert running.strategy.ctx.broker_exit_reconciled
@@ -420,8 +515,7 @@ def test_broker_exit_with_mixed_position_ownership_is_not_attributed(deploy):
             action="place_order", symbol=SYM, side=side, quantity=quantity, order_type=OrderType.MARKET,
         ))
     run(c, runner._reconcile_running)
-    run(c, runner._retry_one, inst["id"])
-    assert inst["id"] not in runner.running
+    assert runner.running[inst["id"]].reconciliation_hold
     assert "database 1, broker 0" in _status(c, inst["id"])["last_error"]
     assert len(signals(c, inst["id"])) == 1
 

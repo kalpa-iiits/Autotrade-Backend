@@ -337,6 +337,9 @@ class BrokerExitPending(BrokerUnavailable):
 # last_error, is retried with backoff (and right after its account reconnects), and is resumed
 # on the next server start too. Stopping it by hand ends the retries.
 RETRY_NOTE = " (retrying automatically)"
+RECONCILIATION_HOLD_PREFIX = "Reconciliation hold: "
+RECONCILIATION_ENTRY_PAUSED = "Broker reconciliation is pending; new entries are paused"
+RECONCILIATION_HOLD_RETRY_INTERVAL = 10.0
 RETRY_FIRST_DELAY = 30.0
 RETRY_MAX_DELAY = 300.0
 LEGACY_RECONCILIATION_ERRORS = (
@@ -346,8 +349,7 @@ LEGACY_RECONCILIATION_ERRORS = (
 
 
 def _retryable(exc: BaseException) -> bool:
-    # A real mismatch or bad state is a StrategyError and stays stopped; anything else that
-    # broke a start (a network error fetching tick sizes, ...) is worth another try.
+    # Startup retries transient failures and explicitly deferred reconciliation holds.
     return isinstance(exc, BrokerUnavailable) or not isinstance(exc, StrategyError)
 
 
@@ -550,7 +552,10 @@ class StrategyContext:
         strategy retry from spending broker quota after its daily order cap is exhausted.
         Position-reducing exits deliberately do not consult this property.
         """
-        return self._inst.orders_today < self._inst.config.max_orders_per_day
+        return (
+            not self._inst.reconciliation_hold
+            and self._inst.orders_today < self._inst.config.max_orders_per_day
+        )
 
     async def cancel_pending_entry(self, reason: str) -> None:
         """Cancel this instance's open entry order after its strategy invalidates the signal.
@@ -1440,6 +1445,7 @@ class RunningInstance:
         self.pending_primary_fill_averages: dict[str, float] = {}
         self.execution_revision = 0
         self.reconciliation_error: str | None = None
+        self.reconciliation_hold = False
         self.opening_position_error: str | None = None
         self.opening_position_needs_audit = False
         self.published_reconciliation_error: str | None = None
@@ -1567,6 +1573,7 @@ class StrategyRunner:
         # from being assigned after the live request has committed its final outcome.
         self._durable_unknown_refresh_lock = asyncio.Lock()
         self._retries: dict[int, tuple[float, float]] = {}  # instance id -> (next try, delay)
+        self._held_start_retries: set[int] = set()
         self._retry_wake = asyncio.Event()
         self._retry_task: asyncio.Task | None = None
         self._retry_forced = False  # retry_now: try even outside market hours
@@ -3527,7 +3534,7 @@ class StrategyRunner:
             except ReconciliationDeferred as exc:
                 await self._start_failed(instance_id, exc)
                 return
-            self._retries.pop(instance_id, None)
+            self._clear_retry(instance_id)
 
     async def _recover_durable_unknown_submissions(
         self, config: StrategyInstance, service: BrokerService,
@@ -3610,8 +3617,11 @@ class StrategyRunner:
             dep.strategy.check_symbol(config.symbol)
         except ValueError as e:
             raise StrategyError(str(e)) from e
+        held = (config.last_error or "").startswith(RECONCILIATION_HOLD_PREFIX)
         service = self.service(config.account_id)
         if service is None:
+            if held:
+                raise ReconciliationDeferred(f"{RECONCILIATION_HOLD_PREFIX}Broker account is unavailable")
             if dep.strategy.keep_running_on_reconciliation_error:
                 raise ReconciliationDeferred("Broker account is unavailable for reconciliation")
             raise StrategyError("Its broker account is not available (deleted?)")
@@ -3623,6 +3633,8 @@ class StrategyRunner:
         try:
             await self._reconcile_startup(config, service, attribute_exits=not keep_active)
         except Exception as exc:
+            if held and (isinstance(exc, BrokerStateMismatch) or _retryable(exc)):
+                raise ReconciliationDeferred(f"{RECONCILIATION_HOLD_PREFIX}{exc}") from exc
             if keep_active:
                 raise ReconciliationDeferred(str(exc)) from exc
             raise
@@ -3790,7 +3802,7 @@ class StrategyRunner:
         if status == "stopped":
             async with self._start_locks.setdefault(instance_id, asyncio.Lock()):
                 await self._stop(instance_id, status, error)
-                self._retries.pop(instance_id, None)
+                self._clear_retry(instance_id)
         else:
             await self._stop(instance_id, status, error)
 
@@ -3812,6 +3824,7 @@ class StrategyRunner:
                     await asyncio.shield(checkpoint)
                 if status == "stopped":
                     inst.reconciliation_error = None
+                    inst.reconciliation_hold = False
                 if inst.strategy is not None:
                     try:
                         await inst.strategy.on_stop()
@@ -3839,12 +3852,13 @@ class StrategyRunner:
     async def stop_all(self, account_ids: set[int] | None = None) -> list[int]:
         """Kill switch: stop every running instance (of these accounts only, if given)."""
         ids = [i for i, inst in self.running.items() if account_ids is None or inst.account_id in account_ids]
-        if self._retries and self.reconciliation_active_keys:
+        if self._retries:
             async with db.session() as s:
                 waiting = list(await s.scalars(
                     select(StrategyInstance.id).where(
                         StrategyInstance.id.in_(self._retries),
-                        StrategyInstance.deployment_key.in_(self.reconciliation_active_keys),
+                        StrategyInstance.deployment_key.in_(self.reconciliation_active_keys)
+                        | StrategyInstance.last_error.startswith(RECONCILIATION_HOLD_PREFIX),
                         *([StrategyInstance.account_id.in_(account_ids)] if account_ids is not None else []),
                     )
                 ))
@@ -3887,7 +3901,8 @@ class StrategyRunner:
         return row.id in self.running or row.status == "running" or (
             row.status == "error"
             and (row.last_error or "").endswith(RETRY_NOTE)
-            and row.deployment_key in self.reconciliation_active_keys
+            and (row.deployment_key in self.reconciliation_active_keys
+                 or (row.last_error or "").startswith(RECONCILIATION_HOLD_PREFIX))
         )
 
     async def quiesce(self) -> None:
@@ -4132,26 +4147,45 @@ class StrategyRunner:
         """Periodically prove that every real-broker strategy still matches broker truth."""
         interval = self.settings.strategy_reconcile_interval
         deadline = monotonic() + interval
+        hold_deadline: float | None = None
         while True:
+            now = monotonic()
+            if not any(inst.reconciliation_hold for inst in self.running.values()):
+                hold_deadline = None
+            elif hold_deadline is None:
+                hold_deadline = now + RECONCILIATION_HOLD_RETRY_INTERVAL
+            next_deadline = min(deadline, hold_deadline) if hold_deadline is not None else deadline
             try:
                 await asyncio.wait_for(self._opening_reconciliation_wakeup.wait(),
-                                       max(0.0, deadline - monotonic()))
+                                       max(0.0, next_deadline - now))
             except TimeoutError:
                 pass
             urgent = self._opening_reconciliation_wakeup.is_set()
             self._opening_reconciliation_wakeup.clear()
-            if urgent:
+            if urgent and any(inst.opening_position_needs_audit for inst in self.running.values()):
                 # Let the external update settle and limit repeated account reads during a lag.
                 await asyncio.sleep(1.0)
-            periodic = monotonic() >= deadline
+            now = monotonic()
+            periodic = now >= deadline
             if periodic:
-                deadline = monotonic() + interval
-            affected = {inst.account_id for inst in self.running.values() if inst.opening_position_needs_audit}
+                deadline = now + interval
+            full_audit = periodic and in_market_hours()
+            hold_due = hold_deadline is not None and now >= hold_deadline
+            if hold_deadline is not None and (hold_due or full_audit):
+                hold_deadline = now + RECONCILIATION_HOLD_RETRY_INTERVAL
             try:
-                if periodic and in_market_hours():
+                if full_audit:
                     await self._reconcile_running()
-                elif urgent and affected:
-                    await self._reconcile_running(account_ids=affected)
+                else:
+                    affected = {inst.account_id for inst in self.running.values()
+                                if (urgent or periodic) and inst.opening_position_needs_audit}
+                    if affected:
+                        await self._reconcile_running(account_ids=affected)
+                    if hold_due:
+                        held_accounts = {inst.account_id for inst in self.running.values()
+                                         if inst.reconciliation_hold} - affected
+                        if held_accounts:
+                            await self._reconcile_running(account_ids=held_accounts, held_only=True)
             except Exception:
                 # Per-account failures are handled below. Keep an unexpected bug from silently
                 # killing all future safety checks.
@@ -4159,7 +4193,9 @@ class StrategyRunner:
             if any(inst.opening_position_needs_audit for inst in self.running.values()):
                 self._opening_reconciliation_wakeup.set()
 
-    async def _reconcile_running(self, *, account_ids: set[int] | None = None) -> None:
+    async def _reconcile_running(
+        self, *, account_ids: set[int] | None = None, held_only: bool = False,
+    ) -> None:
         by_account: dict[int, list[RunningInstance]] = {}
         for inst in list(self.running.values()):
             if account_ids is not None and inst.account_id not in account_ids:
@@ -4169,6 +4205,9 @@ class StrategyRunner:
                 by_account.setdefault(inst.account_id, []).append(inst)
 
         for account_id, instances in by_account.items():
+            targets = [inst for inst in instances if not held_only or inst.reconciliation_hold]
+            if not targets:
+                continue
             service = self.service(account_id)
             failure: str | None = None
             retry = False
@@ -4180,12 +4219,13 @@ class StrategyRunner:
             opening_shortfalls: dict[str, OpeningPositionMismatch] = {}
             live_audit = {
                 inst: inst.execution_revision for inst in instances
-                if (
+                if not inst.reconciliation_hold and (
                     inst.strategy.trade_during_reconciliation
                     or inst.strategy.reconcile_external_nifty_longs
                     or inst.strategy.independent_option_legs
                 )
             }
+            locked_audit: dict[RunningInstance, int] = {}
             try:
                 # A low-latency instance can dispatch during a broker audit. If it does,
                 # discard the overlapping snapshot and compare again on the next audit.
@@ -4206,21 +4246,18 @@ class StrategyRunner:
                         f"Periodic order reconciliation failed: {service.last_resync_error}"
                     )
                 broker = service.require()
+                # Broker order callbacks can advance positions even while request locks are held.
+                locked_audit = {inst: inst.execution_revision for inst in instances if inst not in live_audit}
                 try:
                     snapshot = await asyncio.gather(broker.get_positions(), broker.get_orders())
                 except Exception as exc:
                     raise PeriodicSnapshotUnavailable(f"Could not read broker positions/orders: {exc}") from exc
-                for inst in instances:
+                for inst in targets:
                     if self.running.get(inst.id) is inst:
                         try:
-                            if inst.strategy.keep_running_on_reconciliation_error:
-                                reconciled[inst.id] = await self._reconcile_broker_state(
-                                    inst.config, service, snapshot, running=inst,
-                                )
-                            else:
-                                reconciled[inst.id] = await self._reconcile_broker_state(
-                                    inst.config, service, snapshot,
-                                )
+                            reconciled[inst.id] = await self._reconcile_broker_state(
+                                inst.config, service, snapshot, running=inst,
+                            )
                         except StrategyError as exc:
                             instance_failures[inst.id] = exc
             except Exception as exc:
@@ -4234,9 +4271,11 @@ class StrategyRunner:
                 audit_overlapped = any(
                     inst.lock.locked() or inst.execution_revision != revision
                     for inst, revision in live_audit.items()
+                ) or any(
+                    inst.execution_revision != revision for inst, revision in locked_audit.items()
                 )
                 if not audit_overlapped:
-                    for inst in instances:
+                    for inst in targets:
                         if self.running.get(inst.id) is not inst:
                             continue
                         instance_failure = instance_failures.get(inst.id)
@@ -4255,13 +4294,20 @@ class StrategyRunner:
                         ):
                             inst.opening_position_error = str(instance_failure)
                             inst.opening_position_needs_audit = False
-                        elif inst.id in reconciled:
+                        elif error is None and inst.id in reconciled:
                             inst.opening_position_error = None
                             inst.opening_position_needs_audit = False
-                        if inst.strategy.keep_running_on_reconciliation_error and (
-                            error is not None or inst.id in reconciled
-                        ):
-                            # Apply the audit outcome before releasing any order locks.
+                        # Set or clear the hold before another request can acquire the order lock.
+                        if isinstance(instance_failure, (BrokerStateMismatch, BrokerExitPending)):
+                            if not inst.reconciliation_hold:
+                                self._opening_reconciliation_wakeup.set()
+                            inst.reconciliation_hold = True
+                            inst.reconciliation_error = f"{RECONCILIATION_HOLD_PREFIX}{instance_failure}"
+                        elif error is None and inst.id in reconciled:
+                            inst.reconciliation_hold = False
+                            inst.reconciliation_error = None
+                        elif (error is not None and not inst.reconciliation_hold
+                              and inst.strategy.keep_running_on_reconciliation_error):
                             inst.reconciliation_error = error
                 for lock in reversed(acquired):
                     lock.release()
@@ -4272,24 +4318,50 @@ class StrategyRunner:
                 self._external_nifty_longs.update(reconciled)
             for shortfall in opening_shortfalls.values():
                 await self._cancel_uncovered_opening_sells(service, shortfall)
-            for inst in instances:
+            for inst in targets:
                 instance_failure = instance_failures.get(inst.id)
                 error = errors.get(inst.id)
-                if inst.strategy.keep_running_on_reconciliation_error:
+                if (inst.reconciliation_hold or inst.published_reconciliation_error
+                        or inst.strategy.keep_running_on_reconciliation_error):
                     await self._publish_reconciliation_status(inst)
+                    if (isinstance(instance_failure, BrokerExitPending)
+                            and not inst.strategy.keep_running_on_reconciliation_error):
+                        await self._recover_running_broker_exit(inst, service, instance_failure)
                     continue
                 if error is None or self.running.get(inst.id) is not inst:
                     continue
                 if snapshot_unavailable and inst.strategy.trade_without_periodic_snapshot:
                     log.warning("Strategy %s: periodic audit deferred; trading continues (%s)", inst.id, error)
                     continue
-                should_retry = retry or isinstance(instance_failure, BrokerExitPending)
                 async with self._start_locks.setdefault(inst.id, asyncio.Lock()):
                     if self.running.get(inst.id) is not inst:
                         continue
-                    await self.stop(inst.id, "error", _with_retry_note(error) if should_retry else error)
-                    if should_retry:
+                    await self.stop(inst.id, "error", _with_retry_note(error) if retry else error)
+                    if retry:
                         self._schedule_retry(inst.id)
+
+    async def _recover_running_broker_exit(
+        self, inst: RunningInstance, service: BrokerService, pending: BrokerExitPending,
+    ) -> None:
+        if not pending.quantities:
+            return
+        async with AsyncExitStack() as locks:
+            for symbol in sorted(pending.quantities):
+                await locks.enter_async_context(self._submission_scope((inst.account_id, symbol)))
+            await locks.enter_async_context(inst.lock)
+            if self.running.get(inst.id) is not inst or not inst.reconciliation_hold:
+                return
+            try:
+                external_longs = await self._reconcile_broker_state(
+                    inst.config, service, running=inst, exit_recovery_symbols=pending.quantities.keys(),
+                )
+            except StrategyError:
+                # Keep the hold until the synchronized ledger has unambiguous evidence.
+                return
+            self._external_nifty_longs[inst.id] = external_longs
+            inst.reconciliation_hold = False
+            inst.reconciliation_error = None
+        await self._publish_reconciliation_status(inst)
 
     @staticmethod
     def _opening_margin_quantity(positions: list, symbol: str) -> int | None:
@@ -4388,19 +4460,33 @@ class StrategyRunner:
     # ---------- retrying instances stopped by a temporary broker problem ----------
 
     async def _start_failed(self, instance_id: int, exc: Exception) -> None:
-        message = f"Could not resume: {exc}"
+        message = str(exc)
+        reconciliation_hold = message.startswith(RECONCILIATION_HOLD_PREFIX)
+        if not reconciliation_hold:
+            message = f"Could not resume: {message}"
         if _retryable(exc):
             log.warning("Strategy %s: %s; will retry", instance_id, message)
             await self._set_status(instance_id, "error", _with_retry_note(message))
-            self._schedule_retry(instance_id)
+            self._schedule_retry(instance_id, reconciliation_hold=reconciliation_hold)
         else:
-            self._retries.pop(instance_id, None)
+            self._clear_retry(instance_id)
             await self._set_status(instance_id, "error", message)
 
-    def _schedule_retry(self, instance_id: int) -> None:
+    def _clear_retry(self, instance_id: int) -> None:
+        self._retries.pop(instance_id, None)
+        self._held_start_retries.discard(instance_id)
+
+    def _schedule_retry(self, instance_id: int, *, reconciliation_hold: bool = False) -> None:
         loop = asyncio.get_running_loop()
         previous = self._retries.get(instance_id)
-        delay = RETRY_FIRST_DELAY if previous is None else min(previous[1] * 2, RETRY_MAX_DELAY)
+        if reconciliation_hold:
+            self._held_start_retries.add(instance_id)
+            delay = RECONCILIATION_HOLD_RETRY_INTERVAL
+        else:
+            if instance_id in self._held_start_retries:
+                self._held_start_retries.discard(instance_id)
+                previous = None
+            delay = RETRY_FIRST_DELAY if previous is None else min(previous[1] * 2, RETRY_MAX_DELAY)
         self._retries[instance_id] = (loop.time() + delay, delay)
         if self._retry_task is None or self._retry_task.done():
             self._retry_task = asyncio.create_task(self._retry_loop(), name="strategy-resume-retry")
@@ -4422,11 +4508,12 @@ class StrategyRunner:
             now = loop.time()
             due = [i for i, (at, _) in self._retries.items() if at <= now]
             if due and not self._retry_forced and not in_market_hours():
-                # Every retry costs broker calls. Wait for the market (or a reconnect).
-                later = now + seconds_until_market_hours()
-                for instance_id in due:
-                    self._retries[instance_id] = (later, self._retries[instance_id][1])
-                due = []
+                deferred = [i for i in due if i not in self._held_start_retries]
+                if deferred:
+                    later = now + seconds_until_market_hours()
+                    for instance_id in deferred:
+                        self._retries[instance_id] = (later, self._retries[instance_id][1])
+                    due = [i for i in due if i in self._held_start_retries]
             self._retry_forced = False
             for instance_id in due:
                 try:
@@ -4445,19 +4532,19 @@ class StrategyRunner:
     async def _retry_one(self, instance_id: int) -> None:
         async with self._start_locks.setdefault(instance_id, asyncio.Lock()):
             if instance_id in self.running:
-                self._retries.pop(instance_id, None)
+                self._clear_retry(instance_id)
                 return
             async with db.session() as s:
                 row = await s.get(StrategyInstance, instance_id)
             if row is None or row.status != "error" or not (row.last_error or "").endswith(RETRY_NOTE):
-                self._retries.pop(instance_id, None)  # stopped, started or changed since: leave it
+                self._clear_retry(instance_id)  # stopped, started or changed since: leave it
                 return
             try:
                 await self._start(instance_id)
             except Exception as e:
                 await self._start_failed(instance_id, e)  # backs off, or stops retrying for good
             else:
-                self._retries.pop(instance_id, None)
+                self._clear_retry(instance_id)
                 log.warning("Strategy %s resumed after broker reconciliation: %s",
                             instance_id, row.last_error)
 
@@ -5304,7 +5391,9 @@ class StrategyRunner:
         """The reason a trade is blocked, or None if it may go ahead."""
         trade_during_reconciliation = inst.strategy is not None and inst.strategy.trade_during_reconciliation
         opening = self._opening_leg(inst, symbol) and not force_closing
-        if inst.reconciliation_error and not trade_during_reconciliation:
+        if inst.reconciliation_hold and not self._is_closing_order(inst, symbol, side, quantity):
+            return RECONCILIATION_ENTRY_PAUSED
+        if inst.reconciliation_error and not inst.reconciliation_hold and not trade_during_reconciliation:
             return "Broker reconciliation is pending; strategy orders are paused"
         cfg = inst.config
         service = self.service(inst.account_id)
@@ -5482,7 +5571,7 @@ class StrategyRunner:
             async with inst.lock:
                 # Opening orders mark the revision at broker dispatch. A stop retry that
                 # the local reconciliation gate blocks changes no broker state.
-                if not opening:
+                if not opening and not inst.reconciliation_hold:
                     inst.execution_revision += 1
                 preselected = symbol in inst.preselected_option_symbols
                 # Do not fetch an option LTP up front: pricing checks executable depth first and
@@ -6381,6 +6470,22 @@ class StrategyRunner:
                 )
                 return
 
+        close_confirmation: tuple[int, int, Order | None] | None = None
+
+        def latest_symbol_order() -> Order | None:
+            return next((order for (account, _), order in reversed(self._recent_orders.items())
+                         if account == inst.account_id and order.symbol == signal.symbol), None)
+
+        if inst.reconciliation_hold:
+            close_confirmation = inst.execution_revision, monotonic_ns(), latest_symbol_order()
+            try:
+                broker = service.require()
+                snapshot = await asyncio.gather(broker.get_positions(), broker.get_orders())
+                product = await self._confirm_held_close(inst, service, snapshot, signal.symbol, product)
+            except Exception as exc:
+                signal.outcome, signal.message = "blocked", f"Close could not be verified during reconciliation: {exc}"
+                return
+
         prepared_key: tuple[int, str] | None = None
         early_ack = asyncio.get_running_loop().create_future() if opening else None
         dispatch_first = bool(
@@ -6598,7 +6703,21 @@ class StrategyRunner:
             )
 
         def mark_dispatch(at_ns: int) -> None:
-            if inst.reconciliation_error and not trade_during_reconciliation:
+            if inst.reconciliation_hold:
+                if not closing:
+                    raise OrderError(RECONCILIATION_ENTRY_PAUSED)
+                if close_confirmation is None:
+                    raise OrderError("Close must be verified during broker reconciliation")
+                revision, checked_at, latest_order = close_confirmation
+                if (
+                    inst.execution_revision != revision or latest_symbol_order() is not latest_order
+                    or at_ns - checked_at > 2_000_000_000
+                    or not service.records_reliable()
+                    or service.require().order_updates_pending
+                    or not self._is_closing_order(inst, signal.symbol, side, quantity)
+                ):
+                    raise OrderError("Close confirmation changed or expired during reconciliation")
+            elif inst.reconciliation_error and not trade_during_reconciliation:
                 raise OrderError("Broker reconciliation is pending; strategy orders are paused")
             if (not closing and inst.config.deployment_key in SIDES
                     and not self.opening_options.entry_enabled(inst.config)):
@@ -6679,7 +6798,8 @@ class StrategyRunner:
                 submit_before=submit_before,
                 dispatch_before_ns=deadline_ns,
                 on_dispatch=mark_dispatch if (
-                    opening or reduce_only or trade_during_reconciliation or advance_after_terminal
+                    service.name != "paper" or close_confirmation is not None
+                    or opening or reduce_only or trade_during_reconciliation or advance_after_terminal
                     or best_age_ms is not None or dispatch_target_ms is not None
                     or (inst.strategy is not None and inst.strategy.keep_running_on_reconciliation_error)
                 ) else None,
@@ -6868,11 +6988,19 @@ class StrategyRunner:
         opening_close = closing and self._opening_leg(inst, symbol)
         exit_buffer_pct = cfg.opening_option_exit_limit_buffer_pct if opening_close else cfg.option_exit_limit_buffer_pct
 
-        def before_opening_modify() -> None:
-            if order_id not in inst.pending_order_ids:
-                raise OrderError("Exit became terminal before repricing")
-            if blocked := self._opening_order_reconciliation_block(inst):
-                raise OrderError(blocked)
+        def repricing_paused() -> bool:
+            return self.running.get(inst.id) is inst and (
+                inst.reconciliation_hold or bool(inst.reconciliation_error and not trade_during_reconciliation)
+            )
+
+        def before_modify() -> None:
+            if repricing_paused():
+                raise OrderError("Order repricing is paused during broker reconciliation")
+            if opening_close:
+                if order_id not in inst.pending_order_ids:
+                    raise OrderError("Exit became terminal before repricing")
+                if blocked := self._opening_order_reconciliation_block(inst):
+                    raise OrderError(blocked)
 
         tick_kwargs = _option_tick_kwargs(inst, symbol)
         sign = 1 if side == Side.BUY else -1  # "further" = higher to buy, lower to sell
@@ -6903,10 +7031,7 @@ class StrategyRunner:
                 ):
                     return
                 continue
-            if (
-                self.running.get(inst.id) is inst and inst.reconciliation_error
-                and not trade_during_reconciliation
-            ):
+            if repricing_paused():
                 continue
             if not closing and inst.strategy and (
                 inst.strategy.best_option_quote_age_ms is not None
@@ -6929,10 +7054,7 @@ class StrategyRunner:
                     use_cache=True, prefer_depth=True, closing=closing,
                     **tick_kwargs,
                 )
-                if (
-                    self.running.get(inst.id) is inst and inst.reconciliation_error
-                    and not trade_during_reconciliation
-                ):
+                if repricing_paused():
                     continue
                 target = priced.limit_price if priced else None
                 if not closing:
@@ -6972,7 +7094,7 @@ class StrategyRunner:
                 try:
                     order = await service.modify_order(
                         order_id, target, priority=closing, wait_for_order_record=not self._opening_leg(inst, symbol),
-                        **({"on_dispatch": before_opening_modify} if opening_close else {}),
+                        on_dispatch=before_modify,
                     )
                 except Exception as e:  # e.g. the broker's limit on modifications per order
                     if trace is not None:
@@ -6988,6 +7110,8 @@ class StrategyRunner:
                     # Reconcile immediately on the first failure, then at most every two seconds
                     # so deterministic rejections cannot double the API hammer.
                     now = monotonic()
+                    if repricing_paused():
+                        continue
                     if opening_close and self._opening_order_reconciliation_block(inst):
                         continue  # Placement and modification share the same reconciliation hold.
                     if (opening_close or not trade_during_reconciliation) and now - last_failure_resync >= 2.0:
@@ -7106,14 +7230,17 @@ class StrategyRunner:
             return True
 
         def before_cancel() -> None:
-            if blocked := self._opening_order_reconciliation_block(inst):
+            if (inst.reconciliation_hold and self.running.get(inst.id) is inst
+                    and self._order_closing.get((inst.account_id, order_id)) is True):
+                raise OrderError("Protective orders stay in place during broker reconciliation")
+            if require_opening_exit_clear and (blocked := self._opening_order_reconciliation_block(inst)):
                 raise OrderError(blocked)
 
         try:
             symbol = self._order_symbols.get((inst.account_id, order_id), inst.symbol)
             order = await self.service(inst.account_id).cancel_order(
                 order_id, wait_for_order_record=not self._opening_leg(inst, symbol),
-                on_dispatch=before_cancel if require_opening_exit_clear else None,
+                on_dispatch=before_cancel,
             )
         except Exception as e:  # e.g. it filled just now: its update clears pending_order_id
             update = self._recent_orders.get((inst.account_id, order_id))
@@ -7387,6 +7514,7 @@ class StrategyRunner:
         snapshot: tuple[list, list] | list | None = None,
         *, running: RunningInstance | None = None,
         exit_recovery_symbols: Set[str] = frozenset(),
+        close_symbol: str | None = None,
     ) -> dict[str, int]:
         """Require recorded strategy execution state to match live broker truth.
 
@@ -7453,6 +7581,28 @@ class StrategyRunner:
         instance_symbols.update(
             symbol for symbol, quantity in positions_by_owner.get(config.id, {}).items() if quantity
         )
+
+        if close_symbol is not None:
+            key = (config.account_id, close_symbol)
+            owned = positions_by_owner.get(config.id, {}).get(close_symbol, 0)
+            if (
+                running is None or not owned or running.positions.get(close_symbol) != owned
+                or any(owner != config.id and quantities.get(close_symbol)
+                       for owner, quantities in positions_by_owner.items())
+                or sum(p.quantity for p in positions if p.symbol == close_symbol) != owned
+                or close_symbol in owned_open_symbols
+                or any(account == config.account_id and symbol == close_symbol
+                       for (account, _), symbol in self._order_symbols.items())
+                or any(o.symbol == close_symbol and o.status not in TERMINAL for o in orders)
+                or any(account == config.account_id and pending.symbol == close_symbol
+                       for (account, _), pending in self._pending_submissions.items())
+                or any(key in reservations for reservations in (
+                    self._durable_unknown_symbols, self._unbound_submission_ids,
+                    self._manual_reconciliation_symbols, self._recovery_submission_symbols,
+                ))
+            ):
+                raise BrokerStateMismatch(f"Ownership or open orders for {close_symbol} are unresolved")
+            return {}
 
         # Direct-instrument strategies trade their configured symbol. Option-executing and
         # option-hedged strategies may select contracts dynamically, so reconcile every option
@@ -7609,12 +7759,31 @@ class StrategyRunner:
                     if (
                         recoverable and recoverable.keys() <= exit_recovery_symbols
                         and service.records_reliable() and service.connected
-                        and await attribute_broker_exits(config, recoverable, orders)
                     ):
-                        return await self._reconcile_broker_state(config, service, (positions, orders))
+                        recovered_orders = await attribute_broker_exits(config, recoverable, orders)
+                        if recovered_orders:
+                            if running is not None:
+                                for order in recovered_orders:
+                                    self._apply_order(running, order)
+                                running.strategy.ctx.broker_exit_reconciled = True
+                            return await self._reconcile_broker_state(
+                                config, service, (positions, orders), running=running,
+                            )
                     raise BrokerExitPending(message, recoverable)
             raise BrokerStateMismatch(message)
         return external_longs
+
+    async def _confirm_held_close(
+        self, inst: RunningInstance, service: BrokerService, snapshot: list,
+        symbol: str, product: Product | None,
+    ) -> Product:
+        positions, _ = snapshot
+        matches = [position for position in positions if position.symbol == symbol and position.quantity]
+        if (len(matches) != 1 or matches[0].product is None
+                or (product is not None and product != matches[0].product)):
+            raise BrokerStateMismatch(f"Broker position product for {symbol} could not be verified")
+        await self._reconcile_broker_state(inst.config, service, snapshot, running=inst, close_symbol=symbol)
+        return matches[0].product
 
     def _flat_exit_quantities(
         self, config: StrategyInstance, mismatches: dict[str, int], nonflat_symbols: set[str],

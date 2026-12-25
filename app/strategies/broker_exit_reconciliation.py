@@ -17,7 +17,7 @@ EXIT_RECONCILIATION_SOURCE = "broker_exit_reconciliation"
 
 async def attribute_broker_exits(
     config: StrategyInstance, quantities: dict[str, int], orders: list[Order],
-) -> bool:
+) -> list[Order]:
     """Link existing fills for all mismatches in one transaction, or leave the ledger alone."""
     orders_by_id = {order.id: order for order in orders}
     recovered = []
@@ -25,10 +25,10 @@ async def attribute_broker_exits(
         for symbol, quantity in sorted(quantities.items()):
             signals = await _exit_signals(session, config, symbol, quantity, orders_by_id)
             if not signals:
-                return False
+                return []
             recovered.extend(signals)
         session.add_all(recovered)
-    return True
+    return [orders_by_id[signal.order_id] for signal in recovered]
 
 
 async def _exit_signals(session, config, symbol, quantity, orders):

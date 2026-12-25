@@ -40,7 +40,9 @@ from app.strategies.opening_option_pairs import (
     opening_lot_settings, opening_lot_size, opening_quantity_settings,
 )
 from app.strategies.opening_reference_hedges import HEDGE_KEY
-from app.strategies.runner import RETRY_NOTE, StrategyError, StrategyRunner, signal_dict, sized_quantity
+from app.strategies.runner import (
+    RECONCILIATION_HOLD_PREFIX, RETRY_NOTE, StrategyError, StrategyRunner, signal_dict, sized_quantity,
+)
 
 router = APIRouter(prefix="/strategies", tags=["strategies"])
 log = logging.getLogger(__name__)
@@ -341,7 +343,8 @@ async def list_strategies(request: Request, include_hidden: bool = False, accoun
     runner = _runner(request)
     active = (StrategyInstance.status == "running") | (
         (StrategyInstance.status == "error")
-        & StrategyInstance.deployment_key.in_(runner.reconciliation_active_keys)
+        & (StrategyInstance.deployment_key.in_(runner.reconciliation_active_keys)
+           | func.coalesce(StrategyInstance.last_error, "").startswith(RECONCILIATION_HOLD_PREFIX))
         & func.coalesce(StrategyInstance.last_error, "").endswith(RETRY_NOTE)
     )
     mine = await store.account_ids(user.id)
