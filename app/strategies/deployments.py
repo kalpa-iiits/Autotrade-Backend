@@ -32,7 +32,7 @@ from app.strategies.builtin.nifty_open_reference_futures_tp50 import (
 from app.strategies.builtin.nifty_opening_ema_auto import NiftyAutoOpeningEmaLeg, NiftyAutoOpeningEmaLegTP50
 from app.strategies.opening_option_pairs import (
     LEG_KEYS, NIFTY_SPOT, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY,
-    PREVIOUS_BODY_KEY, PREVIOUS_BODY_LEG_KEYS, TP50_LEG_KEYS,
+    TP50_LEG_KEYS,
 )
 from app.strategies.opening_reference_hedges import HEDGE_KEY, ORDER_UNIT_LIMIT, OpeningReferenceHedges
 from app.strategies.builtin.nifty_second_candle_itm_options import (
@@ -40,10 +40,6 @@ from app.strategies.builtin.nifty_second_candle_itm_options import (
 )
 from app.strategies.builtin.nifty_trailing_reversal_itm_option_seller import (
     NiftyTrailingReversalOptimizedITMOptionSeller,
-)
-from app.strategies.builtin.previous_body_breakout import (
-    PreviousBodyBreakout,
-    PreviousBodyBreakoutOptionLeg,
 )
 from app.strategies.deployment import Deployment
 
@@ -84,22 +80,7 @@ OPEN_REFERENCE_TP50 = replace(
     strategy=NiftyOpenReferenceFuturesTP50,
 )
 
-PREVIOUS_BODY_BREAKOUT = Deployment(
-    key=PREVIOUS_BODY_KEY,
-    label="Previous Body Breakout | Two-Way Stop Reversal",
-    strategy=PreviousBodyBreakout,
-    quantity=1,
-    max_order_qty=3_600,
-    max_position=1_800,
-    max_orders_per_day=100_000,
-    backtest_fixed_quantity=1,
-)
-
 DEPLOYMENTS: list[Deployment] = [
-    PREVIOUS_BODY_BREAKOUT,
-    *[replace(PREVIOUS_BODY_BREAKOUT, key=key, strategy=PreviousBodyBreakoutOptionLeg,
-              symbol=NIFTY_SPOT, quantity=65, label=f"Previous Body Breakout · Auto {side}")
-      for side, key in PREVIOUS_BODY_LEG_KEYS.items()],
     Deployment(
         key=HEDGE_KEY,
         label="NIFTY 09:16 Opening Reference Hedges",

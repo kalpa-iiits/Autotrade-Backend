@@ -394,13 +394,14 @@ class Simulation:
             self.request_at(-self.position, price, at, "end of backtest")
 
 
-def _ticks(c: Candle) -> list[tuple[datetime, float]]:
-    """A 1-minute candle as four ticks inside its minute: a green candle most likely made its
+def _ticks(c: Candle, seconds: int = 60) -> list[tuple[datetime, float]]:
+    """A historical candle as four ticks inside its interval: a green candle most likely made its
     low before its high, a red one the other way round."""
     first, second = (c.low, c.high) if c.close >= c.open else (c.high, c.low)
     s = c.start
-    return [(s, c.open), (s + timedelta(seconds=20), first), (s + timedelta(seconds=40), second),
-            (s + timedelta(seconds=59), c.close)]
+    return [(s, c.open), (s + timedelta(seconds=seconds // 3), first),
+            (s + timedelta(seconds=seconds * 2 // 3), second),
+            (s + timedelta(seconds=seconds - 1), c.close)]
 
 
 def _aggregate(candles: list[Candle], seconds: int, offset_seconds: int = 0) -> list[Candle]:
@@ -720,8 +721,9 @@ class Backtester:
             fixed_quantity = locked_quantity
         elif fixed_quantity == DEPLOYMENT_SIZE:
             fixed_quantity = dep.backtest_fixed_quantity
+        replay_pair = getattr(dep.strategy, "replay_backtest_option_pair", None)
         if option_expiry is not None:
-            if getattr(dep.strategy, "select_backtest_short_option", None) is None:
+            if replay_pair is None and getattr(dep.strategy, "select_backtest_short_option", None) is None:
                 raise BacktestError("This strategy does not support an options replay")
             if start > option_expiry:
                 raise BacktestError("The start date is after the option expiry")
@@ -741,22 +743,18 @@ class Backtester:
             async with self._lock:
                 history = await self._history(account_id, broker, symbol, today, start)
                 execution_key = (account_id, symbol, start, end, today)
-                if not dep.strategy.backtest_uses_execution_candles:
-                    execution_candles = ()
-                elif execution_key in self._execution_histories:
-                    execution_candles = self._execution_histories[execution_key]
-                    self._execution_histories.move_to_end(execution_key)
-                else:
-                    execution_candles = await fetch_execution_candles(
-                        broker, symbol, start, end,
+                if option_expiry is not None and replay_pair is not None:
+                    result = await replay_pair(
+                        broker, dep, symbol, timeframe, history, start, end, capital, size_pct, option_expiry, option_lots,
                     )
-                    self._execution_histories[execution_key] = execution_candles
-                    while len(self._execution_histories) > self.max_histories:
-                        self._execution_histories.popitem(last=False)
-                result = await asyncio.to_thread(_run_sync, dep, symbol, timeframe, history, start, end, capital, size_pct,
-                                                 fixed_quantity, execution_candles)
-                if option_expiry is not None:
-                    result = await replay_option_shorts(broker, dep, result, option_expiry, option_lots)
+                else:
+                    execution_candles = await self._execution_history(broker, dep, execution_key)
+                    result = await asyncio.to_thread(
+                        _run_sync, dep, symbol, timeframe, history, start, end, capital, size_pct,
+                        fixed_quantity, execution_candles,
+                    )
+                    if option_expiry is not None:
+                        result = await replay_option_shorts(broker, dep, result, option_expiry, option_lots)
             self._results[key] = result
             while len(self._results) > self.max_results:
                 self._results.popitem(last=False)
@@ -768,6 +766,21 @@ class Backtester:
             raise
         finally:
             del self._inflight[key]
+
+    async def _execution_history(
+        self, broker: Broker, dep: Deployment, key: tuple[int, str, date, date, date],
+    ) -> tuple[Candle, ...]:
+        if not dep.strategy.backtest_uses_execution_candles:
+            return ()
+        if key in self._execution_histories:
+            self._execution_histories.move_to_end(key)
+            return self._execution_histories[key]
+        _, symbol, start, end, _ = key
+        candles = await fetch_execution_candles(broker, symbol, start, end)
+        self._execution_histories[key] = candles
+        while len(self._execution_histories) > self.max_histories:
+            self._execution_histories.popitem(last=False)
+        return candles
 
     async def _history(self, account_id: int, broker: Broker, symbol: str, today: date, start: date) -> History:
         key = (account_id, symbol, today)
@@ -789,13 +802,15 @@ class Backtester:
         return h
 
 
+def completed_minutes(candles: list[Candle], start: date, end: date) -> list[Candle]:
+    current_minute = datetime.now(IST).replace(second=0, microsecond=0)
+    return [c for c in candles if start <= c.start.astimezone(IST).date() <= end and c.start < current_minute]
+
+
 def _run_sync(dep: Deployment, symbol: str, timeframe: str, history: History, start: date, end: date,
               capital: float, size_pct: float, fixed_quantity: int | None = DEPLOYMENT_SIZE,
               execution_candles: tuple[Candle, ...] = ()) -> Run:
-    candles = [c for c in history.minutes if start <= c.start.astimezone(IST).date() <= end]
-    current_minute = datetime.now(IST).replace(second=0, microsecond=0)
-    candles = [c for c in candles if c.start.astimezone(IST).date() != current_minute.date()
-               or c.start < current_minute]
+    candles = completed_minutes(history.minutes, start, end)
     if not candles:
         raise BacktestError(f"No 1-minute history for {symbol} between {start} and {end}")
     sim = Simulation(dep, symbol, timeframe, history.daily, capital, size_pct, history.tick_size, fixed_quantity)

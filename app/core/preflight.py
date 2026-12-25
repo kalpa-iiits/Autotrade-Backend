@@ -12,7 +12,7 @@ from app.core.market import IST
 from app.orders.models import OrderRecord
 from app.orders.schemas import OrderStatus
 from app.strategies.models import StrategyInstance, StrategySignal
-from app.strategies.opening_option_pairs import AUTO_OPTION_SIDES
+from app.strategies.opening_option_pairs import SIDES
 
 
 async def _check_managed_database() -> None:
@@ -33,7 +33,7 @@ async def check_opening_strategy_restart(now: datetime | None = None) -> None:
     try:
         async with asyncio.timeout(10), engine.connect() as connection:
             active = await connection.scalar(select(select(StrategyInstance.id).where(
-                StrategyInstance.deployment_key.in_(AUTO_OPTION_SIDES),
+                StrategyInstance.deployment_key.in_(SIDES),
                 or_(StrategyInstance.auto_armed.is_(True), StrategyInstance.status == "running"),
             ).exists()))
     finally:

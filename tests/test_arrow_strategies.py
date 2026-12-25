@@ -1,10 +1,8 @@
 import asyncio
-from dataclasses import replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from threading import current_thread
 from time import monotonic_ns
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -12,20 +10,15 @@ from app.accounts import registry
 from app.brokers import OrderError, create_broker
 from app.brokers import base as broker_base
 from app.brokers.arrow import ArrowBroker, ArrowOrderSocket
-from app.brokers.base import Candle
-from app.core import broker_service, db
+from app.core import db
+from app.core.market import IST
 from app.orders.models import OrderRecord
 from app.orders.schemas import OrderStatus, Product, Side
 from app.strategies import runner as strategy_runner
-from app.strategies.base import TIMEFRAMES
 from app.strategies.builtin.nifty_opening_ema_auto import NiftyAutoOpeningEmaLegTP50
-from app.strategies.builtin import previous_body_breakout as body
-from app.strategies.deployments import DEPLOYMENTS
-from app.strategies.models import StrategyInstance
-from app.strategies.opening_option_pairs import PREVIOUS_BODY_LEG_KEYS
 from tests.conftest import AUTH, run, runtime
 from tests.test_arrow_broker import CREDENTIALS, FakeArrow
-from tests.test_strategies import SCRIPT, dep, deploy, ensure_instance
+from tests.test_strategies import SCRIPT, Scripted, dep, deploy, ensure_instance
 
 
 CALL = "NFO:NIFTY29DEC26C24000"
@@ -269,12 +262,18 @@ def test_crossover_arm_arrow_dispatches_before_persisting(deploy, monkeypatch, c
         run(client, scenario)
 
 
-@pytest.mark.parametrize("timeframe", TIMEFRAMES)
-def test_previous_body_breakout_queues_arrow_inline_from_the_order_action(deploy, monkeypatch, timeframe):
-    deployment = replace(
-        next(item for item in DEPLOYMENTS if item.key == "previous-body-breakout"),
-        symbol=CALL, timeframe=timeframe,
-    )
+def test_strategy_queues_arrow_inline_from_the_order_action(deploy, monkeypatch):
+    class InlineLimit(Scripted):
+        manages_limit_orders = True
+        low_latency_order_submission = True
+        inline_arrow_dispatch = True
+
+        async def on_tick(self, tick):
+            await self.ctx.run_arrow_order_action(
+                self.ctx.place_limit(Side.BUY, 65, tick.price, "Test inline buy"),
+            )
+
+    deployment = dep("arrow-inline", strategy=InlineLimit, symbol=CALL, quantity=65, max_position=65)
     client = deploy(deployment)
     account_id, sdk, _ = connect_arrow(client, monkeypatch)
     run(client, ensure_instance, deployment, account_id)
@@ -294,15 +293,12 @@ def test_previous_body_breakout_queues_arrow_inline_from_the_order_action(deploy
 
     monkeypatch.setattr(service, "place_order", observe_place)
 
-    async def breakout():
-        opening = datetime(2030, 1, 2, 9, 15, tzinfo=body.IST)
-        close = opening + timedelta(seconds=TIMEFRAMES[timeframe])
-        await runner.on_tick(account_id, CALL, 800, at=opening)
-        await runner.on_tick(account_id, CALL, 802, at=close - timedelta(seconds=1))
-        await runner.on_tick(account_id, CALL, 803, at=close)
+    async def place_limit_on_tick():
+        at = datetime(2030, 1, 2, 9, 15, tzinfo=IST)
+        await runner.on_tick(account_id, CALL, 803.05, at=at)
         await runner.drain()
 
-    run(client, breakout)
+    run(client, place_limit_on_tick)
     (inline, task_name), = observed
     assert inline
     assert task_name.startswith("arrow-order-") == hasattr(asyncio, "eager_task_factory")
@@ -310,105 +306,6 @@ def test_previous_body_breakout_queues_arrow_inline_from_the_order_action(deploy
     assert str(order["order_type"]) == "LMT"
     assert str(order["transaction_type"]) == "B"
     assert order["price"] == 803.05
-
-
-@pytest.mark.parametrize("eager", [False, pytest.param(True, marks=pytest.mark.skipif(
-    not hasattr(asyncio, "eager_task_factory"), reason="Requires Python 3.12",
-))])
-def test_previous_body_option_stop_uses_arrow_exit_dispatcher_without_blocking_ticks(
-    deploy, monkeypatch, eager, caplog,
-):
-    key = PREVIOUS_BODY_LEG_KEYS["CE"]
-    deployment = replace(next(item for item in DEPLOYMENTS if item.key == key), symbol=CALL)
-    client = deploy(deployment)
-    account_id, sdk, broker = connect_arrow(client, monkeypatch)
-    opening = datetime(2026, 12, 22, 9, 15, tzinfo=body.IST)
-    monkeypatch.setattr(broker, "get_history", AsyncMock(return_value=[Candle(opening, 100, 104, 99, 101)]))
-    run(client, ensure_instance, deployment, account_id)
-    rows = client.get("/api/strategies", headers=AUTH).json()["strategies"]
-    instance_id = next(row["id"] for row in rows if row["account_id"] == account_id)
-    runner = client.app.state.strategy_runner
-    monkeypatch.setattr(runner.settings, "crossover_eager_actions", eager)
-    now = opening + timedelta(seconds=1)
-    for module in (body, db, broker_service, strategy_runner):
-        monkeypatch.setattr(module, "utcnow", lambda: now)
-
-    async def scenario():
-        nonlocal now
-        async with db.session() as session, session.begin():
-            row = await session.get(StrategyInstance, instance_id)
-            row.auto_armed = True
-            row.strategy_state = {"selection_day": opening.date().isoformat(), "contract": CALL}
-        await runner.start(instance_id, manual_start=False)
-        inst = runner.running[instance_id]
-        ctx = inst.strategy.ctx
-        now = opening + timedelta(minutes=1, seconds=1)
-        await runner.on_tick(account_id, CALL, 101.10, at=now)
-        await runner.drain()
-        sdk.orders[0] |= {"orderStatus": "COMPLETE", "cumulativeFillQty": "65", "averagePrice": "101.10"}
-        broker._socket.on_order_update(dict(sdk.orders[0]))
-        await asyncio.sleep(0)
-        await broker._updates.join()
-        assert inst.position == 65
-        await runner.on_tick(account_id, CALL, 101.10, at=now)
-        await runner.drain()
-        assert len(sdk.calls) == 2  # The entry and its resting target.
-
-        entered = asyncio.Event()
-        release = asyncio.Event()
-        sdk_actions = []
-        cancel = ctx.cancel_managed_limits
-        place = sdk.place_order
-        cancel_order = sdk.cancel_order
-        order_details = sdk.get_order_details
-
-        async def blocked_cancel(reason):
-            assert asyncio.current_task().get_name() == f"crossover-arm-{instance_id}"
-            entered.set()
-            await release.wait()
-            await cancel(reason)
-
-        def record_thread(name, method):
-            def call(*args, **kwargs):
-                sdk_actions.append((name, current_thread().name))
-                return method(*args, **kwargs)
-            return call
-
-        monkeypatch.setattr(ctx, "cancel_managed_limits", blocked_cancel)
-        monkeypatch.setattr(sdk, "cancel_order", record_thread("cancel", cancel_order))
-        monkeypatch.setattr(sdk, "get_order_details", record_thread("confirm", order_details))
-        monkeypatch.setattr(sdk, "place_order", record_thread("sell", place))
-        now += timedelta(seconds=1)
-        await runner.on_tick(account_id, CALL, 100, at=now)
-        try:
-            await asyncio.wait_for(entered.wait(), 2)
-            exit_action = ctx.opening_exit_action
-            await runner.on_tick(account_id, CALL, 99, at=now)
-            await asyncio.wait_for(inst.ticks.join(), 2)
-            assert inst.last_price == 99
-            assert ctx.opening_exit_action is exit_action
-            assert len(sdk.calls) == 2
-        finally:
-            released_ns = monotonic_ns()
-            release.set()
-        await asyncio.wait_for(exit_action, 2)
-        assert len(sdk.calls) == 3
-        order = sdk.calls[-1]
-        assert str(order["transaction_type"]) == "S" and order["quantity"] == 65
-        assert [action for action, _ in sdk_actions] == ["cancel", "confirm", "sell"]
-        assert all(thread.startswith("arrow-protective-cancel_") for _, thread in sdk_actions[:2])
-        assert sdk_actions[-1][1].startswith("arrow-placement_")
-        stop, = [record for record in caplog.records if record.msg.startswith("arrow_breakout_stop_sdk ")]
-        _, tag, symbol, worker, sdk_started_ns, signal_to_sdk_ns, paths = stop.args
-        assert (tag, symbol, worker) == (order["remarks"], CALL, sdk_actions[-1][1])
-        assert sdk_started_ns - signal_to_sdk_ns < released_ns < sdk_started_ns
-        assert paths == {str(sdk.orders[1]["id"]): "rest"}
-        sql_starts = [record.args[4] for record in caplog.records
-                      if record.msg.startswith("arrow_order_sql_start") and record.args[1] == tag]
-        assert sql_starts and sdk_started_ns < min(sql_starts)
-
-    with caplog.at_level("INFO", logger="uvicorn.error"):
-        run(client, scenario)
 
 
 def test_arrow_option_greeks_and_exact_product_positions(monkeypatch):

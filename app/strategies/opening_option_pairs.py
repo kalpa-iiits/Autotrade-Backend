@@ -34,11 +34,6 @@ RETIRED_AUTO_LEGS = frozenset(LEG_KEYS.values())
 PAIR_KEYS = {OPEN_REFERENCE_KEY: LEG_KEYS, OPEN_REFERENCE_TP50_KEY: TP50_LEG_KEYS}
 SIDES = {key: side for legs in PAIR_KEYS.values() for side, key in legs.items()}
 PAIR_BY_LEG = {leg: parent for parent, legs in PAIR_KEYS.items() for leg in legs.values()}
-PREVIOUS_BODY_KEY = "previous-body-breakout"
-PREVIOUS_BODY_LEG_KEYS = {side: f"{PREVIOUS_BODY_KEY}-auto-{side.lower()}" for side in ("CE", "PE")}
-PREVIOUS_BODY_SIDES = {key: side for side, key in PREVIOUS_BODY_LEG_KEYS.items()}
-AUTO_OPTION_SIDES = SIDES | PREVIOUS_BODY_SIDES
-AUTO_PAIR_BY_LEG = PAIR_BY_LEG | dict.fromkeys(PREVIOUS_BODY_SIDES, PREVIOUS_BODY_KEY)
 NIFTY_SPOT = "NSE:NIFTY50-INDEX"
 WARM_UP = time(9, 19)
 SELECT_AT = ARM_AT
@@ -55,7 +50,7 @@ def opening_lot_size(row: StrategyInstance, live_lot: int = 0) -> int:
 def opening_lot_settings(row: StrategyInstance, lots: int, live_lot: int = 0) -> dict:
     maximum = min(row.max_order_qty, row.max_position) // opening_lot_size(row, live_lot)
     if not 1 <= lots <= maximum:
-        raise ValueError(f"{AUTO_OPTION_SIDES[row.deployment_key]} allows between 1 and {maximum} lots")
+        raise ValueError(f"{SIDES[row.deployment_key]} allows between 1 and {maximum} lots")
     return {"size_mode": "fixed", "opening_option_lots": lots,
             "fixed_quantity": None, "capital_per_trade": None}
 
@@ -64,9 +59,9 @@ def opening_quantity_settings(row: StrategyInstance, units: int | None, live_lot
     maximum = min(row.max_order_qty, row.max_position)
     if units is not None:
         if not 1 <= units <= maximum:
-            raise ValueError(f"{AUTO_OPTION_SIDES[row.deployment_key]} allows between 1 and {maximum} units")
+            raise ValueError(f"{SIDES[row.deployment_key]} allows between 1 and {maximum} units")
         if live_lot and units % live_lot:
-            raise ValueError(f"{AUTO_OPTION_SIDES[row.deployment_key]} quantity must be a multiple of {live_lot} units")
+            raise ValueError(f"{SIDES[row.deployment_key]} quantity must be a multiple of {live_lot} units")
     return {"size_mode": "fixed", "opening_option_lots": None,
             "fixed_quantity": units, "capital_per_trade": None}
 
@@ -97,7 +92,6 @@ class OpeningOptionPairs:
     pair_by_leg = PAIR_BY_LEG
     select_at = SELECT_AT
     selection_end = SELECTION_END
-    use_stream_index = True
 
     def __init__(self, runner: "StrategyRunner") -> None:
         self.runner = runner
@@ -208,9 +202,8 @@ class OpeningOptionPairs:
                 current = await session.get(StrategyInstance, row.id)
                 if current.auto_armed or self.runner.strategy_active(current):
                     raise ValueError("Disarm this leg before removing it")
-                if (
-                    current.deployment_key in RETIRED_AUTO_LEGS or current.deployment_key in PREVIOUS_BODY_SIDES
-                ) and await self.runner.has_unsettled_execution(current):
+                if (current.deployment_key in RETIRED_AUTO_LEGS
+                        and await self.runner.has_unsettled_execution(current)):
                     raise ValueError("The leg still has unresolved orders or exposure")
                 current.status = "archived"
 
@@ -427,14 +420,12 @@ class OpeningOptionPairs:
                 broker = service.broker
                 if not selected:
                     if pending:
-                        if self.use_stream_index:
-                            await self._warm_spot(account_id, broker)
+                        await self._warm_spot(account_id, broker)
                         chain = await self._chain(account_id, broker)
-                        if self.use_stream_index:
-                            await self._warm_option_books(
-                                account_id, broker, chain, now.date(),
-                                legacy=all(row.deployment_key in RETIRED_AUTO_LEGS for row in pending),
-                            )
+                        await self._warm_option_books(
+                            account_id, broker, chain, now.date(),
+                            legacy=all(row.deployment_key in RETIRED_AUTO_LEGS for row in pending),
+                        )
                     return
                 if pending:
                     ready.extend(await self._select_unbound(account_id, broker, pending, bound, now.date()))
@@ -524,8 +515,7 @@ class OpeningOptionPairs:
                         snapshot = (spot, epoch)
                         break
                 else:
-                    if self.use_stream_index:
-                        await self._warm_spot(account_id, broker)
+                    await self._warm_spot(account_id, broker)
                     snapshot = await self._snapshot(broker, day)
             contracts = await self._chain(account_id, broker)
         except Exception as exc:
@@ -653,74 +643,3 @@ class OpeningOptionPairs:
             await self.runner.accounts.publish(row.account_id, {
                 "type": "strategy_status", "instance_id": row.id, "status": current.status, "error": note,
             })
-
-
-class MarketOpenOptionPairs(OpeningOptionPairs):
-    """Select the breakout legs from the exchange's 09:15 NIFTY candle open."""
-
-    pairs = {PREVIOUS_BODY_KEY: PREVIOUS_BODY_LEG_KEYS}
-    sides = PREVIOUS_BODY_SIDES
-    pair_by_leg = dict.fromkeys(PREVIOUS_BODY_SIDES, PREVIOUS_BODY_KEY)
-    select_at = MARKET_OPEN
-    selection_end = time(9, 17)
-    warm_up = time(9, 14)
-    use_stream_index = False
-
-    def __init__(self, runner: "StrategyRunner", opening_options: OpeningOptionPairs) -> None:
-        super().__init__(runner)
-        self.locks = opening_options.locks
-        self.paused_accounts = opening_options.paused_accounts
-        self.paused_legs = opening_options.paused_legs
-
-    def selected_for_today(self, row: StrategyInstance) -> bool:
-        state = row.strategy_state or {}
-        return (
-            state.get("selection_day") == db.utcnow().astimezone(IST).date().isoformat()
-            and state.get("contract") == row.symbol
-        )
-
-    def can_open(self, row: StrategyInstance) -> bool:
-        return self.entry_enabled(row) and self.selected_for_today(row)
-
-    async def _run(self) -> None:
-        while True:
-            now = db.utcnow().astimezone(IST)
-            clock = now.time()
-            if now.weekday() < 5 and self.warm_up <= clock < self.selection_end:
-                try:
-                    await self.prepare(now)
-                except Exception:
-                    log.exception("Market-open option selector failed")
-                await asyncio.sleep(0.5)
-                continue
-            if self._prepared:
-                await self._release_spot_watches()
-            if await self.release_flat_legs(now):
-                await asyncio.sleep(2)
-                continue
-            day = now.date()
-            if now.weekday() < 5 and self.selection_end <= clock < RELEASE_AT:
-                wake_at = datetime.combine(day, RELEASE_AT, IST)
-            else:
-                if clock >= RELEASE_AT:
-                    day += timedelta(days=1)
-                while day.weekday() >= 5:
-                    day += timedelta(days=1)
-                wake_at = datetime.combine(day, self.warm_up, IST)
-            await asyncio.sleep(max(0, (wake_at - db.utcnow().astimezone(IST)).total_seconds()))
-
-    async def _bind(self, row: StrategyInstance, contract: OptionContract,
-                    day: str, snapshot: tuple[float, int]) -> None:
-        quantity = row.fixed_quantity or (row.opening_option_lots or 1) * contract.lot
-        if not contract.lot or not 0 < quantity <= min(row.max_position, row.max_order_qty) or quantity % contract.lot:
-            raise OrderError(f"{self.sides[row.deployment_key]} quantity must be in whole exchange lots within the size limit")
-        await super()._bind(row, contract, day, snapshot)
-
-    async def _snapshot(self, broker: Broker, day: date) -> tuple[float, int]:
-        opening = datetime.combine(day, self.select_at, IST)
-        async with asyncio.timeout(min(4.0, self._seconds_before_selection_end())):
-            candles = await broker.get_history(NIFTY_SPOT, "1", day, day)
-        prices = {bar.open for bar in candles if bar.start == opening and isfinite(bar.open) and bar.open > 0}
-        if len(prices) != 1:
-            raise OrderError("The 09:15 NIFTY opening price is not available yet")
-        return prices.pop(), int(opening.timestamp())

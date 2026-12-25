@@ -312,6 +312,79 @@ def test_fixed_symbol_tester_uses_spot_even_with_a_stale_option_symbol(deploy):
     assert matrix.json()["timeframes"]["1m"] == report.json()["summary"]["all"]
 
 
+def test_crossover_arm_tester_replays_spot_or_the_two_option_charts(deploy, monkeypatch):
+    parent = "nifty-open-reference-futures-1pt-tp50"
+    spot, call, put = "NSE:NIFTY50-INDEX", "NFO:CALL", "NFO:PUT"
+    client = deploy(*(
+        replace(dep, symbol=spot) for dep in DEPLOYMENTS if dep.key in {parent, "nifty-open-reference-auto-ce-tp50"}
+    ))
+    broker = client.app.state.accounts.get(ACCOUNT).service.broker
+    day, expiry = date(2026, 10, 26), date(2026, 10, 29)
+    other_expiry = expiry + timedelta(days=7)
+    prices = {
+        spot: [(9, 20, 25_000), (9, 22, 25_010), (9, 23, 25_011), (15, 0, 25_015)],
+        call: [(9, 22, 100), (9, 23, 101), (9, 24, 94), (9, 25, 98),
+               (9, 26, 101), (9, 27, 302), (9, 28, 98), (9, 29, 102), (15, 0, 103)],
+        put: [(9, 22, 200), (9, 23, 201), (9, 24, 280), (9, 25, 250), (9, 26, 211), (15, 0, 210)],
+    }
+
+    async def history(instrument, resolution, start, end):
+        if resolution == "D" or not start <= day <= end:
+            return []
+        return [
+            Candle(datetime.combine(day, time(hour, minute), IST), price, price,
+                   price - 10 if minute == 22 else price, price)
+            for hour, minute, price in prices[instrument]
+        ]
+
+    async def contracts(underlying):
+        assert underlying == spot
+        return [
+            OptionContract("NFO:LATER", "CE", 24_800, other_expiry, 65),
+            OptionContract("NFO:ATM_CALL", "CE", 25_000, expiry, 65),
+            OptionContract(call, "CE", 24_800, expiry, 65),
+            OptionContract(put, "PE", 25_200, expiry, 65),
+        ]
+
+    monkeypatch.setattr(broker, "get_history", history)
+    monkeypatch.setattr(broker, "get_option_contracts", contracts)
+    detail = client.get(f"/api/strategies/catalog/{parent}", headers=AUTH).json()
+    assert detail["strategy"] == "nifty_open_reference_futures_tp50"
+    tester = detail["opening_option_details"]["tester"]
+    assert tester["backtest_option_pair"] and tester["backtest_symbol"] == spot
+    assert tester["backtest_fixed_quantity"] == 65
+    listing = client.get("/api/strategies/catalog", headers=AUTH).json()["strategies"]
+    listed_parent = next(item for item in listing if item["key"] == parent)
+    assert listed_parent["opening_option_details"]["tester"] == tester
+    url = f"/api/strategies/catalog/{tester['key']}/performance"
+    query = {"account_id": ACCOUNT, "symbol": spot, "timeframe": "1m", "start": day, "end": day}
+    spot_response = client.get(url, params=query, headers=AUTH)
+    assert spot_response.is_success, spot_response.text
+    spot_report = spot_response.json()
+    assert spot_report["option_expiry"] is None and spot_report["buy_hold"]
+    assert spot_report["fixed_quantity"] == 65
+    trade, = spot_report["trades"]
+    assert trade["direction"] == "LONG" and trade["quantity"] == 65 and trade["entry_price"] > 25_010
+
+    options_query = {**query, "option_expiry": expiry, "option_lots": 2}
+    response = client.get(url, params=options_query, headers=AUTH)
+    assert response.is_success, response.text
+    report = response.json()
+    assert report["option_expiry"] == expiry.isoformat() and report["option_lots"] == 2
+    assert not report["buy_hold"]
+    assert [
+        (trade["option"]["symbol"], trade["direction"], trade["quantity"], trade["exit_reason"])
+        for trade in report["trades"]
+    ] == [
+        (call, "LONG", 130, "09:22 option high minus 5-point stop"),
+        (put, "LONG", 130, "09:22 profit-lock stop"),
+        (call, "LONG", 130, "200-point breakout target"),
+    ]
+    matrix = client.get(f"{url}/matrix", params=options_query, headers=AUTH)
+    assert matrix.is_success, matrix.text
+    assert matrix.json()["timeframes"]["1m"] == report["summary"]["all"]
+
+
 def test_breakout_options_reports_premium_fills_through_the_tester(deploy, monkeypatch):
     deployments = [dep for dep in DEPLOYMENTS if dep.key == "nifty-second-candle-breakout-options"]
     client = deploy(*deployments)

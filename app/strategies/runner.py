@@ -53,13 +53,11 @@ from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Produc
 from app.strategies.backtest import Backtester
 from app.strategies.base import ENTRY_LEDGER_PAUSED, TIMEFRAMES, OptionEntryLimits, Strategy, Tick
 from app.strategies.broker_exit_reconciliation import EXIT_RECONCILIATION_SOURCE, attribute_broker_exits
-from app.strategies.builtin.previous_body_breakout import BODY_STOP_REASON
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import ARROW_FUTURE, NIFTY_OPTION_SYMBOL, OPTION_SYMBOL
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.strategies.opening_option_pairs import (
-    AUTO_OPTION_SIDES, BROKER_STOP_REASON, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, PAIR_BY_LEG,
-    PREVIOUS_BODY_KEY, PREVIOUS_BODY_SIDES, RETIRED_AUTO_LEGS, SIDES, MarketOpenOptionPairs,
+    BROKER_STOP_REASON, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, PAIR_BY_LEG, RETIRED_AUTO_LEGS, SIDES,
     OpeningOptionPairs,
 )
 from app.strategies.opening_reference_hedges import HEDGE_KEY, NIFTY_FUTURE
@@ -1524,7 +1522,6 @@ class StrategyRunner:
         self._stopping: dict[int, RunningInstance] = {}
         self.deployments: dict[str, Deployment] = {}
         self.opening_options = OpeningOptionPairs(self)
-        self.market_open_options = MarketOpenOptionPairs(self, self.opening_options)
         self.backtester = Backtester()  # the strategy pages' performance reports
         # (account id, order id) -> instance that placed it. Order ids are only unique per account.
         self._order_owner: dict[tuple[int, str], int] = {}
@@ -2029,7 +2026,6 @@ class StrategyRunner:
             inst.symbol for inst in instances.values()
         }
         symbols.update(self.opening_options.watches.get(account_id, ()))
-        symbols.update(self.market_open_options.watches.get(account_id, ()))
         symbols.update(
             pending.request.symbol
             for pending in submissions
@@ -2073,7 +2069,7 @@ class StrategyRunner:
                     # An auto option leg's display name does not affect its trading settings.
                     changed = any(
                         getattr(row, k) != v for k, v in wanted.items()
-                        if k != "label" or dep.key not in AUTO_OPTION_SIDES
+                        if k != "label" or dep.key not in SIDES
                     )
                     for k, v in wanted.items():
                         setattr(row, k, v)
@@ -3702,10 +3698,7 @@ class StrategyRunner:
             if runtime is not None:
                 await runtime.ledger.prepare_fast_flat_reversal()
         self.running[instance_id] = inst
-        if service.name == "arrow" and (
-            PAIR_BY_LEG.get(config.deployment_key) == OPEN_REFERENCE_TP50_KEY
-            or config.deployment_key in PREVIOUS_BODY_SIDES
-        ):
+        if service.name == "arrow" and PAIR_BY_LEG.get(config.deployment_key) == OPEN_REFERENCE_TP50_KEY:
             context.start_crossover_dispatcher()
         for order_id in inst.pending_order_ids:
             key = (config.account_id, order_id)
@@ -3842,11 +3835,6 @@ class StrategyRunner:
                         self._forget_option_price(inst.account_id, symbol)
             except Exception:
                 pass
-
-    def option_pair_selector(self, deployment_key: str) -> OpeningOptionPairs:
-        if deployment_key == PREVIOUS_BODY_KEY or deployment_key in PREVIOUS_BODY_SIDES:
-            return self.market_open_options
-        return self.opening_options
 
     async def stop_all(self, account_ids: set[int] | None = None) -> list[int]:
         """Kill switch: stop every running instance (of these accounts only, if given)."""
@@ -5418,13 +5406,6 @@ class StrategyRunner:
         )
         if reduces_only:
             return None  # persistence/risk limits must never stop a protective exit
-        if inst.config.deployment_key in PREVIOUS_BODY_SIDES:
-            if side == Side.SELL:
-                return "This option strategy only allows sells that reduce an existing long"
-            if not self.market_open_options.can_open(inst.config):
-                return "The auto option leg is disarmed or has no current opening selection"
-            if not inst.lot_size or quantity % inst.lot_size:
-                return "The option order must use whole exchange lots"
         durability_key = (inst.account_id, symbol)
         unbound = self._unbound_submission_ids.get(durability_key, {})
 
@@ -6622,11 +6603,7 @@ class StrategyRunner:
             if (not closing and inst.config.deployment_key in SIDES
                     and not self.opening_options.entry_enabled(inst.config)):
                 raise OrderError("The auto option leg was disarmed before dispatch")
-            if (not closing and inst.config.deployment_key in PREVIOUS_BODY_SIDES
-                    and not self.market_open_options.can_open(inst.config)):
-                raise OrderError("The auto option leg was disarmed or its opening selection expired")
-            if ((opening or inst.config.deployment_key in PREVIOUS_BODY_SIDES) and not closing and
-                    (self._shutting_down or self.running.get(inst.id) is not inst)):
+            if opening and not closing and (self._shutting_down or self.running.get(inst.id) is not inst):
                 raise OrderError("The opening strategy stopped before entry dispatch")
             if not closing and basket_entry is not None:
                 if not basket_entry(side, quantity):
@@ -6689,13 +6666,6 @@ class StrategyRunner:
                 inst.account_id, prepared_key[1], worker, started_ns, elapsed_ns,
                 timing["submission_arrow_sdk_timing_origin"],
             )
-            if signal.reason == BODY_STOP_REASON and inst.config.deployment_key in PREVIOUS_BODY_SIDES:
-                paths = submission_trace.values.get("target_cancel_confirmation", {}) if submission_trace else {}
-                db.order_timing_log.info(
-                    "arrow_breakout_stop_sdk account_id=%s client_order_id=%s symbol=%s worker=%s "
-                    "started_ns=%s signal_to_sdk_ns=%s target_cancel_confirmation=%s",
-                    inst.account_id, prepared_key[1], signal.symbol, worker, started_ns, elapsed_ns, paths,
-                )
 
         try:
             order = await service.place_order(
@@ -7139,20 +7109,11 @@ class StrategyRunner:
             if blocked := self._opening_order_reconciliation_block(inst):
                 raise OrderError(blocked)
 
-        def mark_confirmation_path(path: str) -> None:
-            if trace is not None:
-                trace.values.setdefault("target_cancel_confirmation", {})[order_id] = path
-
-        trace = inst.execution_trace
         try:
             symbol = self._order_symbols.get((inst.account_id, order_id), inst.symbol)
-            protective_target = (inst.config.deployment_key in PREVIOUS_BODY_SIDES
-                                 and self._order_closing.get((inst.account_id, order_id)) is True)
             order = await self.service(inst.account_id).cancel_order(
                 order_id, wait_for_order_record=not self._opening_leg(inst, symbol),
                 on_dispatch=before_cancel if require_opening_exit_clear else None,
-                **({"protective_arrow_cancel": True, "on_arrow_confirmation_path": mark_confirmation_path}
-                   if protective_target else {}),
             )
         except Exception as e:  # e.g. it filled just now: its update clears pending_order_id
             update = self._recent_orders.get((inst.account_id, order_id))
