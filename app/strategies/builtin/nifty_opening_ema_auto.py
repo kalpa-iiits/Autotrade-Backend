@@ -26,11 +26,10 @@ REVERSAL_REASON = "Opposite one-second EMA confirmation"
 BREAKOUT_REFERENCE = time(9, 22)
 BREAKOUT_FROM = time(9, 23)
 BREAKOUT_STOP_POINTS = 5
-BREAKOUT_LOCKS = ((75, 50),)
 BREAKOUT_TARGET_POINTS = 80
 BREAKOUT_ENTRY_REASON = "09:22 option high breakout"
 BREAKOUT_STOP_REASON = "09:22 option high minus 5-point stop"
-BREAKOUT_LOCK_REASON = "09:22 profit-lock stop"
+LEGACY_BREAKOUT_LOCK_REASON = "09:22 profit-lock stop"
 BREAKOUT_TARGET_REASON = f"{BREAKOUT_TARGET_POINTS}-point breakout target"
 LEGACY_BREAKOUT_TARGET_REASONS = ("200-point breakout target", "440-point breakout target")
 
@@ -480,9 +479,8 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
     description = (
         "Buy each selected NIFTY option when its premium breaks the high of its own 09:22 IST one-minute candle. "
         "After a stop, wait for a trade strictly inside that range before buying a fresh break above the high. "
-        f"The initial stop is {BREAKOUT_STOP_POINTS} points below that high. From the actual entry fill, "
-        + ", ".join(f"lock {lock} at +{trigger}" for trigger, lock in BREAKOUT_LOCKS)
-        + f" and take profit at +{BREAKOUT_TARGET_POINTS} premium points."
+        f"The stop is {BREAKOUT_STOP_POINTS} points below that high. "
+        f"Take profit at +{BREAKOUT_TARGET_POINTS} premium points from the actual entry fill."
     )
     tags = ("NIFTY Options", "Long only", "Live ticks")
     backtest_unavailable = "This strategy requires intraminute trade data for both selected option contracts."
@@ -499,15 +497,13 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
             {"kind": "entry_long", "title": "09:22 high breakout", "conditions": [
                 "From 09:23 IST, submit a buy on the first trade tick strictly above this option’s reference high.",
                 "Price the order using this option’s own fresh streaming quote.",
-                "After a stop-loss or profit-lock exit, wait until this option is flat and its orders are settled.",
+                "After a stop-loss exit, wait until this option is flat and its orders are settled.",
                 "A trade strictly between the 09:22 low and high then re-arms a fresh break above the high.",
                 "A take-profit exit ends entries for that option for the session.",
             ]},
             {"kind": "exit", "title": "Stop, target and square-off", "conditions": [
-                f"The initial stop is {BREAKOUT_STOP_POINTS} premium points below the 09:22 candle high.",
-                *[f"At +{trigger} premium points from the actual entry fill, raise the stop to entry +{lock}."
-                  for trigger, lock in BREAKOUT_LOCKS],
-                "Exit when the option premium reaches or falls below the active stop. A raised stop never moves down.",
+                f"Exit when the option premium reaches or falls below the stop, "
+                f"{BREAKOUT_STOP_POINTS} points below the 09:22 candle high.",
                 f"Take profit at +{cls.target_points} premium points from the actual entry fill.",
                 f"Exit remaining positions at or after {EXIT_AT:%H:%M} IST.",
             ]},
@@ -529,11 +525,9 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
                                      and self.reference_high is not None and 0 < low <= self.reference_high) else None
         reentry_after = self.ctx.strategy_state.get("breakout_reentry_after")
         self._reentry_after = reentry_after if isinstance(reentry_after, str) else None
-        stop = self.ctx.strategy_state.get("breakout_profit_stop")
-        self._profit_stop = stop if type(stop) in (float, int) and isfinite(stop) and stop > 0 else None
         reason = self.ctx.strategy_state.get("breakout_exit_reason")
         self._risk_exit_reason = reason if reason in (
-            BREAKOUT_STOP_REASON, BREAKOUT_LOCK_REASON, BREAKOUT_TARGET_REASON, *LEGACY_BREAKOUT_TARGET_REASONS,
+            BREAKOUT_STOP_REASON, LEGACY_BREAKOUT_LOCK_REASON, BREAKOUT_TARGET_REASON, *LEGACY_BREAKOUT_TARGET_REASONS,
         ) else None
         if self._risk_exit_reason is None and self.ctx.strategy_state.get("breakout_stop_hit") is True:
             self._risk_exit_reason = BREAKOUT_STOP_REASON
@@ -604,7 +598,7 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
                      if self.points.fills[key].side == Side.BUY and self.points.fills[key].units), None)
 
     def _rearm_after_stop(self, price: float) -> None:
-        if (self._risk_exit_reason not in (BREAKOUT_STOP_REASON, BREAKOUT_LOCK_REASON)
+        if (self._risk_exit_reason not in (BREAKOUT_STOP_REASON, LEGACY_BREAKOUT_LOCK_REASON)
                 or self.ctx.position or not self.priced or self.ctx.order_pending
                 or self.ctx.opening_ema_entry_pending or self.ctx.opening_exit_action_pending
                 or self.reference_low is None or self.reference_high is None
@@ -612,12 +606,11 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
             return
         # The next filled buy consumes this re-entry, even if the process restarts before another tick.
         self._reentry_after = self._last_filled_buy()
-        self._risk_exit_reason = self._exit_reason = self._profit_stop = self._exit_retry_at = None
+        self._risk_exit_reason = self._exit_reason = self._exit_retry_at = None
         self.ctx.checkpoint_in_background({
             "breakout_reentry_after": self._reentry_after,
             "breakout_exit_reason": None,
             "breakout_stop_hit": False,
-            "breakout_profit_stop": None,
         })
 
     def opening_ema_entry_allowed(self, side: Side, units: int) -> bool:
@@ -634,20 +627,12 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
         if self.ctx.position > 0 and self.priced and self.points.units:
             entry = self.points.entered_cost / self.points.units
             gain = round(price - entry, 9)
-            if gain < self.target_points:
-                for trigger, lock in reversed(BREAKOUT_LOCKS):
-                    if gain >= trigger:
-                        stop = round(entry + lock, 9)
-                        if self._profit_stop is None or stop > self._profit_stop:
-                            self._profit_stop = stop
-                            self.ctx.checkpoint_in_background({"breakout_profit_stop": stop})
-                        break
 
         stop = self._active_stop()
         if gain is not None and gain >= self.target_points:
             reason = BREAKOUT_TARGET_REASON
         elif stop is not None and price <= stop:
-            reason = BREAKOUT_LOCK_REASON if stop == self._profit_stop else BREAKOUT_STOP_REASON
+            reason = BREAKOUT_STOP_REASON
         else:
             return
         self._risk_exit_reason = self._exit_reason = reason
@@ -655,10 +640,7 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
         self._retry_breakout_exit(second)
 
     def _active_stop(self) -> float | None:
-        if self.reference_high is None:
-            return self._profit_stop
-        initial = round(self.reference_high - BREAKOUT_STOP_POINTS, 9)
-        return initial if self._profit_stop is None else max(initial, self._profit_stop)
+        return None if self.reference_high is None else round(self.reference_high - BREAKOUT_STOP_POINTS, 9)
 
     def _retry_breakout_exit(self, second: datetime) -> None:
         reason = self._risk_exit_reason
@@ -729,7 +711,7 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
         if self.basket.halt_reason is not None or now.astimezone(IST).time() >= EXIT_AT:
             return self.basket.halt_reason or "Entry window closed"
         if self._risk_exit_reason:
-            if self._risk_exit_reason in (BREAKOUT_STOP_REASON, BREAKOUT_LOCK_REASON) and not self.ctx.position:
+            if self._risk_exit_reason in (BREAKOUT_STOP_REASON, LEGACY_BREAKOUT_LOCK_REASON) and not self.ctx.position:
                 return "Waiting for a trade inside the 09:22 range after the stop"
             return self._risk_exit_reason
         if self.reference_high is None:

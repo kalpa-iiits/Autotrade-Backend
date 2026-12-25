@@ -379,10 +379,10 @@ def test_crossover_arm_tester_replays_spot_or_the_two_option_charts(deploy, monk
         for trade in report["trades"]
     ] == [
         (call, "LONG", 130, "09:22 option high minus 5-point stop"),
-        (put, "LONG", 130, "09:22 profit-lock stop"),
         (call, "LONG", 130, "80-point breakout target"),
+        (put, "LONG", 130, "Session square-off"),
     ]
-    target_trade = report["trades"][-1]
+    target_trade = report["trades"][1]
     assert target_trade["exit_price"] - target_trade["entry_price"] == pytest.approx(80)
     assert target_trade["pnl"] == 80 * 130
     matrix = client.get(f"{url}/matrix", params=options_query, headers=AUTH)

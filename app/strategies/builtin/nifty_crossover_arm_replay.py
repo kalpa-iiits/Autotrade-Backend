@@ -15,7 +15,7 @@ from app.strategies.backtest import (
 from app.strategies.backtest_execution import adverse_price
 from app.strategies.base import Strategy
 from app.strategies.builtin.nifty_opening_ema_auto import (
-    BREAKOUT_ENTRY_REASON, BREAKOUT_FROM, BREAKOUT_LOCK_REASON, BREAKOUT_LOCKS, BREAKOUT_REFERENCE,
+    BREAKOUT_ENTRY_REASON, BREAKOUT_FROM, BREAKOUT_REFERENCE,
     BREAKOUT_STOP_POINTS, BREAKOUT_STOP_REASON, BREAKOUT_TARGET_POINTS, BREAKOUT_TARGET_REASON,
 )
 from app.strategies.deployment import Deployment
@@ -23,10 +23,9 @@ from app.strategies.opening_ema_basket import ARM_AT, EXIT_AT
 from app.strategies.opening_option_pairs import NIFTY_SPOT, select_pair
 
 REPLAY_ASSUMPTIONS = (
-    f"Entry breaks the 09:22 high with a {BREAKOUT_STOP_POINTS}-point initial stop. "
-    + ", ".join(f"Lock +{lock} at +{trigger}" for trigger, lock in BREAKOUT_LOCKS)
-    + f" and take profit at exactly +{BREAKOUT_TARGET_POINTS} points from the entry fill",
-    "After a stop or profit lock, the chart must trade strictly inside the reference range before re-entry",
+    f"Entry breaks the 09:22 high. The stop is {BREAKOUT_STOP_POINTS} points below that high, "
+    f"and the take-profit is +{BREAKOUT_TARGET_POINTS} points from the entry fill",
+    "After a stop, the chart must trade strictly inside the reference range before re-entry",
     "Five-second candles are used where available, with a one-minute OHLC path elsewhere. "
     "Simulated market fills include one adverse tick. Take-profit fills use the fixed target price",
     "Positions close at the 15:00 open or the last available pre-cutoff quote. "
@@ -70,7 +69,6 @@ class NiftyCrossoverArmReplay(Strategy):
         self._armed = True
         self._done = False
         self._stop = 0.0
-        self._locked = False
         self._tick = self.ctx.tick_size or 0.05
 
     def _close(self, price: float, at: datetime, reason: str) -> None:
@@ -78,7 +76,7 @@ class NiftyCrossoverArmReplay(Strategy):
         fill = price if self._done else adverse_price(price, False, self._tick)
         self.ctx.mark(price, at)
         self.ctx.fill_at(-self.ctx.position, fill, at, reason)
-        self._armed = self._locked = False
+        self._armed = False
 
     def _advance_trade(self, price: float, at: datetime, opening: bool) -> float | None:
         entry = self.ctx.average_entry_price
@@ -87,17 +85,11 @@ class NiftyCrossoverArmReplay(Strategy):
         target = round(entry + BREAKOUT_TARGET_POINTS, 9)
         if price <= self._stop:
             fill = price if opening else self._stop
-            self._close(fill, at, BREAKOUT_LOCK_REASON if self._locked else BREAKOUT_STOP_REASON)
+            self._close(fill, at, BREAKOUT_STOP_REASON)
             return fill
         if price >= target:
             self._close(target, at, BREAKOUT_TARGET_REASON)
             return target
-        for trigger, lock in reversed(BREAKOUT_LOCKS):
-            if round(price - entry, 9) >= trigger:
-                stop = round(entry + lock, 9)
-                if stop >= self._stop:
-                    self._stop, self._locked = stop, True
-                break
         return None
 
     def _move(self, start: float, price: float, at: datetime, *, opening: bool) -> None:

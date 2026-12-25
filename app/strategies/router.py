@@ -29,7 +29,7 @@ from app.strategies.backtest import DEFAULT_CAPITAL, DEFAULT_SIZE_PCT, DEPLOYMEN
 from app.strategies.base import OPENING_EXECUTION_BROKERS
 from app.strategies.builtin.nifty_crossover_arm_replay import CROSSOVER_ARM_REPLAY
 from app.strategies.builtin.nifty_opening_ema_auto import (
-    BREAKOUT_FROM, BREAKOUT_LOCKS, BREAKOUT_REFERENCE, BREAKOUT_STOP_POINTS,
+    BREAKOUT_FROM, BREAKOUT_REFERENCE, BREAKOUT_STOP_POINTS,
 )
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import option_side, search_future_instruments, search_instruments, search_option_instruments
@@ -427,7 +427,6 @@ def _catalog_entry(runner: StrategyRunner, dep: Deployment) -> dict:
         ("reference_candle", "Reference candle (IST)", f"{BREAKOUT_REFERENCE:%H:%M}"),
         ("evaluation_start", "First evaluation", f"{BREAKOUT_FROM:%H:%M:%S} IST"),
         ("stop_offset", "Initial stop below 09:22 high (points)", BREAKOUT_STOP_POINTS),
-        *[(f"lock_{trigger}", f"Profit locked at +{trigger} points", lock) for trigger, lock in BREAKOUT_LOCKS],
         ("trade_target", "Trade target from entry (points)", leg.strategy.target_points),
         ("session_exit", "Session exit (IST)", EXIT_AT.isoformat(timespec="minutes")),
     )

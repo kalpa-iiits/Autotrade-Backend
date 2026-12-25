@@ -120,7 +120,7 @@ def test_catalog_has_one_opening_reference_entry_and_keeps_direct_manual_access(
     assert {rule["kind"] for rule in auto["rules"]} == {"filter", "entry_long", "exit"}
     assert {param["name"]: param["value"] for param in auto["params"]} == {
         "selection_time": "09:20", "reference_candle": "09:22", "evaluation_start": "09:23:00 IST", "stop_offset": 5,
-        "lock_75": 50, "trade_target": 80, "session_exit": "15:00",
+        "trade_target": 80, "session_exit": "15:00",
     }
     assert all(rule["kind"] != "entry_short" for rule in detail["rules"])
 
@@ -371,7 +371,7 @@ def test_selector_warms_provisional_option_books_before_0920_without_binding_str
 
 @pytest.mark.parametrize(("exit_kind", "expected_gain"), [
     ("initial_stop", -7),
-    ("first_lock", 50),
+    ("stop_after_75_points", -7),
     ("target", 80),
 ])
 @pytest.mark.parametrize("broker_name", ["fyers", "arrow"])
@@ -451,18 +451,18 @@ def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
         run(client, trade, ce, 181, 95.05)
         assert (ce.position, pe.position) == (65, 130)
         run(client, trade, ce, 181, 95)
-    elif exit_kind == "first_lock":
-        run(client, trade, ce, 181, 176.95)
+    elif exit_kind == "stop_after_75_points":
+        run(client, trade, ce, 181, 177)
         assert ce.strategy._active_stop() == 95
-        run(client, trade, ce, 182, 177)
-        assert ce.strategy._active_stop() == 152
+        legacy = ce.strategy_state | {"breakout_profit_stop": 152}
+        run(client, runner.save_strategy_state, ce, legacy)
         run(client, runner.stop, ce.id)
         run(client, runner.start, ce.id)
         ce = runner.running[ce.id]
-        assert ce.strategy._active_stop() == 152
-        run(client, trade, ce, 183, 152.05)
+        assert ce.strategy._active_stop() == 95
+        run(client, trade, ce, 183, 152)
         assert ce.position == 65
-        run(client, trade, ce, 184, 152)
+        run(client, trade, ce, 184, 95)
     else:
         run(client, trade, ce, 181, 181.95)
         assert ce.position == 65
@@ -500,7 +500,7 @@ def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
     run(client, trade, ce, 191, 97)
     run(client, trade, ce, 192, 100)
     assert len(broker.orders) == 4
-    if exit_kind == "first_lock":
+    if exit_kind == "stop_after_75_points":
         run(client, runner.stop, ce.id)
         run(client, runner.start, ce.id)
         ce = runner.running[ce.id]
