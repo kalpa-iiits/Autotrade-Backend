@@ -26,13 +26,13 @@ REVERSAL_REASON = "Opposite one-second EMA confirmation"
 BREAKOUT_REFERENCE = time(9, 22)
 BREAKOUT_FROM = time(9, 23)
 BREAKOUT_STOP_POINTS = 5
-BREAKOUT_LOCKS = ((75, 50), (140, 100))
-BREAKOUT_TARGET_POINTS = 200
+BREAKOUT_LOCKS = ((75, 50),)
+BREAKOUT_TARGET_POINTS = 80
 BREAKOUT_ENTRY_REASON = "09:22 option high breakout"
 BREAKOUT_STOP_REASON = "09:22 option high minus 5-point stop"
 BREAKOUT_LOCK_REASON = "09:22 profit-lock stop"
 BREAKOUT_TARGET_REASON = f"{BREAKOUT_TARGET_POINTS}-point breakout target"
-LEGACY_BREAKOUT_TARGET_REASON = "440-point breakout target"
+LEGACY_BREAKOUT_TARGET_REASONS = ("200-point breakout target", "440-point breakout target")
 
 
 @dataclass(frozen=True)
@@ -533,7 +533,7 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
         self._profit_stop = stop if type(stop) in (float, int) and isfinite(stop) and stop > 0 else None
         reason = self.ctx.strategy_state.get("breakout_exit_reason")
         self._risk_exit_reason = reason if reason in (
-            BREAKOUT_STOP_REASON, BREAKOUT_LOCK_REASON, BREAKOUT_TARGET_REASON, LEGACY_BREAKOUT_TARGET_REASON,
+            BREAKOUT_STOP_REASON, BREAKOUT_LOCK_REASON, BREAKOUT_TARGET_REASON, *LEGACY_BREAKOUT_TARGET_REASONS,
         ) else None
         if self._risk_exit_reason is None and self.ctx.strategy_state.get("breakout_stop_hit") is True:
             self._risk_exit_reason = BREAKOUT_STOP_REASON
@@ -634,19 +634,20 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
         if self.ctx.position > 0 and self.priced and self.points.units:
             entry = self.points.entered_cost / self.points.units
             gain = round(price - entry, 9)
-            for trigger, lock in reversed(BREAKOUT_LOCKS):
-                if gain >= trigger:
-                    stop = round(entry + lock, 9)
-                    if self._profit_stop is None or stop > self._profit_stop:
-                        self._profit_stop = stop
-                        self.ctx.checkpoint_in_background({"breakout_profit_stop": stop})
-                    break
+            if gain < self.target_points:
+                for trigger, lock in reversed(BREAKOUT_LOCKS):
+                    if gain >= trigger:
+                        stop = round(entry + lock, 9)
+                        if self._profit_stop is None or stop > self._profit_stop:
+                            self._profit_stop = stop
+                            self.ctx.checkpoint_in_background({"breakout_profit_stop": stop})
+                        break
 
         stop = self._active_stop()
-        if stop is not None and price <= stop:
-            reason = BREAKOUT_LOCK_REASON if stop == self._profit_stop else BREAKOUT_STOP_REASON
-        elif gain is not None and gain >= self.target_points:
+        if gain is not None and gain >= self.target_points:
             reason = BREAKOUT_TARGET_REASON
+        elif stop is not None and price <= stop:
+            reason = BREAKOUT_LOCK_REASON if stop == self._profit_stop else BREAKOUT_STOP_REASON
         else:
             return
         self._risk_exit_reason = self._exit_reason = reason

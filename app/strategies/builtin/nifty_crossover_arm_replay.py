@@ -23,11 +23,12 @@ from app.strategies.opening_ema_basket import ARM_AT, EXIT_AT
 from app.strategies.opening_option_pairs import NIFTY_SPOT, select_pair
 
 REPLAY_ASSUMPTIONS = (
-    "Entry breaks the 09:22 high. The 5-point stop, +75/+50 and +140/+100 locks, and +200 target "
-    "use the Crossover Arm rules",
+    f"Entry breaks the 09:22 high with a {BREAKOUT_STOP_POINTS}-point initial stop. "
+    + ", ".join(f"Lock +{lock} at +{trigger}" for trigger, lock in BREAKOUT_LOCKS)
+    + f" and take profit at exactly +{BREAKOUT_TARGET_POINTS} points from the entry fill",
     "After a stop or profit lock, the chart must trade strictly inside the reference range before re-entry",
     "Five-second candles are used where available, with a one-minute OHLC path elsewhere. "
-    "Simulated market fills include one adverse tick",
+    "Simulated market fills include one adverse tick. Take-profit fills use the fixed target price",
     "Positions close at the 15:00 open or the last available pre-cutoff quote. "
     "Historical prices exclude bid–ask spreads, fees and taxes",
 )
@@ -73,10 +74,11 @@ class NiftyCrossoverArmReplay(Strategy):
         self._tick = self.ctx.tick_size or 0.05
 
     def _close(self, price: float, at: datetime, reason: str) -> None:
-        self.ctx.mark(price, at)
-        self.ctx.fill_at(-self.ctx.position, adverse_price(price, False, self._tick), at, reason)
-        self._armed = self._locked = False
         self._done = reason == BREAKOUT_TARGET_REASON
+        fill = price if self._done else adverse_price(price, False, self._tick)
+        self.ctx.mark(price, at)
+        self.ctx.fill_at(-self.ctx.position, fill, at, reason)
+        self._armed = self._locked = False
 
     def _advance_trade(self, price: float, at: datetime, opening: bool) -> float | None:
         entry = self.ctx.average_entry_price
@@ -88,9 +90,8 @@ class NiftyCrossoverArmReplay(Strategy):
             self._close(fill, at, BREAKOUT_LOCK_REASON if self._locked else BREAKOUT_STOP_REASON)
             return fill
         if price >= target:
-            fill = price if opening else target
-            self._close(fill, at, BREAKOUT_TARGET_REASON)
-            return fill
+            self._close(target, at, BREAKOUT_TARGET_REASON)
+            return target
         for trigger, lock in reversed(BREAKOUT_LOCKS):
             if round(price - entry, 9) >= trigger:
                 stop = round(entry + lock, 9)
