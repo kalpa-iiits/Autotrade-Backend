@@ -57,7 +57,7 @@ def test_spot_tester_uses_observed_index_candles_and_completed_bar_trailing(depl
     assert "No observed five-second NIFTY spot data" in uncovered.json()["detail"]
 
 
-def test_spot_monthly_cutoff_and_missing_squareoff_bar():
+def test_spot_continues_after_1000_points_and_handles_a_missing_squareoff_bar():
     def entry_for(day):
         signal = day.replace(hour=15, minute=18)
         bars = {}
@@ -71,9 +71,9 @@ def test_spot_monthly_cutoff_and_missing_squareoff_bar():
         bars[after_close] = Candle(after_close, 26010, 26020, 26000, 26000)
         return day.date(), partial(_spot_entry, bars, 65)
 
-    next_month = OPEN.replace(year=2027, month=1, day=4)
-    trades = _replay(map(entry_for, (OPEN, OPEN + timedelta(days=4), next_month)))
-    assert [trade.entry_at.date() for trade in trades] == [OPEN.date(), next_month.date()]
+    next_session = OPEN + timedelta(days=4)
+    trades = _replay(map(entry_for, (OPEN, next_session)))
+    assert [trade.entry_at.date() for trade in trades] == [OPEN.date(), next_session.date()]
     assert all(trade.exit_price == 26010 and trade.exit_at.minute == 20 and trade.exit_at.second == 5
                and trade.exit_reason == "Scheduled exit at next traded open" for trade in trades)
 

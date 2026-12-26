@@ -43,15 +43,14 @@ class ArmContext:
         self.entry_fill_at = None
         self.entry_order_id = None
         self.volumes = {}
-        self.prior_fills = []
         self.today_fills = []
 
     @property
     def held_symbol(self):
         return next(iter(self.positions), None)
 
-    async def session_order_fills(self, day, *, before=None):
-        return self.prior_fills if before else self.today_fills
+    async def session_order_fills(self, day):
+        return self.today_fills
 
     async def history(self, resolution, *, days):
         assert resolution == "1" and days == 2
@@ -173,21 +172,19 @@ def test_live_arm_requires_a_complete_signal_and_next_open_and_prefers_ce_on_tie
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("trades,exit_price,prior_points", [(35, 200, 0), (1, 100, 0), (1, 220, 980)])
-def test_live_arm_restores_realized_cutoffs(monkeypatch, trades, exit_price, prior_points):
+@pytest.mark.parametrize("trades,exit_price,can_enter", [(35, 200, False), (1, 100, False), (1, 1200, True)])
+def test_live_arm_restores_daily_limits_and_allows_large_gains(monkeypatch, trades, exit_price, can_enter):
     ctx = make_arm(monkeypatch)
     ctx.today_fills = [
         fill for i in range(trades)
         for fill in [(f"buy-{i}", CE, Side.BUY, 65, 200), (f"sell-{i}", CE, Side.SELL, 65, exit_price)]
     ]
-    ctx.prior_fills = [("buy", PE, Side.BUY, 130, 100), ("sell", PE, Side.SELL, 130, 100 + prior_points)]
-
     async def run():
         await ctx.strategy.on_start()
         await ctx.strategy.on_clock(OPEN)
         await ctx.red_signal(6, 200, 190, 100, 95)
         await ctx.tick(7, 0, CE, 200)
-        assert ctx.orders == []
+        assert bool(ctx.orders) == can_enter
 
     asyncio.run(run())
 

@@ -23,7 +23,7 @@ MIN_PREMIUM, MAX_PREMIUM = 75, 600
 MIN_RED_BODY = 4
 WARMUP = 6 * MINUTE
 INITIAL_STOP, TRAIL_ACTIVATION, TRAIL_DISTANCE = 10, 40, 10
-DAILY_TRADE_LIMIT, DAILY_LOSS, MONTHLY_PROFIT = 35, 100, 1000
+DAILY_TRADE_LIMIT, DAILY_LOSS = 35, 100
 STOP_REASON = "Option premium stop"
 ARROW_BOOK_AGE_MS = 1_000
 MAX_SPREAD_POINTS = 3
@@ -131,8 +131,7 @@ class NiftyGreenCandleOptionArm(Strategy):
                 "There is no fixed target. Exit on the stop, at the 30-minute holding limit, or at 15:20 IST, whichever comes first. Intraday orders only.",
             ]},
             {"kind": "risk", "title": "Trade limits", "conditions": [
-                "Pause new entries after 35 trades or −100 realized premium points for the day, or +1,000 realized premium points for the month across both legs.",
-                "Cutoffs use gross premium points per trade. Monthly trade count is unlimited.",
+                "Pause new entries after 35 trades or −100 gross realized premium points for the day across both legs.",
             ]},
         ]
 
@@ -149,7 +148,6 @@ class NiftyGreenCandleOptionArm(Strategy):
         self.fills: dict[str, Fill] = {}
         self.basis: PositionBasis | None = PositionBasis()
         self.basis_dirty = False
-        self.prior_month_points: float | None = None
         self.watched: set[str] = set()
         self.last_closed_minute: datetime | None = None
         self.decision: tuple[OptionContract, datetime] | None = None
@@ -184,10 +182,6 @@ class NiftyGreenCandleOptionArm(Strategy):
         self.halted = self.ctx.strategy_state.get("option_arm_halt_day") == day.isoformat()
         self.fills = {order_id: (symbol, side, qty, price)
                       for order_id, symbol, side, qty, price in await self.ctx.session_order_fills(day)}
-        month_start = day.replace(day=1)
-        previous = await self.ctx.session_order_fills(month_start, before=day) if month_start < day else []
-        prior_basis = _position_basis([(symbol, side, qty, price) for _, symbol, side, qty, price in previous])
-        self.prior_month_points = prior_basis.realized if prior_basis is not None and not prior_basis.remaining else None
         self.basis_dirty = True
         self.day = day
         self.dropped_ticks = self.ctx.dropped_ticks
@@ -298,9 +292,7 @@ class NiftyGreenCandleOptionArm(Strategy):
         basis = self._current_basis()
         return (not self.halted and not self.exit_reason and not self.ctx.positions and not self.ctx.order_pending
                 and self.ctx.entry_orders_available and basis is not None and not basis.remaining
-                and basis.closed_trades < DAILY_TRADE_LIMIT and basis.realized > -DAILY_LOSS
-                and self.prior_month_points is not None
-                and round(self.prior_month_points + basis.realized, 8) < MONTHLY_PROFIT)
+                and basis.closed_trades < DAILY_TRADE_LIMIT and basis.realized > -DAILY_LOSS)
 
     def _arm_entry(self, minute: datetime, now: datetime) -> None:
         self.decision = None

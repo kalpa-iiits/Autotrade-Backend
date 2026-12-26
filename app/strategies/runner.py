@@ -1237,10 +1237,10 @@ class StrategyContext:
         quantity = sum(p.quantity for p in positions if p.symbol == self.symbol)
         return ([prior] if prior is not None and prior.side == entry_side.value else []) + current, quantity
 
-    async def session_order_fills(self, day: date, *, before: date | None = None) -> list[tuple[str, str, Side, int, float | None]]:
-        """Recover cumulative fills for orders owned by this strategy over a range of IST days."""
+    async def session_order_fills(self, day: date) -> list[tuple[str, str, Side, int, float | None]]:
+        """Recover cumulative fills for orders owned by this strategy in the IST session."""
         start = datetime.combine(day, time.min, IST)
-        end = datetime.combine(before or day + timedelta(days=1), time.min, IST)
+        end = start + timedelta(days=1)
         owned = select(StrategySignal.order_id).where(StrategySignal.instance_id == self._inst.id)
         async with db.session() as session:
             rows = (await session.execute(
