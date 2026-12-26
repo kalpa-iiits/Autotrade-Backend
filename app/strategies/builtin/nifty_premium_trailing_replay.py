@@ -17,7 +17,7 @@ from app.brokers.base import Candle, OptionContract
 from app.strategies.backtest import BacktestError, Run, SimTrade, completed_minutes, fetch_minutes
 from app.strategies.base import MARKET_OPEN
 from app.strategies.builtin.nifty_green_candle_option_arm import (
-    DAILY_LOSS, DAILY_TRADE_LIMIT, ENTRY_START, INITIAL_STOP, IST, ITM_STRIKE_OFFSET, LIVE_EXIT,
+    DAILY_TRADE_LIMIT, ENTRY_START, INITIAL_STOP, IST, ITM_STRIKE_OFFSET, LIVE_EXIT,
     MAX_HOLD, MAX_PREMIUM, MIN_PREMIUM, MIN_RED_BODY, MINUTE, STOP_REASON, STRIKE_STEP, SUBMISSION_WINDOW,
     TRAIL_ACTIVATION, TRAIL_DISTANCE, WARMUP, nearest_listed_atm, red_body_pct,
 )
@@ -224,18 +224,16 @@ def _exit(trade: SimTrade, bars: dict[datetime, Candle]) -> datetime:
 def _replay(sessions: Iterable[tuple[date, Callable[[datetime], Entry | None]]]) -> list[SimTrade]:
     trades: list[SimTrade] = []
     for day, entry_at in sessions:
-        daily_points, count = 0.0, 0
+        count = 0
         market_open = datetime.combine(day, MARKET_OPEN, IST)
         at = max(market_open + WARMUP + MINUTE, datetime.combine(day, ENTRY_START, IST))
         end = datetime.combine(day, LIVE_EXIT, IST)
-        while at < end and count < DAILY_TRADE_LIMIT and daily_points > -DAILY_LOSS:
+        while at < end and count < DAILY_TRADE_LIMIT:
             entry = entry_at(at)
             if entry is not None:
                 trade, bars = entry
                 last_bar = _exit(trade, bars)
                 trades.append(trade)
-                points = trade.exit_price - trade.entry_price
-                daily_points = round(daily_points + points, 8)
                 count += 1
                 at = last_bar.replace(second=0, microsecond=0)
             at += MINUTE
@@ -340,7 +338,7 @@ async def replay_spot(broker: Broker, dep: Deployment, symbol: str, timeframe: s
         "After six opening minutes, buy at the next minute open after a red NIFTY spot candle of at least 4 index points with all twelve observed five-second bars",
         "Hold one position. Start with a 10-point stop and trail 10 points below the high after +40, based on completed five-second bars. There is no fixed target",
         "Stop gaps fill at the observed open. Exit by the 30-minute holding limit or at 15:20 IST. If the scheduled bar is missing, use the next same-session open or the last observed close as a proxy",
-        "Pause entries at 35 trades or −100 realized index points per day. Gross fills exclude brokerage, taxes and slippage",
+        "Pause entries at 35 trades per day. Gross fills exclude brokerage, taxes and slippage",
     )
     return Run(dep.key, symbol, timeframe, capital, size_pct, start, end,
                sum(map(len, sessions.values())), min(sessions[days[0]]), closes[-1][0],
@@ -373,7 +371,7 @@ async def replay_weekly_options(broker: Broker, dep: Deployment, symbol: str, ti
         "One position across CE and PE. The larger percentage body wins, with CE first on ties",
         "10-point initial stop, then trail 10 points below the peak after +40 using completed 5-second bars. Stop gaps fill at the open; other stop touches fill at the active stop",
         "Exit after 30 minutes or at 15:20 IST. If the scheduled bar is untraded, use the next traded open or the last traded close as a proxy",
-        "Pause entries at 35 trades or −100 realized premium points per day. Gross fills exclude fees, taxes and slippage",
+        "Pause entries at 35 trades per day. Gross fills exclude fees, taxes and slippage",
     )
     return Run(dep.key, symbol, timeframe, capital, size_pct, start, end,
                sum(len(s.calls) + len(s.puts) for s in sessions),

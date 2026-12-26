@@ -141,7 +141,7 @@ def test_live_arm_uses_percent_body_and_updates_trail_after_the_bar(monkeypatch)
         ]
         assert ctx.orders[-1].reason == arm.STOP_REASON
         assert ctx.strategy_state["option_arm_trail"]["stop"] == 130
-        assert ctx.strategy._current_basis().realized == 20
+        assert ctx.strategy._current_basis().closed_trades == 1
 
     asyncio.run(run())
 
@@ -172,8 +172,8 @@ def test_live_arm_requires_a_complete_signal_and_next_open_and_prefers_ce_on_tie
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("trades,exit_price,can_enter", [(35, 200, False), (1, 100, False), (1, 1200, True)])
-def test_live_arm_restores_daily_limits_and_allows_large_gains(monkeypatch, trades, exit_price, can_enter):
+@pytest.mark.parametrize("trades,exit_price,can_enter", [(35, 200, False), (1, 90, True), (1, 1200, True)])
+def test_live_arm_restores_daily_trade_cap_regardless_of_pnl(monkeypatch, trades, exit_price, can_enter):
     ctx = make_arm(monkeypatch)
     ctx.today_fills = [
         fill for i in range(trades)

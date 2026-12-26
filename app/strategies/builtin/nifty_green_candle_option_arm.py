@@ -25,7 +25,7 @@ MIN_PREMIUM, MAX_PREMIUM = 75, 600
 MIN_RED_BODY = 4
 WARMUP = 6 * MINUTE
 INITIAL_STOP, TRAIL_ACTIVATION, TRAIL_DISTANCE = 10, 40, 10
-DAILY_TRADE_LIMIT, DAILY_LOSS = 35, 100
+DAILY_TRADE_LIMIT = 35
 STOP_REASON = "Option premium stop"
 ARROW_BOOK_AGE_MS = 1_000
 MAX_SPREAD_POINTS = 3
@@ -47,13 +47,11 @@ def red_body_pct(opening: float, close: float) -> float:
 
 @dataclass
 class PositionBasis:
-    realized: float = 0
     closed_trades: int = 0
     symbol: str | None = None
     bought: int = 0
     remaining: int = 0
     buy_value: float = 0
-    sell_value: float = 0
 
 
 def _position_basis(fills: list[Fill]) -> PositionBasis | None:
@@ -70,11 +68,8 @@ def _position_basis(fills: list[Fill]) -> PositionBasis | None:
             basis.buy_value += qty * price
         elif 0 < qty <= basis.remaining:
             basis.remaining -= qty
-            basis.sell_value += qty * price
             if basis.remaining == 0:
-                gross_points = (basis.sell_value - basis.buy_value) / basis.bought
-                basis = PositionBasis(realized=round(basis.realized + gross_points, 8),
-                                      closed_trades=basis.closed_trades + 1)
+                basis = PositionBasis(closed_trades=basis.closed_trades + 1)
         else:
             return None
     return basis
@@ -138,7 +133,7 @@ class NiftyGreenCandleOptionArm(Strategy):
                 "There is no fixed target. Exit on the stop, at the 30-minute holding limit, or at 15:20 IST, whichever comes first. Intraday orders only.",
             ]},
             {"kind": "risk", "title": "Trade limits", "conditions": [
-                "Pause new entries after 35 trades or −100 gross realized premium points for the day across both legs.",
+                "Pause new entries after 35 trades for the day across both legs.",
             ]},
         ]
 
@@ -302,7 +297,7 @@ class NiftyGreenCandleOptionArm(Strategy):
         basis = self._current_basis()
         return (not self.halted and not self.exit_reason and not self.ctx.positions and not self.ctx.order_pending
                 and self.ctx.entry_orders_available and basis is not None and not basis.remaining
-                and basis.closed_trades < DAILY_TRADE_LIMIT and basis.realized > -DAILY_LOSS)
+                and basis.closed_trades < DAILY_TRADE_LIMIT)
 
     def _arm_entry(self, minute: datetime, now: datetime) -> None:
         self.decision = None
