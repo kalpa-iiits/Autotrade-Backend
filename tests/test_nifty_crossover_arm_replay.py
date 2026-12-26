@@ -3,6 +3,8 @@ import csv
 from datetime import date, datetime, time
 from types import SimpleNamespace
 
+import pytest
+
 from app.brokers.base import Candle, OptionContract
 from app.strategies.backtest import IST, Backtester
 from app.strategies.builtin.nifty_crossover_arm_replay import CROSSOVER_ARM_REPLAY
@@ -11,7 +13,7 @@ DEP = CROSSOVER_ARM_REPLAY
 DEC_1 = date(2026, 12, 1)
 DEC_2 = date(2026, 12, 2)
 DEC_8 = date(2026, 12, 8)
-HISTORY = ((time(9, 22), 100), (time(9, 23), 101), (time(15), 103))
+HISTORY = ((time(9, 22), 100), (time(9, 23), 101), (time(9, 24), 182), (time(15), 103))
 
 
 def test_options_use_archived_contracts_and_roll_to_the_next_broker_expiry(monkeypatch, tmp_path):
@@ -64,3 +66,6 @@ def test_options_use_archived_contracts_and_roll_to_the_next_broker_expiry(monke
         ("ARCH25100CE", DEC_1, 130), ("ARCH25500PE", DEC_1, 130),
         ("BROKER25200CE", DEC_8, 120), ("BROKER25600PE", DEC_8, 120),
     }
+    for trade in run.trades:
+        assert trade.exit_price - trade.entry_price == pytest.approx(80)
+        assert trade.exit_reason == "80-point breakout target"

@@ -27,12 +27,12 @@ BREAKOUT_REFERENCE = time(9, 22)
 BREAKOUT_FROM = time(9, 23)
 BREAKOUT_ENTRY_CUTOFF = time(13, 0)
 BREAKOUT_STOP_POINTS = 5
-BREAKOUT_TARGET_POINTS = 120
+BREAKOUT_TARGET_POINTS = 80
 BREAKOUT_ENTRY_REASON = "09:22 option high breakout"
 BREAKOUT_STOP_REASON = "09:22 option high minus 5-point stop"
 LEGACY_BREAKOUT_LOCK_REASON = "09:22 profit-lock stop"
 BREAKOUT_TARGET_REASON = f"{BREAKOUT_TARGET_POINTS}-point breakout target"
-LEGACY_BREAKOUT_TARGET_REASONS = ("80-point breakout target", "200-point breakout target", "440-point breakout target")
+LEGACY_BREAKOUT_TARGET_REASONS = ("120-point breakout target", "200-point breakout target", "440-point breakout target")
 
 
 @dataclass(frozen=True)
