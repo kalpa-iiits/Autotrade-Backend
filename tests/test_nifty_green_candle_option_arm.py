@@ -53,9 +53,8 @@ class ArmContext:
         return self.today_fills
 
     async def history(self, resolution, *, days):
-        assert resolution == "1" and days == 2
-        return [Candle(OPEN - timedelta(days=1), 25003, 25003, 25003, 25003),
-                Candle(OPEN, 25200, 25200, 25200, 25200)]
+        assert resolution == "1" and days == 0
+        return [Candle(OPEN + timedelta(minutes=5), 25003, 25003, 25003, 25003)]
 
     async def option_contracts(self):
         return CHAIN
@@ -123,7 +122,7 @@ def test_live_arm_uses_percent_body_and_updates_trail_after_the_bar(monkeypatch)
 
     async def run():
         await ctx.strategy.on_start()
-        await ctx.strategy.on_clock(OPEN)
+        await ctx.strategy.on_clock(OPEN + timedelta(minutes=5))
         assert ctx.watched == {CE, PE}
         await ctx.red_signal(5, 200, 190, 100, 94)
         await ctx.tick(6, 0, PE, 100)
@@ -151,7 +150,7 @@ def test_live_arm_requires_a_complete_signal_and_next_open_and_prefers_ce_on_tie
 
     async def run():
         await ctx.strategy.on_start()
-        await ctx.strategy.on_clock(OPEN)
+        await ctx.strategy.on_clock(OPEN + timedelta(minutes=5))
         await ctx.red_signal(6, 200, 180, 100, 96, missing_ce=20)
         await ctx.tick(7, 0, CE, 100)
         await ctx.tick(7, 0, PE, 601)
@@ -181,7 +180,7 @@ def test_live_arm_restores_daily_limits_and_allows_large_gains(monkeypatch, trad
     ]
     async def run():
         await ctx.strategy.on_start()
-        await ctx.strategy.on_clock(OPEN)
+        await ctx.strategy.on_clock(OPEN + timedelta(minutes=5))
         await ctx.red_signal(6, 200, 190, 100, 95)
         await ctx.tick(7, 0, CE, 200)
         assert bool(ctx.orders) == can_enter
@@ -206,9 +205,12 @@ def test_live_arm_restores_raised_stop_from_entry_order_id(monkeypatch):
     asyncio.run(run())
 
 
-def test_live_arm_replaces_cached_50_point_atm_with_100_point_pair(monkeypatch):
+def test_live_arm_selects_from_0920_open_and_rotates_daily_within_expiry(monkeypatch):
     ctx = make_arm(monkeypatch)
-    ctx.strategy_state["option_arm_week"] = {"expiry": EXPIRY.isoformat(), "atm": 25350}
+    ctx.strategy_state["option_arm_week"] = {"expiry": EXPIRY.isoformat(), "atm": 25500}
+    first_reference = OPEN + timedelta(minutes=5)
+    next_reference = first_reference + timedelta(days=4)
+    history_calls = []
 
     async def chain():
         return [
@@ -218,7 +220,16 @@ def test_live_arm_replaces_cached_50_point_atm_with_100_point_pair(monkeypatch):
         ]
 
     async def history(resolution, *, days):
-        return [Candle(OPEN - timedelta(days=1), 25350, 25350, 25350, 25350)]
+        assert resolution == "1" and days == 0
+        history_calls.append(ctx.now.date())
+        if len(history_calls) == 1:
+            return [Candle(first_reference - timedelta(minutes=1), 26000, 26000, 26000, 26000)]
+        return [
+            Candle(first_reference - timedelta(minutes=1), 26000, 26000, 26000, 26000),
+            Candle(first_reference, 25340, 25340, 25340, 25340),
+            Candle(first_reference + timedelta(minutes=1), 25370, 25370, 25370, 25370),
+            Candle(next_reference, 25360, 25360, 25360, 25360),
+        ]
 
     monkeypatch.setattr(ctx, "option_contracts", chain)
     monkeypatch.setattr(ctx, "history", history)
@@ -226,8 +237,22 @@ def test_live_arm_replaces_cached_50_point_atm_with_100_point_pair(monkeypatch):
     async def run():
         await ctx.strategy.on_start()
         await ctx.strategy.on_clock(OPEN)
+        assert ctx.watched == set() and not history_calls
+        await ctx.strategy.on_clock(first_reference)
+        assert ctx.watched == set()
+        await ctx.strategy.on_clock(first_reference + timedelta(seconds=5))
+        assert ctx.watched == {"25100CE", "25500PE"}
+        assert ctx.strategy_state["option_arm_daily_selection"]["atm"] == 25300
+        ctx.now = first_reference + timedelta(minutes=10)
+        await ctx.strategy.on_start()
+        await ctx.strategy.on_clock(ctx.now)
+        assert ctx.watched == {"25100CE", "25500PE"}
+        assert history_calls == [OPEN.date(), OPEN.date()]
+        ctx.now = next_reference
+        await ctx.strategy.on_clock(next_reference)
         assert ctx.watched == {"25200CE", "25600PE"}
-        assert ctx.strategy_state["option_arm_week"]["atm"] == 25400
+        assert ctx.strategy_state["option_arm_daily_selection"]["expiry"] == EXPIRY.isoformat()
+        assert history_calls == [OPEN.date(), OPEN.date(), next_reference.date()]
 
     asyncio.run(run())
 

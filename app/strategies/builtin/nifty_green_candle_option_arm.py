@@ -1,9 +1,8 @@
 """Live buy-only NIFTY option arm. One worker owns both candidate legs."""
 
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
-from math import isfinite
+from math import floor, isfinite
 from zoneinfo import ZoneInfo
 
 from app.brokers import OrderError
@@ -15,6 +14,7 @@ from app.strategies.base import MARKET_OPEN, Bar, BarBuilder, OptionEntryLimits,
 OPTIONS_ARM_KEY = "nifty-green-candle-option-arm"
 EXECUTION_BROKERS = ("fyers", "arrow")
 IST = ZoneInfo("Asia/Kolkata")
+OPTION_SELECTION_TIME = time(9, 20)
 ENTRY_START, LIVE_EXIT = time(9, 20), time(15, 20)
 MINUTE = timedelta(minutes=1)
 SUBMISSION_WINDOW = timedelta(seconds=5)
@@ -35,9 +35,8 @@ NIFTY_SYMBOLS = ("NSE:NIFTY50-INDEX", "NSE:NIFTY 50")
 Fill = tuple[str, Side, int, float | None]
 
 
-def nearest_listed_atm(spot: float, strikes: Iterable[float]) -> float | None:
-    return min((strike for strike in strikes if strike % STRIKE_STEP == 0),
-               key=lambda strike: (abs(strike - spot), -strike), default=None)
+def round_option_atm(spot: float) -> int:
+    return floor((spot + STRIKE_STEP / 2) / STRIKE_STEP) * STRIKE_STEP
 
 
 def red_body_pct(opening: float, close: float) -> float:
@@ -128,7 +127,7 @@ class NiftyGreenCandleOptionArm(Strategy):
     def rules(cls, params) -> list[dict]:
         return [
             {"kind": "entry_long", "title": "Buy CE or PE", "conditions": [
-                "Use the first session's NIFTY open to select the nearest listed 100-point ATM strike, rounding ties up. Fix the nearest weekly expiry's call 200 points below ATM and put 200 points above ATM.",
+                "Each day, round the opening price of the 09:20 IST NIFTY spot candle to the nearest 100, with ties up. Select the nearest expiry's call 200 points below ATM and put 200 points above ATM. Keep that pair for the session.",
                 "After the first six session minutes, use a completed one-minute red premium candle with a body of at least 4 points, a close strictly between 20 and 1,500, and trades in all twelve 5-second bars.",
                 "Buy on the first observed trade of the next minute's opening 5-second bar if its premium is 75–600 points inclusive. The 09:20–15:20 IST window and six-minute warm-up make 09:22 the earliest entry.",
                 "Hold one position across both legs. If both signal, choose the larger percentage body. A tie goes to CE.",
@@ -149,6 +148,7 @@ class NiftyGreenCandleOptionArm(Strategy):
             self.best_option_quote_age_ms = ARROW_BOOK_AGE_MS
             self.broker_dispatch_target_ms = 1.0
         self.day: date | None = None
+        self.chain: list[OptionContract] = []
         self.contracts: tuple[OptionContract, OptionContract] | None = None
         self.last_selection_attempt: datetime | None = None
         self.charts: dict[str, Chart] = {}
@@ -176,6 +176,7 @@ class NiftyGreenCandleOptionArm(Strategy):
             self.ctx.start_crossover_dispatcher(include_entries=True)
 
     async def _new_day(self, day: date) -> None:
+        self.chain.clear()
         self.contracts = None
         self.last_selection_attempt = None
         self.charts.clear()
@@ -234,7 +235,7 @@ class NiftyGreenCandleOptionArm(Strategy):
                 return False
             self.watched = desired
         open_minute = now.replace(second=0, microsecond=0)
-        capture_from = open_minute if now == open_minute else open_minute + MINUTE
+        capture_from = open_minute if now < open_minute + SUBMISSION_WINDOW else open_minute + MINUTE
         for symbol in desired:
             if symbol not in self.charts:
                 self.charts[symbol] = Chart(capture_from)
@@ -242,59 +243,46 @@ class NiftyGreenCandleOptionArm(Strategy):
         return True
 
     async def _select_contracts(self, now: datetime) -> None:
-        minute = now.replace(second=0, microsecond=0)
-        if self.contracts is not None or self.last_selection_attempt == minute:
+        reference_at = datetime.combine(now.date(), OPTION_SELECTION_TIME, IST)
+        if self.contracts is not None or (self.chain and now < reference_at):
             return
-        self.last_selection_attempt = minute
-        try:
-            chain = await self.ctx.option_contracts()
-        except OrderError as exc:
-            self.ctx.log(f"Waiting for the NIFTY option chain: {exc}")
+        retry = SUBMISSION_WINDOW if reference_at <= now < reference_at + 2 * MINUTE else MINUTE
+        if self.last_selection_attempt is not None and now < self.last_selection_attempt + retry:
             return
-        expiries = sorted({c.expiry for c in chain})
-        upcoming = [expiry for expiry in expiries if expiry >= now.date()]
-        if not upcoming:
-            return
-        expiry = upcoming[0]
-        puts = {c.strike: c for c in chain if c.kind == "PE" and c.expiry == expiry}
-        calls = {c.strike: c for c in chain if c.kind == "CE" and c.expiry == expiry}
-        selection = self.ctx.strategy_state.get("option_arm_week", {})
-        saved_atm = selection.get("atm")
-        if selection.get("expiry") == expiry.isoformat() and saved_atm and saved_atm % STRIKE_STEP == 0:
-            atm = saved_atm
-        else:
-            strikes = puts.keys() & calls.keys()
-            if not strikes:
-                return
-            # Some brokers omit expired contracts. Infer the prior scheduled weekly
-            # expiry from the next listed week when the current expiry is shifted.
-            prior = expiry - timedelta(days=7)
-            if len(upcoming) > 1 and 5 <= (upcoming[1] - expiry).days <= 9:
-                prior = upcoming[1] - timedelta(days=14)
-            if selection.get("expiry"):
-                expiries.append(date.fromisoformat(selection["expiry"]))
-            previous = max((day for day in expiries if 4 <= (expiry - day).days <= 10), default=prior)
+        self.last_selection_attempt = now
+        if not self.chain:
             try:
-                days = (now.date() - previous).days
-                history = await self.ctx.history("1", days=days)
+                chain = await self.ctx.option_contracts()
             except OrderError as exc:
-                self.ctx.log(f"Waiting for the expiry week's NIFTY open: {exc}")
+                self.ctx.log(f"Waiting for the NIFTY option chain: {exc}")
                 return
-            first = next((bar for bar in history
-                          if previous < bar.start.astimezone(IST).date() <= now.date()
-                          and bar.start.astimezone(IST).time() == MARKET_OPEN
-                          and isfinite(bar.open) and bar.open > 0), None)
-            if first is None:
+            expiry = min((contract.expiry for contract in chain if contract.expiry >= now.date()), default=None)
+            self.chain = [contract for contract in chain if contract.expiry == expiry]
+        if not self.chain or now < reference_at:
+            return
+
+        expiry = self.chain[0].expiry
+        selection = self.ctx.strategy_state.get("option_arm_daily_selection", {})
+        spot_open = selection.get("spot_open") if selection.get("day") == now.date().isoformat() else None
+        if spot_open is None:
+            try:
+                history = await self.ctx.history("1", days=0)
+            except OrderError as exc:
+                self.ctx.log(f"Waiting for the 09:20 NIFTY open: {exc}")
                 return
-            atm = nearest_listed_atm(first.open, strikes)
-            if atm is None:
+            spot_open = next((bar.open for bar in history
+                              if bar.start == reference_at and isfinite(bar.open) and bar.open > 0), None)
+            if spot_open is None:
                 return
-        call = calls.get(atm - ITM_STRIKE_OFFSET)
-        put = puts.get(atm + ITM_STRIKE_OFFSET)
+        atm = round_option_atm(spot_open)
+        call = next((c for c in self.chain if c.kind == "CE" and c.strike == atm - ITM_STRIKE_OFFSET), None)
+        put = next((c for c in self.chain if c.kind == "PE" and c.strike == atm + ITM_STRIKE_OFFSET), None)
         if call is None or put is None:
             return
         await self.ctx.save_strategy_state({
-            **self.ctx.strategy_state, "option_arm_week": {"expiry": expiry.isoformat(), "atm": atm},
+            **self.ctx.strategy_state, "option_arm_daily_selection": {
+                "day": now.date().isoformat(), "expiry": expiry.isoformat(), "spot_open": spot_open, "atm": atm,
+            },
         })
         self.contracts = call, put
 

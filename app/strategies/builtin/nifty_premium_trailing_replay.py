@@ -18,19 +18,19 @@ from app.strategies.backtest import BacktestError, Run, SimTrade, completed_minu
 from app.strategies.base import MARKET_OPEN
 from app.strategies.builtin.nifty_green_candle_option_arm import (
     DAILY_LOSS, DAILY_TRADE_LIMIT, ENTRY_START, INITIAL_STOP, IST, ITM_STRIKE_OFFSET, LIVE_EXIT,
-    MAX_HOLD, MAX_PREMIUM, MIN_PREMIUM, MIN_RED_BODY, MINUTE, STOP_REASON, STRIKE_STEP, SUBMISSION_WINDOW,
-    TRAIL_ACTIVATION, TRAIL_DISTANCE, WARMUP, nearest_listed_atm, red_body_pct,
+    MAX_HOLD, MAX_PREMIUM, MIN_PREMIUM, MIN_RED_BODY, MINUTE, OPTION_SELECTION_TIME, STOP_REASON, SUBMISSION_WINDOW,
+    TRAIL_ACTIVATION, TRAIL_DISTANCE, WARMUP, red_body_pct, round_option_atm,
 )
 from app.strategies.deployment import Deployment
 
 SESSION_CLOSE = time(15, 30)
 BAR = SUBMISSION_WINDOW
 WORKSPACE = Path(__file__).resolve().parents[4]
-DEFAULT_ARCHIVE = WORKSPACE / "outputs/nifty_option_buy1000/5s_100"
+DEFAULT_ARCHIVE = WORKSPACE / "outputs/nifty_option_buy1000/5s_0920"
 DEFAULT_SPOT_ARCHIVE = WORKSPACE / "data/nifty50_spot_1s_2026_breeze"
 PRIVATE_ARCHIVE = WORKSPACE / "autotrade_replay_data"
 
-OPTION_NOTE = "Replay the live red-candle premium trailing rules on traded 5-second CE and PE bars, rolling to the nearest weekly expiry."
+OPTION_NOTE = "Replay the live red-candle premium trailing rules on traded five-second CE and PE bars. The 09:20 IST NIFTY spot open selects the pair each day."
 SPOT_NOTE = ("Buy NIFTY spot after a red one-minute candle of at least 4 index points. "
              "The 10-point initial stop trails 10 points behind the high after +40, using completed five-second bars.")
 
@@ -47,21 +47,16 @@ def _archive_directory(setting: str, local: Path, subdirectory: str) -> Path:
 
 
 @dataclass(frozen=True)
-class WeeklyPair:
+class OptionPair:
     call: OptionContract
     put: OptionContract
     atm: float
-    start: date
-
-    @property
-    def expiry(self) -> date:
-        return self.call.expiry
 
 
 @dataclass
 class Session:
     day: date
-    pair: WeeklyPair
+    pair: OptionPair
     calls: dict[datetime, Candle]
     puts: dict[datetime, Candle]
     spot: dict[datetime, float] | None = None
@@ -86,44 +81,39 @@ def _session_bars(rows: list[Candle], start: date, end: date) -> dict[date, dict
     return dates
 
 
-def _make_sessions(pair: WeeklyPair, call_rows: list[Candle], put_rows: list[Candle],
-                   start: date, end: date) -> list[Session]:
-    start, end = max(start, pair.start), min(end, pair.expiry)
-    calls = _session_bars(call_rows, start, end)
-    puts = _session_bars(put_rows, start, end)
-    return [
-        Session(day, pair, calls[day], puts[day])
-        for day in sorted(calls.keys() & puts.keys())
-        if any(map(_traded, calls[day].values())) and any(map(_traded, puts[day].values()))
-    ]
+def _make_session(day: date, pair: OptionPair, call_rows: list[Candle], put_rows: list[Candle]) -> Session | None:
+    calls = _session_bars(call_rows, day, day).get(day, {})
+    puts = _session_bars(put_rows, day, day).get(day, {})
+    if any(map(_traded, calls.values())) and any(map(_traded, puts.values())):
+        return Session(day, pair, calls, puts)
+    return None
 
 
 def _archive_sessions(start: date, end: date, expiry: date | None) -> list[Session]:
     directory = _archive_directory("AUTOTRADE_NIFTY_PREMIUM_ARCHIVE", DEFAULT_ARCHIVE, "options_100")
-    manifest = directory / "weekly_contracts.csv"
+    manifest = directory / "daily_contracts.csv"
     if not manifest.is_file():
         return []
     sessions = []
     with manifest.open(newline="") as source:
         for row in csv.DictReader(source):
-            first, last = date.fromisoformat(row["start"]), date.fromisoformat(row["expiry"])
-            if first > end or last < start or (expiry is not None and last != expiry):
+            day, last = date.fromisoformat(row["date"]), date.fromisoformat(row["expiry"])
+            if not start <= day <= min(end, last) or (expiry is not None and last != expiry):
                 continue
-            atm, lot = int(row["atm"]), int(row["lot"])
-            if atm % STRIKE_STEP:
-                continue
+            atm, lot = round_option_atm(float(row["spot_open_0920"])), int(row["lot"])
             call = OptionContract(row["ce_symbol"], "CE", atm - ITM_STRIKE_OFFSET, last, lot)
             put = OptionContract(row["pe_symbol"], "PE", atm + ITM_STRIKE_OFFSET, last, lot)
             candles = []
             for kind in ("CE", "PE"):
-                path = directory / f"{last.isoformat()}_200_{kind}.csv"
+                path = directory / f"{day.isoformat()}_{kind}.csv"
                 with path.open(newline="") as bars:
                     candles.append([
                         Candle(datetime.fromtimestamp(int(bar["timestamp"]), IST), float(bar["open"]),
                                float(bar["high"]), float(bar["low"]), float(bar["close"]), float(bar["volume"]))
                         for bar in csv.DictReader(bars)
                     ])
-            sessions.extend(_make_sessions(WeeklyPair(call, put, atm, first), *candles, start, end))
+            if session := _make_session(day, OptionPair(call, put, atm), *candles):
+                sessions.append(session)
     return sessions
 
 
@@ -138,33 +128,32 @@ async def _broker_sessions(broker: Broker, symbol: str, start: date, end: date, 
             windows.append((first, last))
     if not windows:
         return []
-    history, _ = await fetch_minutes(broker, symbol, min(windows[0][0], start), end)
-    spot = completed_minutes(history, min(windows[0][0], start), end)
-    opens = {bar.start.astimezone(IST).date(): bar.open
-             for bar in spot if bar.start.astimezone(IST).time() == MARKET_OPEN}
+    history, _ = await fetch_minutes(broker, symbol, start, end)
+    daily_spot: dict[date, dict[datetime, float]] = {}
+    for bar in completed_minutes(history, start, end):
+        at = bar.start.astimezone(IST)
+        daily_spot.setdefault(at.date(), {})[at] = bar.open
     sessions = []
     for first, last in windows:
-        days = sorted(day for day in opens if first <= day <= last)
-        if not days or not any(start <= day <= end and day not in covered for day in days):
-            continue
         calls = {c.strike: c for c in chain if c.kind == "CE" and c.expiry == last}
         puts = {c.strike: c for c in chain if c.kind == "PE" and c.expiry == last}
-        atm = nearest_listed_atm(opens[days[0]], calls.keys() & puts.keys())
-        if atm is None:
-            continue
-        call, put = calls.get(atm - ITM_STRIKE_OFFSET), puts.get(atm + ITM_STRIKE_OFFSET)
-        if call is None or put is None:
-            continue
-        begin, finish = max(first, start), min(last, end)
-        ce, pe = await asyncio.gather(*(
-            broker.get_backtest_execution_history(contract.symbol, begin, finish)
-            for contract in (call, put)
-        ))
-        for session in _make_sessions(WeeklyPair(call, put, atm, days[0]), ce, pe, start, end):
-            if session.day in covered:
+        for day, spot in daily_spot.items():
+            if day in covered or not first <= day <= last:
                 continue
-            session.spot = {bar.start: bar.open for bar in spot if bar.start.astimezone(IST).date() == session.day}
-            sessions.append(session)
+            opening = spot.get(datetime.combine(day, OPTION_SELECTION_TIME, IST))
+            if opening is None or not isfinite(opening) or opening <= 0:
+                continue
+            atm = round_option_atm(opening)
+            call, put = calls.get(atm - ITM_STRIKE_OFFSET), puts.get(atm + ITM_STRIKE_OFFSET)
+            if call is None or put is None:
+                continue
+            ce, pe = await asyncio.gather(*(
+                broker.get_backtest_execution_history(contract.symbol, day, day)
+                for contract in (call, put)
+            ))
+            if session := _make_session(day, OptionPair(call, put, atm), ce, pe):
+                session.spot = spot
+                sessions.append(session)
     return sessions
 
 
@@ -353,7 +342,7 @@ async def replay_weekly_options(broker: Broker, dep: Deployment, symbol: str, ti
     try:
         archive = await asyncio.to_thread(_archive_sessions, start, end, expiry)
     except (OSError, ValueError, KeyError) as exc:
-        raise BacktestError(f"Could not read the weekly NIFTY premium archive: {exc}") from exc
+        raise BacktestError(f"Could not read the 09:20 NIFTY option archive: {exc}") from exc
     try:
         extra = (await _broker_sessions(broker, symbol, start, end, expiry, {s.day for s in archive})
                  if getattr(broker, "name", None) != "paper" else [])
@@ -369,7 +358,7 @@ async def replay_weekly_options(broker: Broker, dep: Deployment, symbol: str, ti
     assumptions = (
         f"Paired 5-second data for {len(sessions)} sessions from {first} to {last} inclusive ({len(archive)} archive, {len(extra)} broker)",
         "Coverage can be partial. Sessions without both contracts are excluded",
-        "Fix the 200-point ITM pair from the nearest listed 100-point ATM at each expiry week's first spot open. Ties round up. Use red one-minute premium candles with all twelve traded bars and enter at the next observed opening bar",
+        "Each day, round the 09:20 IST NIFTY spot candle open to the nearest 100, with ties up. Fix the nearest expiry's 200-point ITM pair for the session. Use red one-minute premium candles with all twelve traded bars and enter at the next observed opening bar",
         "One position across CE and PE. The larger percentage body wins, with CE first on ties",
         "10-point initial stop, then trail 10 points below the peak after +40 using completed 5-second bars. Stop gaps fill at the open; other stop touches fill at the active stop",
         "Exit after 30 minutes or at 15:20 IST. If the scheduled bar is untraded, use the next traded open or the last traded close as a proxy",
