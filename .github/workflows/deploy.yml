@@ -114,8 +114,8 @@ jobs:
               tar --no-same-owner -xzf "$NEXT_DIR/.nifty-replay.tar.gz" -C "$replay_stage"
               test -s "$replay_stage/options/weekly_contracts.csv"
               test -s "$replay_stage/spot/NIFTY-2026-12-5s.csv"
-              mkdir -p "$replay_dir/options" "$replay_dir/spot"
-              cp "$replay_stage"/options/*.csv "$replay_dir/options/"
+              mkdir -p "$replay_dir/options_100" "$replay_dir/spot"
+              cp "$replay_stage"/options/*.csv "$replay_dir/options_100/"
               cp "$replay_stage"/spot/*.csv "$replay_dir/spot/"
               rm "$NEXT_DIR/.nifty-replay.tar.gz"
             )

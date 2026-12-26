@@ -206,6 +206,32 @@ def test_live_arm_restores_raised_stop_from_entry_order_id(monkeypatch):
     asyncio.run(run())
 
 
+def test_live_arm_replaces_cached_50_point_atm_with_100_point_pair(monkeypatch):
+    ctx = make_arm(monkeypatch)
+    ctx.strategy_state["option_arm_week"] = {"expiry": EXPIRY.isoformat(), "atm": 25350}
+
+    async def chain():
+        return [
+            OptionContract(f"{strike}{kind}", kind, strike, EXPIRY, 65)
+            for strike in (25100, 25150, 25200, 25300, 25350, 25400, 25500, 25550, 25600)
+            for kind in ("CE", "PE")
+        ]
+
+    async def history(resolution, *, days):
+        return [Candle(OPEN - timedelta(days=1), 25350, 25350, 25350, 25350)]
+
+    monkeypatch.setattr(ctx, "option_contracts", chain)
+    monkeypatch.setattr(ctx, "history", history)
+
+    async def run():
+        await ctx.strategy.on_start()
+        await ctx.strategy.on_clock(OPEN)
+        assert ctx.watched == {"25200CE", "25600PE"}
+        assert ctx.strategy_state["option_arm_week"]["atm"] == 25400
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("broker_name,credentials", [
     ("fyers", {"client_id": "test-client", "secret_key": "test-secret"}),
     ("arrow", {"app_id": "test-client", "app_secret": "test-secret", "checksum_id": "test-checksum", "arrow_user_id": "test-user"}),

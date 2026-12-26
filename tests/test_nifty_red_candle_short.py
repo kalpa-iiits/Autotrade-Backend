@@ -82,6 +82,7 @@ def test_options_tester_uses_weekly_archive_and_completed_bar_trailing(deploy, m
     monkeypatch.setenv("AUTOTRADE_NIFTY_PREMIUM_ARCHIVE", str(tmp_path))
     (tmp_path / "weekly_contracts.csv").write_text(
         "start,expiry,atm,lot,ce_symbol,pe_symbol\n"
+        "2026-12-17,2026-12-24,25050,65,OFF-GRID-CALL,OFF-GRID-PUT\n"
         "2026-12-24,2026-12-29,25000,65,CALL,PUT\n"
     )
     for kind, opening, closing in (("CE", 200, 190), ("PE", 100, 95)):

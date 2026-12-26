@@ -18,15 +18,15 @@ from app.strategies.backtest import BacktestError, Run, SimTrade, completed_minu
 from app.strategies.base import MARKET_OPEN
 from app.strategies.builtin.nifty_green_candle_option_arm import (
     DAILY_LOSS, DAILY_TRADE_LIMIT, ENTRY_START, INITIAL_STOP, IST, ITM_STRIKE_OFFSET, LIVE_EXIT,
-    MAX_HOLD, MAX_PREMIUM, MIN_PREMIUM, MIN_RED_BODY, MINUTE, STOP_REASON, SUBMISSION_WINDOW,
-    TRAIL_ACTIVATION, TRAIL_DISTANCE, WARMUP, red_body_pct,
+    MAX_HOLD, MAX_PREMIUM, MIN_PREMIUM, MIN_RED_BODY, MINUTE, STOP_REASON, STRIKE_STEP, SUBMISSION_WINDOW,
+    TRAIL_ACTIVATION, TRAIL_DISTANCE, WARMUP, nearest_listed_atm, red_body_pct,
 )
 from app.strategies.deployment import Deployment
 
 SESSION_CLOSE = time(15, 30)
 BAR = SUBMISSION_WINDOW
 WORKSPACE = Path(__file__).resolve().parents[4]
-DEFAULT_ARCHIVE = WORKSPACE / "outputs/nifty_option_buy1000/5s"
+DEFAULT_ARCHIVE = WORKSPACE / "outputs/nifty_option_buy1000/5s_100"
 DEFAULT_SPOT_ARCHIVE = WORKSPACE / "data/nifty50_spot_1s_2026_breeze"
 PRIVATE_ARCHIVE = WORKSPACE / "autotrade_replay_data"
 
@@ -99,7 +99,7 @@ def _make_sessions(pair: WeeklyPair, call_rows: list[Candle], put_rows: list[Can
 
 
 def _archive_sessions(start: date, end: date, expiry: date | None) -> list[Session]:
-    directory = _archive_directory("AUTOTRADE_NIFTY_PREMIUM_ARCHIVE", DEFAULT_ARCHIVE, "options")
+    directory = _archive_directory("AUTOTRADE_NIFTY_PREMIUM_ARCHIVE", DEFAULT_ARCHIVE, "options_100")
     manifest = directory / "weekly_contracts.csv"
     if not manifest.is_file():
         return []
@@ -110,6 +110,8 @@ def _archive_sessions(start: date, end: date, expiry: date | None) -> list[Sessi
             if first > end or last < start or (expiry is not None and last != expiry):
                 continue
             atm, lot = int(row["atm"]), int(row["lot"])
+            if atm % STRIKE_STEP:
+                continue
             call = OptionContract(row["ce_symbol"], "CE", atm - ITM_STRIKE_OFFSET, last, lot)
             put = OptionContract(row["pe_symbol"], "PE", atm + ITM_STRIKE_OFFSET, last, lot)
             candles = []
@@ -147,11 +149,9 @@ async def _broker_sessions(broker: Broker, symbol: str, start: date, end: date, 
             continue
         calls = {c.strike: c for c in chain if c.kind == "CE" and c.expiry == last}
         puts = {c.strike: c for c in chain if c.kind == "PE" and c.expiry == last}
-        strikes = calls.keys() & puts.keys()
-        if not strikes:
+        atm = nearest_listed_atm(opens[days[0]], calls.keys() & puts.keys())
+        if atm is None:
             continue
-        spot_open = opens[days[0]]
-        atm = min(strikes, key=lambda strike: (abs(strike - spot_open), -strike))
         call, put = calls.get(atm - ITM_STRIKE_OFFSET), puts.get(atm + ITM_STRIKE_OFFSET)
         if call is None or put is None:
             continue
@@ -369,7 +369,7 @@ async def replay_weekly_options(broker: Broker, dep: Deployment, symbol: str, ti
     assumptions = (
         f"Paired 5-second data for {len(sessions)} sessions from {first} to {last} inclusive ({len(archive)} archive, {len(extra)} broker)",
         "Coverage can be partial. Sessions without both contracts are excluded",
-        "Fix 200-point ITM strikes at each expiry week's first spot open. Use red one-minute premium candles with all twelve traded bars and enter at the next observed opening bar",
+        "Fix the 200-point ITM pair from the nearest listed 100-point ATM at each expiry week's first spot open. Ties round up. Use red one-minute premium candles with all twelve traded bars and enter at the next observed opening bar",
         "One position across CE and PE. The larger percentage body wins, with CE first on ties",
         "10-point initial stop, then trail 10 points below the peak after +40 using completed 5-second bars. Stop gaps fill at the open; other stop touches fill at the active stop",
         "Exit after 30 minutes or at 15:20 IST. If the scheduled bar is untraded, use the next traded open or the last traded close as a proxy",

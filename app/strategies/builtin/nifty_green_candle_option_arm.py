@@ -1,5 +1,6 @@
 """Live buy-only NIFTY option arm. One worker owns both candidate legs."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from math import isfinite
@@ -19,6 +20,7 @@ MINUTE = timedelta(minutes=1)
 SUBMISSION_WINDOW = timedelta(seconds=5)
 MAX_HOLD = timedelta(minutes=30)
 ITM_STRIKE_OFFSET = 200
+STRIKE_STEP = 100
 MIN_PREMIUM, MAX_PREMIUM = 75, 600
 MIN_RED_BODY = 4
 WARMUP = 6 * MINUTE
@@ -31,6 +33,11 @@ MAX_UNITS = 1800
 NIFTY_SYMBOLS = ("NSE:NIFTY50-INDEX", "NSE:NIFTY 50")
 
 Fill = tuple[str, Side, int, float | None]
+
+
+def nearest_listed_atm(spot: float, strikes: Iterable[float]) -> float | None:
+    return min((strike for strike in strikes if strike % STRIKE_STEP == 0),
+               key=lambda strike: (abs(strike - spot), -strike), default=None)
 
 
 def red_body_pct(opening: float, close: float) -> float:
@@ -121,7 +128,7 @@ class NiftyGreenCandleOptionArm(Strategy):
     def rules(cls, params) -> list[dict]:
         return [
             {"kind": "entry_long", "title": "Buy CE or PE", "conditions": [
-                "Fix the nearest weekly expiry's call 200 points below ATM and put 200 points above ATM using the first session's NIFTY open.",
+                "Use the first session's NIFTY open to select the nearest listed 100-point ATM strike, rounding ties up. Fix the nearest weekly expiry's call 200 points below ATM and put 200 points above ATM.",
                 "After the first six session minutes, use a completed one-minute red premium candle with a body of at least 4 points, a close strictly between 20 and 1,500, and trades in all twelve 5-second bars.",
                 "Buy on the first observed trade of the next minute's opening 5-second bar if its premium is 75–600 points inclusive. The 09:20–15:20 IST window and six-minute warm-up make 09:22 the earliest entry.",
                 "Hold one position across both legs. If both signal, choose the larger percentage body. A tie goes to CE.",
@@ -252,8 +259,9 @@ class NiftyGreenCandleOptionArm(Strategy):
         puts = {c.strike: c for c in chain if c.kind == "PE" and c.expiry == expiry}
         calls = {c.strike: c for c in chain if c.kind == "CE" and c.expiry == expiry}
         selection = self.ctx.strategy_state.get("option_arm_week", {})
-        if selection.get("expiry") == expiry.isoformat():
-            atm = selection["atm"]
+        saved_atm = selection.get("atm")
+        if selection.get("expiry") == expiry.isoformat() and saved_atm and saved_atm % STRIKE_STEP == 0:
+            atm = saved_atm
         else:
             strikes = puts.keys() & calls.keys()
             if not strikes:
@@ -278,7 +286,9 @@ class NiftyGreenCandleOptionArm(Strategy):
                           and isfinite(bar.open) and bar.open > 0), None)
             if first is None:
                 return
-            atm = min(strikes, key=lambda strike: (abs(strike - first.open), -strike))
+            atm = nearest_listed_atm(first.open, strikes)
+            if atm is None:
+                return
         call = calls.get(atm - ITM_STRIKE_OFFSET)
         put = puts.get(atm + ITM_STRIKE_OFFSET)
         if call is None or put is None:
