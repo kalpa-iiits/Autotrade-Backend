@@ -1,11 +1,14 @@
 """Historical chart replay for the NIFTY 09:22 Crossover Arm."""
 
 import asyncio
+import csv
+from bisect import bisect_left
 from collections import defaultdict
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from itertools import groupby
 from math import isfinite
+from pathlib import Path
 
 from app.brokers import OrderError
 from app.brokers.base import Broker, Candle, OptionContract
@@ -13,14 +16,18 @@ from app.strategies.backtest import (
     IST, BacktestError, History, Run, Simulation, _ticks, completed_minutes, fetch_execution_candles, fetch_minutes,
 )
 from app.strategies.backtest_execution import adverse_price
-from app.strategies.base import Strategy
+from app.strategies.base import MARKET_OPEN, Strategy
 from app.strategies.builtin.nifty_opening_ema_auto import (
     BREAKOUT_ENTRY_CUTOFF, BREAKOUT_ENTRY_REASON, BREAKOUT_FROM, BREAKOUT_REFERENCE,
     BREAKOUT_STOP_POINTS, BREAKOUT_STOP_REASON, BREAKOUT_TARGET_POINTS, BREAKOUT_TARGET_REASON,
 )
+from app.strategies.builtin.nifty_premium_trailing_replay import WORKSPACE, _archive_directory
 from app.strategies.deployment import Deployment
 from app.strategies.opening_ema_basket import ARM_AT, EXIT_AT
-from app.strategies.opening_option_pairs import NIFTY_SPOT, select_pair
+from app.strategies.opening_option_pairs import NIFTY_SPOT, STRIKE_OFFSET, round_atm_strike, select_pair
+
+DEFAULT_ARCHIVE = WORKSPACE / "outputs/nifty_option_buy1000/5s_0920"
+MAX_EXPIRY_DISTANCE = timedelta(days=6)
 
 REPLAY_ASSUMPTIONS = (
     f"Entry breaks the 09:22 high. The stop is {BREAKOUT_STOP_POINTS} points below that high, "
@@ -55,6 +62,8 @@ class NiftyCrossoverArmReplay(Strategy):
     default_timeframe = "1m"
     backtest_symbol = NIFTY_SPOT
     backtest_note = "Spot applies the Crossover Arm rules to NIFTY 50 as a single long-only chart."
+    backtest_option_note = ("The Crossover Arm picks the nearest expiry and its own CE and PE each day "
+                            "using the 09:20 NIFTY open. Each leg replays its own premium candles.")
 
     @classmethod
     def backtest_assumptions(cls, params: Strategy.Params) -> tuple[str, ...]:
@@ -147,67 +156,187 @@ class NiftyCrossoverArmReplay(Strategy):
             self._close(*self._last_quote, "Last available quote")
 
     @staticmethod
+    async def replay_backtest_weekly_options(
+        broker: Broker, dep: Deployment, symbol: str, timeframe: str, start: date, end: date,
+        capital: float, size_pct: float, expiry: date | None, lots: int,
+    ) -> Run:
+        return await _replay_options(broker, dep, symbol, timeframe, start, end, capital, size_pct, expiry, lots)
+
+    @staticmethod
     async def replay_backtest_option_pair(
         broker: Broker, dep: Deployment, symbol: str, timeframe: str, history: History, start: date, end: date,
         capital: float, size_pct: float, expiry: date, lots: int,
     ) -> Run:
-        chain = [c for c in await broker.get_option_contracts(symbol) if c.expiry == expiry and c.lot > 0]
-        if not chain:
-            raise BacktestError(f"The broker does not list {symbol} options expiring on {expiry}")
-        spot = _unique_candles(completed_minutes(history.minutes, start, end))
-        scheduled: dict[OptionContract, set[date]] = defaultdict(set)
-        unlisted_days = 0
-        for candle in spot:
-            stamp = candle.start.astimezone(IST)
-            if stamp.time() != ARM_AT:
-                continue
-            try:
-                pair = select_pair(chain, candle.open, stamp.date())
-            except OrderError:
-                unlisted_days += 1
-                continue
-            for contract in pair.values():
-                scheduled[contract].add(stamp.date())
-        if not scheduled:
-            raise BacktestError("No eligible CE and PE at the 09:20 NIFTY open for this expiry and date range")
+        return await _replay_options(
+            broker, dep, symbol, timeframe, start, end, capital, size_pct, expiry, lots, history.minutes,
+        )
 
-        trades, chart_candles = [], []
-        blocked = skipped = 0
-        for contract, days in scheduled.items():
+
+def _archived_seconds(path: Path, day: date) -> list[Candle]:
+    if not path.is_file():
+        return []
+    with path.open(newline="") as source:
+        rows = [
+            Candle(datetime.fromtimestamp(int(row["timestamp"]), IST), float(row["open"]),
+                   float(row["high"]), float(row["low"]), float(row["close"]), float(row["volume"]))
+            for row in csv.DictReader(source)
+        ]
+    return _unique_candles([
+        c for c in rows
+        if c.start.date() == day and c.start.time() >= MARKET_OPEN
+        and c.start.second % 5 == 0 and c.volume > 0
+    ])
+
+
+def _archive_options(start: date, end: date, expiry: date | None) -> tuple[dict[OptionContract, list[Candle]], set[date]]:
+    directory = _archive_directory("AUTOTRADE_NIFTY_CROSSOVER_ARCHIVE", DEFAULT_ARCHIVE, "options_100")
+    manifest = directory / "daily_contracts.csv"
+    if not manifest.is_file():
+        return {}, set()
+    contracts: dict[OptionContract, list[Candle]] = defaultdict(list)
+    covered = set()
+    with manifest.open(newline="") as source:
+        for row in csv.DictReader(source):
+            day, last = date.fromisoformat(row["date"]), date.fromisoformat(row["expiry"])
+            if not start <= day <= min(end, last) or (expiry is not None and expiry != last) or day in covered:
+                continue
+            spot, lot = float(row["spot_open_0920"]), int(row["lot"])
+            if not isfinite(spot) or spot <= 0 or lot <= 0:
+                continue
+            atm = round_atm_strike(spot)
+            call = OptionContract(row["ce_symbol"], "CE", atm - STRIKE_OFFSET, last, lot)
+            put = OptionContract(row["pe_symbol"], "PE", atm + STRIKE_OFFSET, last, lot)
+            if not all(contract.symbol.endswith(f"{contract.strike}{contract.kind}") for contract in (call, put)):
+                continue
+            calls, puts = (_archived_seconds(directory / f"{day}_{contract.kind}.csv", day)
+                           for contract in (call, put))
+            if calls and puts:
+                contracts[call].extend(calls)
+                contracts[put].extend(puts)
+                covered.add(day)
+    return contracts, covered
+
+
+def _option_minutes(seconds: list[Candle]) -> list[Candle]:
+    def minute(candle: Candle) -> datetime:
+        return candle.start.replace(second=0, microsecond=0)
+
+    minutes = []
+    for at, group in groupby(sorted(seconds, key=lambda c: c.start), key=minute):
+        bars = list(group)
+        minutes.append(Candle(at, bars[0].open, max(c.high for c in bars), min(c.low for c in bars),
+                              bars[-1].close, sum(c.volume for c in bars)))
+    return minutes
+
+
+async def _broker_schedule(
+    broker: Broker, symbol: str, start: date, end: date, expiry: date | None, covered: set[date],
+    spot: list[Candle] | None,
+) -> tuple[dict[OptionContract, set[date]], int]:
+    by_expiry: dict[date, list[OptionContract]] = defaultdict(list)
+    for contract in await broker.get_option_contracts(symbol):
+        if contract.lot > 0 and start <= contract.expiry and (expiry is None or contract.expiry == expiry):
+            by_expiry[contract.expiry].append(contract)
+    if not by_expiry or (expiry is None and min(by_expiry) > end + MAX_EXPIRY_DISTANCE):
+        return {}, 0
+    expiries = sorted(by_expiry)
+    if spot is None:
+        spot, _ = await fetch_minutes(broker, symbol, start, end)
+    scheduled: dict[OptionContract, set[date]] = defaultdict(set)
+    unlisted = 0
+    for candle in _unique_candles(completed_minutes(spot, start, end)):
+        stamp = candle.start.astimezone(IST)
+        day = stamp.date()
+        if stamp.time() != ARM_AT or day in covered:
+            continue
+        index = bisect_left(expiries, day)
+        # A current listing cannot stand in for an expired contract missing from history.
+        if index == len(expiries) or (expiry is None and expiries[index] - day > MAX_EXPIRY_DISTANCE):
+            unlisted += 1
+            continue
+        try:
+            pair = select_pair(by_expiry[expiries[index]], candle.open, day)
+        except OrderError:
+            unlisted += 1
+            continue
+        for contract in pair.values():
+            scheduled[contract].add(day)
+    return scheduled, unlisted
+
+
+async def _replay_options(
+    broker: Broker, dep: Deployment, symbol: str, timeframe: str, start: date, end: date,
+    capital: float, size_pct: float, expiry: date | None, lots: int, spot: list[Candle] | None = None,
+) -> Run:
+    try:
+        archive, covered = await asyncio.to_thread(_archive_options, start, end, expiry)
+    except (OSError, ValueError, KeyError) as exc:
+        raise BacktestError(f"Could not read archived Crossover Arm option data: {exc}") from exc
+    scheduled, unlisted = {}, 0
+    if getattr(broker, "name", None) != "paper":
+        try:
+            scheduled, unlisted = await _broker_schedule(broker, symbol, start, end, expiry, covered, spot)
+        except OrderError:
+            if not archive:
+                raise
+    if not archive and not scheduled:
+        raise BacktestError("No historical weekly NIFTY option pairs are available for this range. "
+                            "Choose archived dates or use a broker with historical option contracts.")
+
+    trades, chart_candles = [], []
+    blocked = skipped = 0
+    for contract in dict.fromkeys((*archive, *scheduled)):
+        archived = archive.get(contract, [])
+        candles, seconds = _option_minutes(archived), tuple(archived)
+        references = {c.start.date() for c in candles if c.start.time() == BREAKOUT_REFERENCE}
+        skipped += len({c.start.date() for c in candles} - references)
+        candles = [c for c in candles if c.start.date() in references]
+        days = scheduled.get(contract)
+        tick_size = None
+        if days:
             first, last = min(days), max(days)
-            candles, _ = await fetch_minutes(broker, contract.symbol, first, last)
-            candles = _unique_candles(completed_minutes(candles, first, last))
-            references = {c.start.astimezone(IST).date() for c in candles
+            try:
+                rows, _ = await fetch_minutes(broker, contract.symbol, first, last)
+            except OrderError:
+                rows = []
+            rows = _unique_candles(completed_minutes(rows, first, last))
+            references = {c.start.astimezone(IST).date() for c in rows
                           if c.start.astimezone(IST).time() == BREAKOUT_REFERENCE}
             ready = days & references
             skipped += len(days - ready)
-            candles = [c for c in candles if c.start.astimezone(IST).date() in ready]
-            if not candles:
-                continue
-            seconds = await fetch_execution_candles(broker, contract.symbol, first, last)
-            sim = Simulation(
-                dep, contract.symbol, timeframe, daily=[], capital=capital,
-                tick_size=await broker.get_tick_size(contract.symbol), fixed_quantity=lots * contract.lot,
-            )
-            await asyncio.to_thread(_run_contract, sim, candles, seconds)
-            trades.extend(replace(trade, option=contract) for trade in sim.trades)
-            chart_candles.extend(c.start for c in candles)
-            blocked += sim.blocked
-        if not chart_candles:
-            raise BacktestError("No option charts with a 09:22 candle for this expiry and date range")
-        return Run(
-            dep.key, symbol, timeframe, capital, size_pct, start, end, len(chart_candles),
-            min(chart_candles), max(chart_candles), blocked,
-            sorted(trades, key=lambda trade: trade.exit_at), [],
-            assumptions=(
-                "Each day selects the CE and PE 200 points ITM on the chosen expiry using the 09:20 NIFTY open",
-                "Each contract trades independently on its own premium candles, with lots applied per leg",
-                f"Skipped {unlisted_days} sessions without both eligible strikes",
-                f"Skipped {skipped} contract sessions with missing or unusable 09:22 candles",
-                *REPLAY_ASSUMPTIONS,
-            ),
-            option_expiry=expiry, option_lots=lots,
+            if ready:
+                candles.extend(c for c in rows if c.start.astimezone(IST).date() in ready)
+                detail = await fetch_execution_candles(broker, contract.symbol, first, last)
+                seconds += tuple(c for c in detail if c.start.astimezone(IST).date() in ready)
+                tick_size = await broker.get_tick_size(contract.symbol)
+        if not candles:
+            continue
+        candles.sort(key=lambda c: c.start)
+        sim = Simulation(
+            dep, contract.symbol, timeframe, daily=[], capital=capital,
+            tick_size=tick_size, fixed_quantity=lots * contract.lot,
         )
+        await asyncio.to_thread(_run_contract, sim, candles, seconds)
+        trades.extend(replace(trade, option=contract) for trade in sim.trades)
+        chart_candles.extend(c.start for c in candles)
+        blocked += sim.blocked
+    if not chart_candles:
+        raise BacktestError("No option charts with a usable 09:22 candle are available in this date range")
+    return Run(
+        dep.key, symbol, timeframe, capital, size_pct, start, end, len(chart_candles),
+        min(chart_candles), max(chart_candles), blocked,
+        sorted(trades, key=lambda trade: trade.exit_at), [],
+        assumptions=(
+            "Each day selects the CE and PE 200 points ITM using the 09:20 NIFTY open and the "
+            + ("nearest expiry" if expiry is None else f"requested {expiry} expiry"),
+            "Each contract trades independently on its own premium candles, with lots applied per leg",
+            f"{len(covered)} archived sessions. Coverage can be partial. "
+            f"Skipped {unlisted} broker sessions without both eligible strikes and "
+            f"{skipped} contract sessions without usable 09:22 candles",
+            *REPLAY_ASSUMPTIONS,
+        ),
+        option_expiry=expiry, option_lots=lots,
+    )
 
 
 def _run_contract(sim: Simulation, candles: list[Candle], seconds: tuple[Candle, ...]) -> None:

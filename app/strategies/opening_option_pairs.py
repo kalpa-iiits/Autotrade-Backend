@@ -66,6 +66,10 @@ def opening_quantity_settings(row: StrategyInstance, units: int | None, live_lot
             "fixed_quantity": units, "capital_per_trade": None}
 
 
+def round_atm_strike(spot: float) -> int:
+    return STRIKE_STEP * floor((spot + STRIKE_STEP / 2) / STRIKE_STEP)
+
+
 def select_pair(chain: list[OptionContract], spot: float, day: date, *,
                 legacy: bool = False) -> dict[str, OptionContract]:
     expiry = min((c.expiry for c in chain if c.expiry >= day), default=None)
@@ -76,7 +80,7 @@ def select_pair(chain: list[OptionContract], spot: float, day: date, *,
         put = min((c for c in eligible if c.kind == "PE" and c.strike - spot > STRIKE_STEP),
                   key=lambda c: (c.strike, c.symbol), default=None)
     else:
-        atm = STRIKE_STEP * floor((spot + STRIKE_STEP / 2) / STRIKE_STEP)
+        atm = round_atm_strike(spot)
         call = min((c for c in eligible if c.kind == "CE" and c.strike == atm - STRIKE_OFFSET),
                    key=lambda c: c.symbol, default=None)
         put = min((c for c in eligible if c.kind == "PE" and c.strike == atm + STRIKE_OFFSET),
