@@ -366,8 +366,8 @@ def test_crossover_arm_tester_replays_spot_or_the_two_option_charts(deploy, monk
     assert spot_report["fixed_quantity"] == 65
     trade, = spot_report["trades"]
     assert trade["direction"] == "LONG" and trade["quantity"] == 65 and trade["entry_price"] > 25_010
-    assert trade["exit_reason"] == "120-point breakout target"
-    assert trade["pnl"] == 120 * 65
+    assert trade["exit_reason"] == "80-point breakout target"
+    assert trade["pnl"] == 80 * 65
 
     options_query = {**query, "option_expiry": expiry, "option_lots": 2}
     response = client.get(url, params=options_query, headers=AUTH)
@@ -377,7 +377,7 @@ def test_crossover_arm_tester_replays_spot_or_the_two_option_charts(deploy, monk
     assert not report["buy_hold"]
     expected = [(call, "LONG", 130, "09:22 option high minus 5-point stop")]
     if reenters:
-        expected.append((call, "LONG", 130, "120-point breakout target"))
+        expected.append((call, "LONG", 130, "80-point breakout target"))
     expected.append((put, "LONG", 130, "Session square-off"))
     assert [
         (trade["option"]["symbol"], trade["direction"], trade["quantity"], trade["exit_reason"])
@@ -385,8 +385,8 @@ def test_crossover_arm_tester_replays_spot_or_the_two_option_charts(deploy, monk
     ] == expected
     if reenters:
         target_trade = report["trades"][1]
-        assert target_trade["exit_price"] - target_trade["entry_price"] == pytest.approx(120)
-        assert target_trade["pnl"] == 120 * 130
+        assert target_trade["exit_price"] - target_trade["entry_price"] == pytest.approx(80)
+        assert target_trade["pnl"] == 80 * 130
     matrix = client.get(f"{url}/matrix", params=options_query, headers=AUTH)
     assert matrix.is_success, matrix.text
     assert matrix.json()["timeframes"]["1m"] == report["summary"]["all"]
