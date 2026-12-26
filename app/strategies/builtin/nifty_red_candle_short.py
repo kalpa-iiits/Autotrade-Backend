@@ -1,19 +1,14 @@
 """NIFTY spot and ITM option backtests, with simulated spot paper execution."""
 
-from bisect import bisect_left
-from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
-from itertools import groupby
 from math import isfinite
 from zoneinfo import ZoneInfo
 
-from app.brokers import Broker, OrderError
-from app.brokers.base import Candle, OptionContract
 from app.core.db import utcnow
 from app.orders.schemas import Product, Side
-from app.strategies.backtest import BacktestContext, BacktestError, History, Run, SimTrade, completed_minutes, fetch_minutes
+from app.strategies.backtest import BacktestContext
 from app.strategies.base import MARKET_OPEN, Bar, BarBuilder, Strategy, Tick
-from app.strategies.deployment import Deployment
+from app.strategies.builtin.nifty_premium_trailing_replay import OPTION_NOTE, SPOT_NOTE, replay_spot, replay_weekly_options
 
 IST = ZoneInfo("Asia/Kolkata")
 NIFTY_SPOT = "NSE:NIFTY50-INDEX"
@@ -23,7 +18,6 @@ SESSION_MINUTES = 375
 # Price arithmetic is in hundredths of a point.
 DAILY_LOSS = 7500
 ROUND_TRIP_COST = 50
-ITM_STRIKE_OFFSET = 200
 ENTRY_START = time(9, 25)
 STOP = 300
 TARGET = 4000
@@ -71,94 +65,6 @@ class SessionSignals:
         return body if qualifies else 0
 
 
-@dataclass
-class OptionHistory:
-    candles: dict[datetime, Candle]
-    signals: dict[date, SessionSignals]
-    tick: int
-
-
-def _long_backtest_exit(candle: Candle, entry: int, tick: int, realized: int) -> tuple[int, str, datetime] | None:
-    at = candle.start.astimezone(IST)
-    end = at + MINUTE
-    intraminute = end - timedelta(microseconds=1)
-    opening, high, low, close = map(cents, (candle.open, candle.high, candle.low, candle.close))
-    stop, target = entry - STOP, entry + TARGET
-    if opening <= stop:
-        return max(tick, opening - tick), STOP_REASON, at
-    if opening >= target:
-        return target, TARGET_REASON, at
-    if low <= stop:
-        return max(tick, stop - tick), STOP_REASON, intraminute
-    if high >= target:
-        return target, TARGET_REASON, intraminute
-    if realized + close - entry - ROUND_TRIP_COST <= -DAILY_LOSS:
-        return max(tick, close - tick), LOSS_REASON, end
-    if end.time() == SESSION_CLOSE:
-        return max(tick, close - tick), CLOSE_REASON, end
-    return None
-
-
-def _replay_option_session(
-    bars: list[Candle], picks: list[tuple[tuple[OptionContract, OptionContract], float]],
-    histories: dict[str, OptionHistory], lots: int,
-) -> tuple[list[SimTrade], int]:
-    trades: list[SimTrade] = []
-    position: SimTrade | None = None
-    realized = missing = 0
-    for spot, (contracts, atm) in zip(bars, picks, strict=True):
-        at = spot.start.astimezone(IST)
-        end = at + MINUTE
-        if position is None:
-            selected = None
-            best_body = 0
-            for contract in contracts:
-                history = histories[contract.symbol]
-                candle = history.candles.get(at)
-                if candle is None or at - MINUTE not in history.candles:
-                    missing += 1
-                    continue
-                body = history.signals[at.date()].qualifying_body(at, green=True)
-                if body > best_body:
-                    selected = contract, history, candle
-                    best_body = body
-            if selected is None:
-                continue
-            contract, history, candle = selected
-            entry = cents(candle.open) + history.tick
-            position = SimTrade(
-                "LONG", lots * contract.lot, at, entry / 100,
-                f"Green 1-minute {contract.kind} candle with the green 5-minute filter",
-                commission=lots * contract.lot * ROUND_TRIP_COST / 100, option=contract,
-                spot_entry_price=spot.open, atm_strike=atm,
-            )
-        else:
-            # Keep using the entered contract even when spot moves to a new ATM strike.
-            history = histories[position.option.symbol]
-            candle = history.candles.get(at)
-            if candle is None:
-                raise BacktestError(f"Missing held premium candle for {position.option.symbol} at {at:%Y-%m-%d %H:%M} IST")
-
-        entry = cents(position.entry_price)
-        exit_fill = _long_backtest_exit(candle, entry, history.tick, realized)
-        if exit_fill is None or exit_fill[2] == end:
-            position.high = max(position.high, cents(candle.high) / 100)
-            position.low = min(position.low, cents(candle.low) / 100)
-        if exit_fill is None:
-            continue
-        price, reason, exit_at = exit_fill
-        opening = cents(candle.open)
-        position.high = max(position.high, opening / 100, price / 100)
-        position.low = min(position.low, opening / 100, price / 100)
-        position.exit_at, position.exit_price, position.exit_reason = exit_at, price / 100, reason
-        trades.append(position)
-        position = None
-        realized += price - entry - ROUND_TRIP_COST
-        if realized <= -DAILY_LOSS:
-            break
-    return trades, missing
-
-
 class NiftyRedCandleShort(Strategy):
     name = "nifty_red_candle_short"
     description = "Buy NIFTY spot from 09:25 IST on green one-minute signals with confirmation from a completed five-minute candle."
@@ -171,11 +77,12 @@ class NiftyRedCandleShort(Strategy):
     low_latency_order_submission = False
     backtest_symbol = NIFTY_SPOT
     backtest_uses_execution_candles = False
-    backtest_commission_per_unit = ROUND_TRIP_COST / 200
     backtest_fixed_size_only = True
     backtest_show_gross = True
-    backtest_note = "Spot tester buys NIFTY on green chart signals from 09:25 IST with a 3-point stop, 40-point target and −75 daily net loss cutoff."
-    backtest_option_note = f"Buy NIFTY calls or puts {ITM_STRIKE_OFFSET} strike points ITM on option-chart signals from 09:25 IST."
+    backtest_note = SPOT_NOTE
+    replay_backtest_spot = staticmethod(replay_spot)
+    backtest_option_note = OPTION_NOTE
+    replay_backtest_weekly_options = staticmethod(replay_weekly_options)
 
     @classmethod
     def fixed_quantity_for_timeframe(cls, timeframe: str) -> int:
@@ -213,16 +120,6 @@ class NiftyRedCandleShort(Strategy):
             ]},
         ]
 
-    @classmethod
-    def backtest_assumptions(cls, params) -> tuple[str, ...]:
-        return (
-            "From 09:25 IST, buy NIFTY spot at the next minute open after a green one-minute candle if at least one of the last two completed five-minute spot candles is green.",
-            "Hold at most one position. The spot stop is 3 points below entry and the target is 40 points above entry. Close any open position at 15:30 IST.",
-            "If both levels are touched within a minute and neither was crossed at the open, the stop fills first.",
-            "Market fills include one adverse tick where available. Targets fill at their limit.",
-            "At the one-minute close, flatten and halt at −75 net points per unit. Fees are 0.50 points per unit per round trip.",
-        )
-
     def __init__(self, params, ctx, bar_seconds: int = 60) -> None:
         super().__init__(params, ctx, bar_seconds)
         self.signals: SessionSignals | None = None
@@ -250,123 +147,6 @@ class NiftyRedCandleShort(Strategy):
         assert self.entry is not None
         self.realized += price - self.entry - ROUND_TRIP_COST
         self.entry = None
-
-    @staticmethod
-    def backtest_candles(candles: list[Candle]):
-        complete_sessions = 0
-        for day, group in groupby(candles, key=lambda c: c.start.astimezone(IST).date()):
-            opening = datetime.combine(day, MARKET_OPEN, IST)
-            rows = [c for c in group if opening <= c.start < opening + SESSION_MINUTES * MINUTE]
-            if len(rows) == SESSION_MINUTES and all(c.start == opening + i * MINUTE for i, c in enumerate(rows)):
-                complete_sessions += 1
-                yield from rows
-        if not complete_sessions:
-            raise BacktestError("No complete NIFTY one-minute trading sessions in the selected range")
-
-    @classmethod
-    async def replay_backtest_options(
-        cls, broker: Broker, dep: Deployment, symbol: str, timeframe: str, history: History,
-        start: date, end: date, capital: float, size_pct: float, expiry: date, lots: int,
-    ) -> Run:
-        minutes = list(cls.backtest_candles(completed_minutes(history.minutes, start, end)))
-        chain = [c for c in await broker.get_option_contracts(symbol) if c.expiry == expiry]
-        calls = {c.strike: c for c in chain if c.kind == "CE"}
-        puts = {c.strike: c for c in chain if c.kind == "PE"}
-        strikes = sorted(calls.keys() & puts.keys())
-        if not strikes:
-            raise BacktestError(f"The broker does not list matching {symbol} call and put strikes expiring on {expiry}")
-        sessions = []
-        windows: dict[str, tuple[date, date]] = {}
-        for day, group in groupby(minutes, key=lambda c: c.start.astimezone(IST).date()):
-            bars = [bar for bar in group if bar.start.astimezone(IST).time() >= ENTRY_START]
-            picks = []
-            for spot in bars:
-                i = bisect_left(strikes, spot.open)
-                neighbors = strikes[max(0, i - 1):i + 1]
-                atm = min(neighbors, key=lambda strike: (abs(strike - spot.open), -strike))
-                put = puts.get(atm + ITM_STRIKE_OFFSET)
-                call = calls.get(atm - ITM_STRIKE_OFFSET)
-                if put is None or call is None:
-                    raise BacktestError(f"Missing {ITM_STRIKE_OFFSET}-point ITM call or put for {spot.start:%Y-%m-%d %H:%M} IST")
-                # Keep the put first so an equal candle body goes to the put.
-                candidates = put, call
-                picks.append((candidates, atm))
-                for contract in candidates:
-                    first, _ = windows.get(contract.symbol, (day, day))
-                    windows[contract.symbol] = first, day
-            sessions.append((bars, picks))
-
-        histories = {}
-        for contract_symbol, (first, last) in windows.items():
-            try:
-                premiums, _ = await fetch_minutes(broker, contract_symbol, first, last)
-                tick = cents(await broker.get_tick_size(contract_symbol) or 0)
-            except OrderError as exc:
-                raise BacktestError(f"Could not load premium history for {contract_symbol}: {exc}") from exc
-            candles = {}
-            signals = {}
-            for day, group in groupby(premiums, key=lambda c: c.start.astimezone(IST).date()):
-                signal = signals[day] = SessionSignals(day)
-                for candle in group:
-                    at = candle.start.astimezone(IST)
-                    if not MARKET_OPEN <= at.time() < SESSION_CLOSE:
-                        continue
-                    candles[at] = candle
-                    signal.add(at, candle.open, candle.close)
-            histories[contract_symbol] = OptionHistory(candles, signals, tick)
-        if not any(h.candles for h in histories.values()):
-            raise BacktestError(f"No one-minute option premium history for expiry {expiry} in the selected range")
-
-        trades: list[SimTrade] = []
-        missing = 0
-        for bars, picks in sessions:
-            filled, skipped = _replay_option_session(bars, picks, histories, lots)
-            trades.extend(filled)
-            missing += skipped
-        assumptions = (
-            f"NIFTY spot selects the call {ITM_STRIKE_OFFSET} strike points below ATM and the put {ITM_STRIKE_OFFSET} above ATM",
-            "From 09:25 IST, buy after a green one-minute candle if at least one of the last two completed five-minute candles on the same option chart is green",
-            "When both qualify, buy the option with the larger green candle body. An exact tie goes to the put",
-            "Buy at the next minute open and hold the same strike until exit, with one open position at a time",
-            "The stop is 3 premium points below entry, the target is 40 points above entry and the daily net loss cutoff is −75 points",
-            "At the minute close, the cutoff uses realized plus open P&L with 0.50 premium points per trade in modeled fees",
-            "If both levels are touched inside a minute, the stop fills first. Market fills include one adverse tick where available",
-        )
-        if missing:
-            assumptions += (f"Skipped {missing:,} contract entry checks with missing current or previous option candles",)
-        return Run(
-            dep.key, symbol, timeframe, capital, size_pct, start, end, len(minutes), minutes[0].start, minutes[-1].start,
-            0, trades, [], assumptions=assumptions, option_expiry=expiry, option_lots=lots,
-            commission_per_unit=cls.backtest_commission_per_unit, show_gross=cls.backtest_show_gross,
-        )
-
-    async def on_backtest_candle(self, candle: Candle) -> None:
-        start = candle.start.astimezone(IST)
-        if start.time() == MARKET_OPEN:
-            self._new_session(start.date())
-        assert self.signals is not None
-        tick = cents(self.ctx.tick_size or 0)
-        if (not self.halted and self.entry is None and start.time() >= ENTRY_START
-                and self.signals.qualifies(start, green=True)):
-            entry = cents(candle.open) + tick
-            self.ctx.fill_at(self.ctx.quantity, entry / 100, start, ENTRY_REASON)
-            if self.ctx.position > 0:
-                self.entry = entry
-        end = start + MINUTE
-        if self.entry is not None:
-            self.ctx.mark(candle.open, start)
-            exit_fill = _long_backtest_exit(candle, self.entry, tick, self.realized)
-            if exit_fill is None or exit_fill[2] == end:
-                self.ctx.mark(candle.high, start)
-                self.ctx.mark(candle.low, start)
-            if exit_fill is not None:
-                price, reason, at = exit_fill
-                self.ctx.mark(price / 100, at)
-                self.ctx.fill_at(-self.ctx.position, price / 100, at, reason)
-                self._record_exit(price)
-                self.halted = self.realized <= -DAILY_LOSS
-        self.ctx.mark(candle.close, end)
-        self.signals.add(start, candle.open, candle.close)
 
     async def on_start(self) -> None:
         if isinstance(self.ctx, BacktestContext):

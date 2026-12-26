@@ -72,6 +72,21 @@ jobs:
             -e "ssh -i ~/.ssh/deploy_key" \
             ./ "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}:$NEXT_DIR/"
 
+      - name: Upload private replay data
+        if: ${{ vars.NIFTY_REPLAY_ARCHIVE_SHA256 != '' }}
+        env:
+          REPLAY_ARCHIVE_URL: ${{ secrets.NIFTY_REPLAY_ARCHIVE_URL }}
+          REPLAY_ARCHIVE_SHA256: ${{ vars.NIFTY_REPLAY_ARCHIVE_SHA256 }}
+        run: |
+          set -euo pipefail
+          archive=$(mktemp "${RUNNER_TEMP}/nifty-replay.XXXXXX")
+          trap 'rm -f "$archive"' EXIT
+          curl --proto '=https' --fail --silent --show-error --retry 3 \
+            --output "$archive" "$REPLAY_ARCHIVE_URL"
+          printf '%s  %s\n' "$REPLAY_ARCHIVE_SHA256" "$archive" | sha256sum --check --status
+          scp -i ~/.ssh/deploy_key "$archive" \
+            "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}:$NEXT_DIR/.nifty-replay.tar.gz"
+
       - name: Validate, back up, release, and verify
         run: |
           ssh -i ~/.ssh/deploy_key "${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}" \
@@ -90,6 +105,21 @@ jobs:
           PUBLIC_HOST=$(.venv/bin/python -c 'from app.core.config import settings; print(settings.trusted_hosts[0])')
 
           .venv/bin/python -c 'import asyncio; from app.core.preflight import check_opening_strategy_restart; asyncio.run(check_opening_strategy_restart())'
+          if [ -f "$NEXT_DIR/.nifty-replay.tar.gz" ]; then
+            (
+              umask 077
+              replay_dir="$(dirname "$APP_DIR")/autotrade_replay_data"
+              replay_stage=$(mktemp -d "$(dirname "$APP_DIR")/.nifty-replay.XXXXXX")
+              trap 'rm -rf "$replay_stage"' EXIT
+              tar --no-same-owner -xzf "$NEXT_DIR/.nifty-replay.tar.gz" -C "$replay_stage"
+              test -s "$replay_stage/options/weekly_contracts.csv"
+              test -s "$replay_stage/spot/NIFTY-2026-12-5s.csv"
+              mkdir -p "$replay_dir/options" "$replay_dir/spot"
+              cp "$replay_stage"/options/*.csv "$replay_dir/options/"
+              cp "$replay_stage"/spot/*.csv "$replay_dir/spot/"
+              rm "$NEXT_DIR/.nifty-replay.tar.gz"
+            )
+          fi
           # Freeze application writes before the backup so an automatic rollback cannot lose
           # orders accepted between a live backup and the release swap.
           sudo systemctl stop autotrade

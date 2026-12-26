@@ -419,6 +419,8 @@ def _catalog_dict(dep: Deployment) -> dict:
         "backtest_option_shorts": (hasattr(strategy, "select_backtest_short_option")
                                    or hasattr(strategy, "replay_backtest_options")),
         "backtest_option_pair": hasattr(strategy, "replay_backtest_option_pair"),
+        "backtest_weekly_options": hasattr(strategy, "replay_backtest_weekly_options"),
+        "backtest_spot_five_second": hasattr(strategy, "replay_backtest_spot"),
         "backtest_option_note": getattr(strategy, "backtest_option_note", None),
         "backtest_commission_per_unit": strategy.backtest_commission_per_unit,
         **{k: v for k, v in dep.settings().items() if k in
@@ -438,6 +440,7 @@ def _catalog_entry(runner: StrategyRunner, dep: Deployment) -> dict:
     if dep.strategy.name == "nifty_red_candle_short" and (arm := runner.deployments.get(OPTIONS_ARM_KEY)):
         catalog["green_option_arm"] = {
             "key": arm.key, "brokers": list(EXECUTION_BROKERS), "max_units": MAX_UNITS,
+            "description": arm.strategy.description,
             "rules": arm.strategy.rules(arm.params),
         }
     if dep.key != AUTO_OPTION_PAIR_KEY or (leg := runner.deployments.get(PAIR_KEYS[dep.key]["CE"])) is None:
@@ -472,7 +475,7 @@ def _backtest_deployment(runner: StrategyRunner, key: str) -> Deployment:
 async def _backtest(request: Request, user: User, key: str, account_id: int, symbol: str, timeframe: str,
                     start: date | None, end: date | None, capital: float, size_pct: float,
                     size_mode: str | None = None, quantity: int | None = None,
-                    option_expiry: date | None = None, option_lots: int = 1) -> Run:
+                    option_expiry: date | None = None, option_lots: int | None = None) -> Run:
     runner = _runner(request)
     dep = _backtest_deployment(runner, key)
     account = await store.get_account(account_id)
@@ -600,7 +603,7 @@ async def performance(request: Request, key: str, account_id: int, symbol: str =
                           None, description="pct: size_pct of equity; fixed: `quantity` units (default: the strategy's)"),
                       quantity: int | None = Query(None, gt=0, description="Units per entry when size_mode=fixed"),
                       option_expiry: date | None = None,
-                      option_lots: int = Query(1, gt=0),
+                      option_lots: int | None = Query(None, gt=0),
                       user: User = Depends(require_user)):
     """Strategy tester: backtest on one timeframe over a date range (default: the last year) of
     the account's broker history. Entries use a fixed `quantity` or `size_pct` of equity
@@ -619,7 +622,7 @@ async def performance_matrix(request: Request, key: str, account_id: int, symbol
                              size_mode: Literal["pct", "fixed"] | None = None,
                              quantity: int | None = Query(None, gt=0),
                              option_expiry: date | None = None,
-                             option_lots: int = Query(1, gt=0),
+                             option_lots: int | None = Query(None, gt=0),
                              user: User = Depends(require_user)):
     """The same range on every timeframe the strategy supports: summaries only."""
     dep = _backtest_deployment(_runner(request), key)

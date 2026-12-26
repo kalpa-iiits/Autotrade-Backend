@@ -193,15 +193,16 @@ class ArrowDepthFeed:
                 ))
                 self._quotes_received += 1
             publish = is_index
-            if self._publish_tick is not None and not publish and traded > 0 and price > 0:
+            if self._publish_tick is not None and not publish and traded > 0 and price > 0 and volume > 0:
                 previous_trade = self._last_trades.get(symbol)
                 # Full packets include the last trade even when only the book changed.
                 # Seed the first snapshot. Volume distinguishes trades in the same second.
-                if previous_trade is None or traded > previous_trade[0] or (
-                    traded == previous_trade[0] and volume > previous_trade[1]
+                new_session = previous_trade is not None and traded // 86_400 > previous_trade[0] // 86_400
+                if previous_trade is None or new_session or (
+                    traded >= previous_trade[0] and volume > previous_trade[1]
                 ):
                     self._last_trades[symbol] = traded, volume
-                    publish = previous_trade is not None
+                    publish = previous_trade is not None and not new_session
         if publish and self._publish_tick is not None and monotonic() - received <= 1:
             self._publish_tick(symbol, price, round(received * 1e9), traded or None)
 

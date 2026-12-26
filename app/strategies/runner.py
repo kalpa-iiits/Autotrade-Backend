@@ -522,6 +522,11 @@ class StrategyContext:
         return self._inst.entry_fill_at
 
     @property
+    def entry_order_id(self) -> str | None:
+        """Broker order ID that opened the current strategy position."""
+        return self._inst.entry_order_id
+
+    @property
     def order_pending(self) -> bool:
         """Whether an order is open or its broker submission outcome is still unknown."""
         return bool(
@@ -1232,16 +1237,17 @@ class StrategyContext:
         quantity = sum(p.quantity for p in positions if p.symbol == self.symbol)
         return ([prior] if prior is not None and prior.side == entry_side.value else []) + current, quantity
 
-    async def session_order_fills(self, day: date) -> list[tuple[str, str, Side, int, float | None]]:
-        """Recover cumulative fills for orders owned by this strategy in the session."""
+    async def session_order_fills(self, day: date, *, before: date | None = None) -> list[tuple[str, str, Side, int, float | None]]:
+        """Recover cumulative fills for orders owned by this strategy over a range of IST days."""
         start = datetime.combine(day, time.min, IST)
+        end = datetime.combine(before or day + timedelta(days=1), time.min, IST)
         owned = select(StrategySignal.order_id).where(StrategySignal.instance_id == self._inst.id)
         async with db.session() as session:
             rows = (await session.execute(
                 select(OrderRecord.id, OrderRecord.symbol, OrderRecord.side,
                        OrderRecord.filled_quantity, OrderRecord.filled_price)
                 .where(OrderRecord.account_id == self._inst.account_id, OrderRecord.id.in_(owned),
-                       OrderRecord.created_at >= start, OrderRecord.created_at < start + timedelta(days=1),
+                       OrderRecord.created_at >= start, OrderRecord.created_at < end,
                        OrderRecord.filled_quantity > 0)
                 .order_by(OrderRecord.created_at, OrderRecord.id)
             )).all()
@@ -4709,7 +4715,7 @@ class StrategyRunner:
 
     async def on_tick(
         self, account_id: int, symbol: str, price: float, *, at: datetime | None = None,
-        received_ns: int | None = None, traded_epoch: int | None = None,
+        received_ns: int | None = None, traded_epoch: int | None = None, traded_volume: int | None = None,
     ) -> None:
         if received_ns is None:
             received_ns = monotonic_ns()
@@ -4725,7 +4731,7 @@ class StrategyRunner:
                 continue
             tick = tick or Tick(
                 symbol=symbol, price=price, at=at or utcnow(),
-                received_ns=received_ns, traded_epoch=traded_epoch,
+                received_ns=received_ns, traded_epoch=traded_epoch, traded_volume=traded_volume,
             )
             inst.enqueue(tick)
 

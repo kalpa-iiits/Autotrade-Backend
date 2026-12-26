@@ -59,6 +59,7 @@ class Tick:
     # Local monotonic receipt time for latency measurement. Tests/backtests may omit it.
     received_ns: int | None = None
     traded_epoch: int | None = None
+    traded_volume: int | None = None
 
 
 @dataclass(frozen=True)

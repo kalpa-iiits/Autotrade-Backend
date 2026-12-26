@@ -525,7 +525,9 @@ def trade_rows(trades: list[SimTrade], *, gross_only: bool = False) -> list[dict
                 "expiry": t.option.expiry.isoformat(), "lot": t.option.lot,
             }
             if t.atm_strike is not None:
-                rows[-1]["option"].update(spot_entry_price=t.spot_entry_price, atm_strike=t.atm_strike)
+                rows[-1]["option"]["atm_strike"] = t.atm_strike
+            if t.spot_entry_price is not None:
+                rows[-1]["option"]["spot_entry_price"] = t.spot_entry_price
     return rows
 
 
@@ -739,7 +741,7 @@ class Backtester:
     async def run(self, account_id: int, broker: Broker, dep: Deployment, symbol: str, timeframe: str,
                   start: date, end: date, capital: float = DEFAULT_CAPITAL, size_pct: float = DEFAULT_SIZE_PCT,
                   fixed_quantity: int | None = DEPLOYMENT_SIZE, *,
-                  option_expiry: date | None = None, option_lots: int = 1) -> Run:
+                  option_expiry: date | None = None, option_lots: int | None = None) -> Run:
         """`fixed_quantity` units per entry, or None to size from `size_pct` of equity
         (default: the deployment's backtest_fixed_quantity)."""
         if dep.strategy.backtest_unavailable:
@@ -748,8 +750,12 @@ class Backtester:
         fixed_quantity = effective_fixed_quantity(dep, timeframe, fixed_quantity)
         replay_options = (getattr(dep.strategy, "replay_backtest_options", None)
                           or getattr(dep.strategy, "replay_backtest_option_pair", None))
+        weekly_replay = getattr(dep.strategy, "replay_backtest_weekly_options", None)
+        spot_replay = getattr(dep.strategy, "replay_backtest_spot", None)
+        use_weekly = weekly_replay is not None and (option_lots is not None or option_expiry is not None)
+        lots = option_lots or 1
         if option_expiry is not None:
-            if replay_options is None and getattr(dep.strategy, "select_backtest_short_option", None) is None:
+            if not use_weekly and replay_options is None and getattr(dep.strategy, "select_backtest_short_option", None) is None:
                 raise BacktestError("This strategy does not support an options replay")
             if start > option_expiry:
                 raise BacktestError("The start date is after the option expiry")
@@ -767,20 +773,29 @@ class Backtester:
         self._inflight[key] = future
         try:
             async with self._lock:
-                history = await self._history(account_id, broker, symbol, today, start)
-                execution_key = (account_id, symbol, start, end, today)
-                if option_expiry is not None and replay_options is not None:
-                    result = await replay_options(
-                        broker, dep, symbol, timeframe, history, start, end, capital, size_pct, option_expiry, option_lots,
+                if use_weekly:
+                    result = await weekly_replay(
+                        broker, dep, symbol, timeframe, start, end, capital, size_pct, option_expiry, lots,
+                    )
+                elif option_expiry is None and spot_replay is not None:
+                    result = await spot_replay(
+                        broker, dep, symbol, timeframe, start, end, capital, size_pct, fixed_quantity,
                     )
                 else:
-                    execution_candles = await self._execution_history(broker, dep, execution_key)
-                    result = await asyncio.to_thread(
-                        _run_sync, dep, symbol, timeframe, history, start, end, capital, size_pct,
-                        fixed_quantity, execution_candles,
-                    )
-                    if option_expiry is not None:
-                        result = await replay_option_shorts(broker, dep, result, option_expiry, option_lots)
+                    history = await self._history(account_id, broker, symbol, today, start)
+                    if option_expiry is not None and replay_options is not None:
+                        result = await replay_options(
+                            broker, dep, symbol, timeframe, history, start, end, capital, size_pct, option_expiry, lots,
+                        )
+                    else:
+                        execution_key = (account_id, symbol, start, end, today)
+                        execution_candles = await self._execution_history(broker, dep, execution_key)
+                        result = await asyncio.to_thread(
+                            _run_sync, dep, symbol, timeframe, history, start, end, capital, size_pct,
+                            fixed_quantity, execution_candles,
+                        )
+                        if option_expiry is not None:
+                            result = await replay_option_shorts(broker, dep, result, option_expiry, lots)
             self._results[key] = result
             while len(self._results) > self.max_results:
                 self._results.popitem(last=False)

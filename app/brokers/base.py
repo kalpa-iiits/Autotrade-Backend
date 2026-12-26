@@ -16,7 +16,7 @@ OrderListener = Callable[[Order], Awaitable[None]]
 TickListener = Callable[[str, float], Awaitable[None]]
 # Strategy listeners can keep the broker's original receipt and trade timestamps.
 StrategyTickListener = Callable[
-    [str, float, datetime, int, int | None], Awaitable[None]
+    [str, float, datetime, int, int | None, int | None], Awaitable[None]
 ]
 # Called after a stream reconnected (not on the first connect): updates may have been missed.
 ReconnectListener = Callable[[], Awaitable[None]]
@@ -284,7 +284,7 @@ class Broker(ABC):
 
     async def _emit_tick(
         self, symbol: str, price: float, *, received_ns: int | None = None,
-        traded_epoch: int | None = None,
+        traded_epoch: int | None = None, traded_volume: int | None = None,
     ) -> None:
         # A tick without a usable price (Fyers sends "ltp": null, e.g. around reconnects) is
         # dropped here, for every broker: charts and strategies can't do anything with it.
@@ -297,7 +297,7 @@ class Broker(ABC):
         if self._strategy_tick_listeners:
             observed_ns = monotonic_ns() if received_ns is None else received_ns
             for strategy_listener in self._strategy_tick_listeners:
-                await strategy_listener(symbol, price, self.last_tick_at, observed_ns, traded_epoch)
+                await strategy_listener(symbol, price, self.last_tick_at, observed_ns, traded_epoch, traded_volume)
         for listener in self._tick_listeners:
             await listener(symbol, price)
 

@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from app.brokers.base import OptionContract
+from app.brokers.base import Candle, OptionContract
 from app.orders.schemas import Order, OrderStatus, OrderType, Side
 from app.strategies.builtin import nifty_green_candle_option_arm as arm
 from app.strategies.deployments import NIFTY_GREEN_OPTION_ARM, NIFTY_RED_CANDLE_SHORT
@@ -40,13 +40,23 @@ class ArmContext:
         self.orders = []
         self.prices = {}
         self.watched = set()
+        self.entry_fill_at = None
+        self.entry_order_id = None
+        self.volumes = {}
+        self.prior_fills = []
+        self.today_fills = []
 
     @property
     def held_symbol(self):
         return next(iter(self.positions), None)
 
-    async def session_order_fills(self, day):
-        return []
+    async def session_order_fills(self, day, *, before=None):
+        return self.prior_fills if before else self.today_fills
+
+    async def history(self, resolution, *, days):
+        assert resolution == "1" and days == 2
+        return [Candle(OPEN - timedelta(days=1), 25003, 25003, 25003, 25003),
+                Candle(OPEN, 25200, 25200, 25200, 25200)]
 
     async def option_contracts(self):
         return CHAIN
@@ -58,6 +68,9 @@ class ArmContext:
     async def save_strategy_state(self, state):
         self.strategy_state = state
 
+    def checkpoint_in_background(self, state, *, publish):
+        self.strategy_state.update(state)
+
     def symbol_position(self, symbol):
         return self.positions.get(symbol, 0)
 
@@ -67,50 +80,131 @@ class ArmContext:
                       filled_quantity=quantity, created_at=self.now, updated_at=self.now, reason=reason)
         self.orders.append(order)
         self.strategy.on_session_order_fill(order)
+        return order
 
-    async def buy(self, quantity, reason, *, symbol, product, submit_before, option_entry_limits):
+    async def buy(self, quantity, reason, *, symbol, product, submit_before,
+                  option_entry_limits, option_price_guard):
         assert not self.positions and self.now < submit_before
         assert option_entry_limits.max_spread_points == 3
+        assert option_price_guard == 600
         self.positions[symbol] = quantity
-        self.fill(symbol, Side.BUY, quantity, product, reason)
+        self.entry_fill_at = self.now
+        self.entry_order_id = self.fill(symbol, Side.BUY, quantity, product, reason).id
 
     async def close_position(self, symbol, quantity, reason, *, product):
         assert self.positions.pop(symbol) == quantity
+        self.entry_fill_at = None
+        self.entry_order_id = None
         self.fill(symbol, Side.SELL, quantity, product, reason)
 
+    async def tick(self, minute, second, symbol, price):
+        self.now = OPEN + timedelta(minutes=minute, seconds=second)
+        self.prices[symbol] = price
+        self.volumes[symbol] = self.volumes.get(symbol, 0) + 65
+        await self.strategy.on_tick(arm.Tick(symbol, price, self.now,
+                                             traded_epoch=int(self.now.timestamp()),
+                                             traded_volume=self.volumes[symbol]))
 
-def test_live_arm_chooses_stronger_chart_and_halts_both_after_loss(monkeypatch):
+    async def red_signal(self, minute, ce_open, ce_close, pe_open, pe_close, missing_ce=None):
+        for second in range(0, 60, 5):
+            if second != missing_ce:
+                await self.tick(minute, second, CE, ce_open if second == 0 else ce_close)
+            await self.tick(minute, second, PE, pe_open if second == 0 else pe_close)
+
+
+def make_arm(monkeypatch):
     ctx = ArmContext()
     monkeypatch.setattr(arm, "utcnow", lambda: ctx.now)
     ctx.strategy = arm.NiftyGreenCandleOptionArm(arm.Strategy.Params(), ctx)
+    return ctx
 
-    async def tick(minute, second, symbol, price):
-        ctx.now = OPEN + timedelta(minutes=minute, seconds=second)
-        ctx.prices[symbol] = price
-        await ctx.strategy.on_tick(arm.Tick(symbol, price, ctx.now))
+
+def test_live_arm_uses_percent_body_and_updates_trail_after_the_bar(monkeypatch):
+    ctx = make_arm(monkeypatch)
 
     async def run():
         await ctx.strategy.on_start()
-        for i in range(10):
-            await tick(i, 0, SPOT, 25003)
-            await tick(i, 0, CE, 100)
-            await tick(i, 0, PE, 100)
-        await tick(9, 59, CE, 103)
-        await tick(9, 59, PE, 105)
+        await ctx.strategy.on_clock(OPEN)
+        assert ctx.watched == {CE, PE}
+        await ctx.red_signal(5, 200, 190, 100, 94)
+        await ctx.tick(6, 0, PE, 100)
         assert ctx.orders == []
-        await tick(10, 0, SPOT, 25003)
-        await tick(10, 0, CE, 100)
-        await tick(10, 1, PE, 100)
+        await ctx.red_signal(6, 200, 190, 100, 94)
+        await ctx.tick(7, 0, CE, 100)
+        await ctx.tick(7, 1, PE, 100)
         assert ctx.positions == {PE: 130}
-        await tick(10, 30, PE, 20)
-        await tick(11, 0, SPOT, 25003)
+        await ctx.tick(7, 6, PE, 140)
+        await ctx.tick(7, 8, PE, 110)
+        assert ctx.positions == {PE: 130}
+        await ctx.tick(7, 10, PE, 120)
         assert [(o.side, o.symbol, o.quantity) for o in ctx.orders] == [
             (Side.BUY, PE, 130), (Side.SELL, PE, 130),
         ]
         assert ctx.orders[-1].reason == arm.STOP_REASON
-        assert ctx.strategy.halted
-        assert ctx.strategy_state["option_arm_halt_day"] == OPEN.date().isoformat()
-        assert not ctx.positions
+        assert ctx.strategy_state["option_arm_trail"]["stop"] == 130
+        assert ctx.strategy._current_basis().realized == 20
+
+    asyncio.run(run())
+
+
+def test_live_arm_requires_a_complete_signal_and_next_open_and_prefers_ce_on_tie(monkeypatch):
+    ctx = make_arm(monkeypatch)
+
+    async def run():
+        await ctx.strategy.on_start()
+        await ctx.strategy.on_clock(OPEN)
+        await ctx.red_signal(6, 200, 180, 100, 96, missing_ce=20)
+        await ctx.tick(7, 0, CE, 100)
+        await ctx.tick(7, 0, PE, 601)
+        await ctx.tick(7, 1, PE, 100)
+        assert ctx.orders == []
+        await ctx.red_signal(8, 200, 190, 100, 95)
+        # A quote repeating the previous positive cumulative volume is not a trade.
+        ctx.now = OPEN + timedelta(minutes=9)
+        await ctx.strategy.on_tick(arm.Tick(CE, 100, ctx.now, traded_epoch=int(ctx.now.timestamp()),
+                                            traded_volume=ctx.volumes[CE]))
+        await ctx.tick(9, 0, PE, 100)
+        await ctx.tick(9, 4, CE, 75)
+        assert ctx.positions == {CE: 65}
+        ctx.prices[CE] = 77
+        await ctx.strategy.on_clock(ctx.now + timedelta(minutes=30))
+        assert ctx.orders[-1].reason == "30-minute option holding limit"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("trades,exit_price,prior_points", [(35, 200, 0), (1, 100, 0), (1, 220, 980)])
+def test_live_arm_restores_realized_cutoffs(monkeypatch, trades, exit_price, prior_points):
+    ctx = make_arm(monkeypatch)
+    ctx.today_fills = [
+        fill for i in range(trades)
+        for fill in [(f"buy-{i}", CE, Side.BUY, 65, 200), (f"sell-{i}", CE, Side.SELL, 65, exit_price)]
+    ]
+    ctx.prior_fills = [("buy", PE, Side.BUY, 130, 100), ("sell", PE, Side.SELL, 130, 100 + prior_points)]
+
+    async def run():
+        await ctx.strategy.on_start()
+        await ctx.strategy.on_clock(OPEN)
+        await ctx.red_signal(6, 200, 190, 100, 95)
+        await ctx.tick(7, 0, CE, 200)
+        assert ctx.orders == []
+
+    asyncio.run(run())
+
+
+def test_live_arm_restores_raised_stop_from_entry_order_id(monkeypatch):
+    ctx = make_arm(monkeypatch)
+    ctx.now = OPEN + timedelta(minutes=10)
+    ctx.positions[CE] = 65
+    ctx.entry_fill_at = OPEN + timedelta(minutes=7, microseconds=500)
+    ctx.entry_order_id = "entry"
+    ctx.today_fills = [("entry", CE, Side.BUY, 65, 100)]
+    ctx.strategy_state["option_arm_trail"] = {"position": "entry", "peak": 150, "stop": 140}
+
+    async def run():
+        await ctx.strategy.on_start()
+        await ctx.tick(10, 1, CE, 139)
+        assert [(order.side, order.reason) for order in ctx.orders] == [(Side.SELL, arm.STOP_REASON)]
 
     asyncio.run(run())
 

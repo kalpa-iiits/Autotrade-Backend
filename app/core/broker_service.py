@@ -218,7 +218,7 @@ class BrokerService:
                 broker.on_strategy_tick(strategy_listener)
             else:
                 broker.on_tick(lambda symbol, price, listener=strategy_listener: listener(
-                    symbol, price, utcnow(), monotonic_ns(), None,
+                    symbol, price, utcnow(), monotonic_ns(), None, None,
                 ))
         if hasattr(broker, "on_reconnect"):
             broker.on_reconnect(self._resync_after_reconnect)

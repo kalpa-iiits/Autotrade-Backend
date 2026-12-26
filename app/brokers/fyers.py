@@ -844,9 +844,11 @@ class FyersBroker(Broker):
             # An explicitly empty book must not leave an older quote looking current.
             self._live_depth.pop(symbol, None)
         traded_epoch = message.get("last_traded_time")
+        traded_volume = message.get("vol_traded_today")
         await self._emit_tick(
             symbol, message["ltp"], received_ns=round(received_at * 1_000_000_000),
             traded_epoch=traded_epoch if type(traded_epoch) is int and traded_epoch > 0 else None,
+            traded_volume=traded_volume if type(traded_volume) is int and traded_volume > 0 else None,
         )
 
     def _on_order_message(self, message) -> None:
