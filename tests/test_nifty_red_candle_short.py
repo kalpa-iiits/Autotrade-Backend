@@ -78,14 +78,15 @@ def test_spot_continues_after_1000_points_and_handles_a_missing_squareoff_bar():
                and trade.exit_reason == "Scheduled exit at next traded open" for trade in trades)
 
 
-def test_options_tester_uses_0920_archive_and_completed_bar_trailing(deploy, monkeypatch, tmp_path):
+def test_options_tester_uses_weekly_archive_and_completed_bar_trailing(deploy, monkeypatch, tmp_path):
     monkeypatch.setenv("AUTOTRADE_NIFTY_PREMIUM_ARCHIVE", str(tmp_path))
-    (tmp_path / "daily_contracts.csv").write_text(
-        "date,expiry,spot_open_0920,lot,ce_symbol,pe_symbol\n"
-        "2026-12-24,2026-12-29,25040,65,CALL,PUT\n"
+    (tmp_path / "weekly_contracts.csv").write_text(
+        "start,expiry,atm,lot,ce_symbol,pe_symbol\n"
+        "2026-12-17,2026-12-24,25050,65,OFF-GRID-CALL,OFF-GRID-PUT\n"
+        "2026-12-24,2026-12-29,25000,65,CALL,PUT\n"
     )
     for kind, opening, closing in (("CE", 200, 190), ("PE", 100, 95)):
-        with (tmp_path / f"2026-12-24_{kind}.csv").open("w", newline="") as source:
+        with (tmp_path / f"2026-12-29_200_{kind}.csv").open("w", newline="") as source:
             writer = csv.writer(source)
             writer.writerow(["timestamp", "open", "high", "low", "close", "volume"])
             for i in range(12):
