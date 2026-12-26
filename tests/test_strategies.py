@@ -328,9 +328,10 @@ def test_invalid_deployments_fail_fast():
 
 
 def test_all_production_deployments_allow_the_shared_position_ceiling():
-    assert deployments.DEPLOYMENTS
-    assert all(d.max_position == 1_800 for d in deployments.DEPLOYMENTS)
-    assert all((d.max_order_qty or d.quantity) >= 1_800 for d in deployments.DEPLOYMENTS)
+    live = [d for d in deployments.DEPLOYMENTS if not d.strategy.paper_only]
+    assert live
+    assert all(d.max_position == 1_800 for d in live)
+    assert all((d.max_order_qty or d.quantity) >= 1_800 for d in live)
 
 
 def test_0922_option_chart_migration_requires_legacy_strategy_to_be_flat(deploy):

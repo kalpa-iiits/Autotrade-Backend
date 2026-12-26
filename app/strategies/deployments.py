@@ -30,6 +30,8 @@ from app.strategies.builtin.nifty_open_reference_futures_tp50 import (
     NiftyOpenReferenceFuturesTP50,
 )
 from app.strategies.builtin.nifty_opening_ema_auto import NiftyAutoOpeningEmaLeg, NiftyAutoOpeningEmaLegTP50
+from app.strategies.builtin.nifty_green_candle_option_arm import MAX_UNITS, OPTIONS_ARM_KEY, NiftyGreenCandleOptionArm
+from app.strategies.builtin.nifty_red_candle_short import NiftyRedCandleShort
 from app.strategies.opening_option_pairs import (
     LEG_KEYS, NIFTY_SPOT, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY,
     TP50_LEG_KEYS,
@@ -80,6 +82,30 @@ OPEN_REFERENCE_TP50 = replace(
     strategy=NiftyOpenReferenceFuturesTP50,
 )
 
+NIFTY_RED_CANDLE_SHORT = Deployment(
+    key="nifty-red-candle-short",
+    label="NIFTY 09:25 Green-Candle Arm",
+    strategy=NiftyRedCandleShort,
+    symbol=NIFTY_SPOT,
+    timeframe="1m",
+    quantity=1,
+    max_order_qty=1,
+    max_position=1,
+    max_orders_per_day=1_000,  # Above the possible number of orders in a one-minute session.
+    backtest_fixed_quantity=65,
+)
+
+NIFTY_GREEN_OPTION_ARM = Deployment(
+    key=OPTIONS_ARM_KEY,
+    label="NIFTY 09:25 Green-Candle Arm · CE + PE",
+    strategy=NiftyGreenCandleOptionArm,
+    symbol=NIFTY_SPOT,
+    quantity=1,
+    max_order_qty=MAX_UNITS,
+    max_position=MAX_UNITS,
+    max_orders_per_day=1_000,
+)
+
 DEPLOYMENTS: list[Deployment] = [
     Deployment(
         key=HEDGE_KEY,
@@ -100,6 +126,8 @@ DEPLOYMENTS: list[Deployment] = [
               label=f"{OPENING_CROSSOVER_ARM_LABEL} · {side}")
       for side, key in TP50_LEG_KEYS.items()],
     NIFTY_SECOND_CANDLE_BREAKOUT,
+    NIFTY_RED_CANDLE_SHORT,
+    NIFTY_GREEN_OPTION_ARM,
     replace(
         NIFTY_SECOND_CANDLE_BREAKOUT,
         key="nifty-0922-range-breakout-options",

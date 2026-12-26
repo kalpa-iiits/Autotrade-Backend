@@ -140,6 +140,10 @@ class Strategy(ABC):
     backtest_unavailable: ClassVar[str | None] = None
     backtest_realized_drawdown: ClassVar[bool] = False
     backtest_uses_execution_candles: ClassVar[bool] = True
+    backtest_commission_per_unit: ClassVar[float] = 0.0  # per side
+    backtest_fixed_size_only: ClassVar[bool] = False
+    backtest_show_gross: ClassVar[bool] = False
+    paper_only: ClassVar[bool] = False
 
     @classmethod
     def backtest_assumptions(cls, params: BaseModel) -> tuple[str, ...] | None:
@@ -150,6 +154,10 @@ class Strategy(ABC):
     def fixed_quantity_for_timeframe(cls, timeframe: str) -> int | None:
         """Return the mandatory position size, when this timeframe has one."""
         return None
+
+    @classmethod
+    def fixed_backtest_quantity_for_timeframe(cls, timeframe: str) -> int | None:
+        return cls.fixed_quantity_for_timeframe(timeframe)
 
     # False when it can't be sized from capital per trade (e.g. it trades option lots).
     capital_sizing: ClassVar[bool] = True

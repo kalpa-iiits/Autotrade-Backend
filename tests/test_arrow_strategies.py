@@ -1,5 +1,5 @@
 import asyncio
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from threading import current_thread
 from time import monotonic_ns
 from types import SimpleNamespace
@@ -9,12 +9,15 @@ import pytest
 from app.accounts import registry
 from app.brokers import OrderError, create_broker
 from app.brokers import base as broker_base
+from app.brokers.base import Depth, OptionContract
 from app.brokers.arrow import ArrowBroker, ArrowOrderSocket
 from app.core import db
 from app.core.market import IST
 from app.orders.models import OrderRecord
 from app.orders.schemas import OrderStatus, Product, Side
 from app.strategies import runner as strategy_runner
+from app.strategies.base import Tick
+from app.strategies.deployments import NIFTY_GREEN_OPTION_ARM
 from app.strategies.builtin.nifty_opening_ema_auto import NiftyAutoOpeningEmaLegTP50
 from tests.conftest import AUTH, run, runtime
 from tests.test_arrow_broker import CREDENTIALS, FakeArrow
@@ -306,6 +309,76 @@ def test_strategy_queues_arrow_inline_from_the_order_action(deploy, monkeypatch)
     assert str(order["order_type"]) == "LMT"
     assert str(order["transaction_type"]) == "B"
     assert order["price"] == 803.05
+
+
+def test_green_candle_arm_dispatches_arrow_entry_and_exit_before_database_write(deploy, monkeypatch):
+    client = deploy(NIFTY_GREEN_OPTION_ARM)
+    account_id, sdk, broker = connect_arrow(client, monkeypatch)
+    run(client, ensure_instance, NIFTY_GREEN_OPTION_ARM, account_id)
+    rows = client.get("/api/strategies", headers=AUTH).json()["strategies"]
+    instance_id = next(row["id"] for row in rows if row["account_id"] == account_id)
+    response = client.post(f"/api/strategies/{instance_id}/start", headers=AUTH)
+    assert response.status_code == 200, response.text
+    runner = client.app.state.strategy_runner
+    inst = runner.running[instance_id]
+    arm = inst.strategy
+    contract = OptionContract(CALL, "CE", 24_000, date(2026, 12, 29), 65)
+
+    monkeypatch.setattr(broker, "stream_depth_snapshot", lambda *_, **__: Depth(99.95, 100, source="stream", age_ms=20))
+
+    async def forbid_rest(*_, **__):
+        raise AssertionError("The Arrow arm must use the warmed streaming book")
+
+    monkeypatch.setattr(broker, "get_depth", forbid_rest)
+    sdk_starts = []
+    sql_starts = []
+    send, persist = sdk.place_order, runner._persist_submission_intent
+
+    def place_order(**kwargs):
+        sdk_starts.append((kwargs["remarks"], current_thread().name, monotonic_ns()))
+        return send(**kwargs)
+
+    async def observe_persistence(signal, client_id, *args, **kwargs):
+        assert kwargs["after_dispatch"]
+        sql_starts.append((client_id, monotonic_ns()))
+        return await persist(signal, client_id, *args, **kwargs)
+
+    monkeypatch.setattr(sdk, "place_order", place_order)
+    monkeypatch.setattr(runner, "_persist_submission_intent", observe_persistence)
+
+    async def scenario():
+        now = db.utcnow().astimezone(IST)
+        arm.decision = contract, now + timedelta(seconds=4)
+        tick = Tick(CALL, 100, now, received_ns=monotonic_ns())
+        await arm._enter(tick, now)
+        entry = arm.ctx.opening_entry_action
+        assert entry is not None
+        arm.decision = contract, now + timedelta(seconds=4)
+        await arm._enter(tick, now)
+        await asyncio.wait_for(asyncio.shield(entry), 2)
+        assert len(sdk.calls) == 1
+        sdk.orders[0] |= {"orderStatus": "COMPLETE", "cumulativeFillQty": "65", "averagePrice": "100"}
+        broker._socket.on_order_update(dict(sdk.orders[0]))
+        await asyncio.sleep(0)
+        await broker._updates.join()
+        assert inst.position == 65
+
+        arm.exit_reason = "3-point stop"
+        await arm._flatten(db.utcnow().astimezone(IST))
+        exit_action = arm.ctx.opening_exit_action
+        assert exit_action is not None
+        await asyncio.wait_for(asyncio.shield(exit_action), 2)
+        assert [str(call["transaction_type"]) for call in sdk.calls] == ["B", "S"]
+        await runner.drain()
+
+    run(client, scenario)
+    assert len(sql_starts) == len(sdk_starts) == 2
+    for tag, worker, started_at in sdk_starts:
+        assert worker.startswith("arrow-placement")
+        assert started_at < dict(sql_starts)[tag]
+    stats = client.get(f"/api/strategies/{instance_id}/latency", headers=AUTH).json()
+    assert stats["decision_to_arrow_sdk"]["samples"] == 2
+    assert 0 <= stats["arrow_sdk_within_1ms"] <= 2
 
 
 def test_arrow_option_greeks_and_exact_product_positions(monkeypatch):

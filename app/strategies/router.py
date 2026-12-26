@@ -28,6 +28,7 @@ from app.core.http import broker_errors, broker_or_503
 from app.strategies.backtest import DEFAULT_CAPITAL, DEFAULT_SIZE_PCT, DEPLOYMENT_SIZE, Backtester, BacktestError, Run
 from app.strategies.base import OPENING_EXECUTION_BROKERS
 from app.strategies.builtin.nifty_crossover_arm_replay import CROSSOVER_ARM_REPLAY
+from app.strategies.builtin.nifty_green_candle_option_arm import EXECUTION_BROKERS, MAX_UNITS, OPTIONS_ARM_KEY
 from app.strategies.builtin.nifty_opening_ema_auto import (
     BREAKOUT_ENTRY_CUTOFF, BREAKOUT_FROM, BREAKOUT_REFERENCE, BREAKOUT_STOP_POINTS,
 )
@@ -109,6 +110,8 @@ class LatencySummary(BaseModel):
     measured_signals: int
     submit: LatencyMetric
     tick_to_dispatch: DispatchLatencyMetric
+    decision_to_arrow_sdk: DispatchLatencyMetric | None = None
+    arrow_sdk_within_1ms: int | None = None
     acknowledgement: LatencyMetric
     fill: LatencyMetric
 
@@ -281,6 +284,8 @@ def _instance_dict(row: StrategyInstance, runner: StrategyRunner) -> dict:
             "lots": lots, "max_lots": min(row.max_order_qty, row.max_position) // lot_size,
             "status": opening_status(db.utcnow()) if opening_status else None,
         }
+    if row.deployment_key == OPTIONS_ARM_KEY:
+        data["green_option_arm_units"] = (row.strategy_state or {}).get("option_arm_units", {})
     return data
 
 
@@ -402,13 +407,20 @@ def _catalog_dict(dep: Deployment) -> dict:
         "default_symbol": dep.symbol, "default_timeframe": dep.timeframe,
         "timeframes": list(strategy.timeframes),
         "backtest_note": strategy.backtest_note,
+        "backtest_only": False,
+        "paper_only": strategy.paper_only,
         "capital_sizing": strategy.capital_sizing,
         "backtest_symbol": strategy.backtest_symbol,
         "backtest_initial_capital": dep.backtest_initial_capital,
         "backtest_fixed_quantity": dep.backtest_fixed_quantity,
-        "backtest_option_shorts": hasattr(strategy, "select_backtest_short_option"),
+        "execution_quantity_locked": strategy.fixed_quantity_for_timeframe(dep.timeframe) is not None,
+        "backtest_quantity_locked": strategy.fixed_backtest_quantity_for_timeframe(dep.timeframe) is not None,
+        "backtest_fixed_size_only": strategy.backtest_fixed_size_only,
+        "backtest_option_shorts": (hasattr(strategy, "select_backtest_short_option")
+                                   or hasattr(strategy, "replay_backtest_options")),
         "backtest_option_pair": hasattr(strategy, "replay_backtest_option_pair"),
-        "backtest_commission_per_unit": 0.0,
+        "backtest_option_note": getattr(strategy, "backtest_option_note", None),
+        "backtest_commission_per_unit": strategy.backtest_commission_per_unit,
         **{k: v for k, v in dep.settings().items() if k in
            ("quantity", "max_order_qty", "max_position", "max_orders_per_day")},
     }
@@ -423,6 +435,11 @@ def _deployment(runner: StrategyRunner, key: str) -> Deployment:
 
 def _catalog_entry(runner: StrategyRunner, dep: Deployment) -> dict:
     catalog = _catalog_dict(dep)
+    if dep.strategy.name == "nifty_red_candle_short" and (arm := runner.deployments.get(OPTIONS_ARM_KEY)):
+        catalog["green_option_arm"] = {
+            "key": arm.key, "brokers": list(EXECUTION_BROKERS), "max_units": MAX_UNITS,
+            "rules": arm.strategy.rules(arm.params),
+        }
     if dep.key != AUTO_OPTION_PAIR_KEY or (leg := runner.deployments.get(PAIR_KEYS[dep.key]["CE"])) is None:
         return catalog
     parameters = (
@@ -496,7 +513,7 @@ async def list_catalog(request: Request, page: int = Query(1, ge=1),
                        user: User = Depends(require_user)):
     """Strategies defined in code, paginated for the strategy library."""
     runner = _runner(request)
-    hidden = {*SIDES, HEDGE_KEY, OPEN_REFERENCE_KEY}
+    hidden = {*SIDES, HEDGE_KEY, OPEN_REFERENCE_KEY, OPTIONS_ARM_KEY}
     deployments = [d for d in runner.deployments.values() if d.key not in hidden]
     start = (page - 1) * page_size
     return {
@@ -591,7 +608,7 @@ async def performance(request: Request, key: str, account_id: int, symbol: str =
     its run-up and drawdown, and buy & hold for comparison. Cached for the IST day."""
     run = await _backtest(request, user, key, account_id, symbol, timeframe, start, end, capital, size_pct,
                           size_mode, quantity, option_expiry, option_lots)
-    return run.report()
+    return run.report(gross_only=run.show_gross)
 
 
 @router.get("/catalog/{key}/performance/matrix")
@@ -611,7 +628,7 @@ async def performance_matrix(request: Request, key: str, account_id: int, symbol
         run = await _backtest(request, user, key, account_id, symbol, tf, start, end, capital, size_pct,
                               size_mode, quantity, option_expiry, option_lots)
         symbol = run.symbol
-        out[tf] = run.report()["summary"]["all"]
+        out[tf] = run.report(gross_only=run.show_gross)["summary"]["all"]
     return {"symbol": symbol.strip(), "timeframes": out}
 
 
@@ -620,21 +637,24 @@ async def add_instance(request: Request, body: InstanceCreate, user: User = Depe
     """Run a code-defined deployment on one of your broker accounts, symbol and timeframe.
     Starts stopped."""
     runner = _runner(request)
-    if not owns(user, await store.get_account(body.account_id)):
+    account = await store.get_account(body.account_id)
+    if not owns(user, account):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")
-    if body.deployment_key in SIDES:
+    if body.deployment_key in SIDES or body.deployment_key == OPTIONS_ARM_KEY:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Add these legs using Auto CE + PE")
     if body.deployment_key == HEDGE_KEY:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The opening strategies manage this hedge instance automatically")
     symbol = body.symbol.strip()
     _check_timeframe(runner, body.deployment_key, body.timeframe)
+    dep = runner.deployments[body.deployment_key]
+    if dep.strategy.paper_only and account.broker != "paper":
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This strategy requires a paper account")
     warning = await _check_symbol(runner, body.account_id, symbol, body.deployment_key)
 
     existing = await _conflict(body.account_id, body.deployment_key, symbol, body.timeframe)
     if existing is not None and existing.status != "archived":
         raise HTTPException(status.HTTP_409_CONFLICT,
                             f"{body.deployment_key} already runs on {symbol} {body.timeframe} (#{existing.id})")
-    dep = runner.deployments[body.deployment_key]
     sizing = _sizing(body, None, dep.settings(), dep, timeframe=body.timeframe)
     async with db.session() as s, s.begin():
         if existing is not None:  # bring the archived one back, with its history
@@ -659,6 +679,9 @@ async def arm_opening_option_pair(request: Request, body: OpeningOptionPairCreat
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Auto CE + PE requires a FYERS or Arrow account")
     runner = _runner(request)
     _deployment(runner, body.deployment_key)
+    if body.deployment_key == OPTIONS_ARM_KEY:
+        row = await _arm_green_options(runner, body)
+        return {"strategies": [_instance_dict(row, runner)]}
     if body.deployment_key != AUTO_OPTION_PAIR_KEY:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This strategy has no auto option pair")
     if body.timeframe is not None:
@@ -673,6 +696,57 @@ async def arm_opening_option_pair(request: Request, body: OpeningOptionPairCreat
     except ValueError as e:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
     return {"strategies": [_instance_dict(row, runner) for row in rows]}
+
+
+async def _arm_green_options(runner: StrategyRunner, body: OpeningOptionPairCreate) -> StrategyInstance:
+    dep = _deployment(runner, OPTIONS_ARM_KEY)
+    timeframe = body.timeframe or dep.timeframe
+    _check_timeframe(runner, dep.key, timeframe)
+    symbol = dep.symbol
+    assert symbol is not None
+    service = runner.service(body.account_id)
+    if service is None or service.name not in EXECUTION_BROKERS:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This arm requires a FYERS or Arrow account")
+    broker = broker_or_503(service)
+    async with runner.opening_options.locks[body.account_id]:
+        instance = await _conflict(body.account_id, dep.key, symbol, timeframe)
+        if instance is not None and instance.id in runner.running:
+            raise HTTPException(status.HTTP_409_CONFLICT, "This option strategy is already armed on the account")
+        async with broker_errors():
+            chain = await broker.get_option_contracts(symbol)
+        today = datetime.now(IST).date()
+        expiry = min((c.expiry for c in chain if c.expiry >= today), default=None)
+        units = {}
+        for side in ("ce", "pe"):
+            quantity, lots = getattr(body, f"{side}_quantity"), getattr(body, f"{side}_lots")
+            sizes = {c.lot for c in chain if c.expiry == expiry and c.kind == side.upper()}
+            if len(sizes) != 1 or not next(iter(sizes)):
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Cannot verify the {side.upper()} lot size")
+            lot = sizes.pop()
+            if quantity is not None and lots is not None:
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Set either lots or units per leg")
+            if quantity is None and lots is not None:
+                quantity = lots * lot
+            if quantity is not None and (quantity > MAX_UNITS or quantity % lot):
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                    f"{side.upper()} units must be a multiple of {lot} and at most {MAX_UNITS}")
+            units[side] = quantity
+        async with db.session() as session, session.begin():
+            if instance is None:
+                row = StrategyInstance(account_id=body.account_id, deployment_key=dep.key, symbol=symbol,
+                                       timeframe=timeframe, status="stopped", **dep.settings())
+                session.add(row)
+            else:
+                row = await session.get(StrategyInstance, instance.id)
+                row.status, row.last_error = "stopped", None
+            row.strategy_state = {**(row.strategy_state or {}), "option_arm_units": units}
+            await session.flush()
+        try:
+            await runner.start(row.id, manual_start=True)
+        except (StrategyError, ValueError, OrderError) as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+        async with db.session() as session:
+            return await session.get(StrategyInstance, row.id)
 
 
 @router.post("/stop-all")
@@ -761,6 +835,8 @@ async def update_instance(request: Request, instance_id: int, body: InstanceUpda
     row = await _get(instance_id, user)
     if row.deployment_key == HEDGE_KEY:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The opening strategies manage this hedge instance automatically")
+    if row.deployment_key == OPTIONS_ARM_KEY:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Use the CE + PE arm panel to configure per-leg units")
     if row.deployment_key in SIDES:
         if body.symbol is not None or body.timeframe is not None:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -894,6 +970,10 @@ async def stop_instance(request: Request, instance_id: int, user: User = Depends
             except ValueError as e:
                 raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
         else:
+            live = runner.running.get(row.id)
+            if row.deployment_key == OPTIONS_ARM_KEY and live and (live.positions or live.pending_order_ids or live.unknown_submission_ids):
+                raise HTTPException(status.HTTP_409_CONFLICT,
+                                    "Wait for the protected option position and outstanding orders to close before stopping")
             await runner.stop(instance_id)
     return _instance_dict(await _get(instance_id, user), runner)
 
@@ -942,6 +1022,10 @@ async def latency_summary(instance_id: int,
     dispatch = [value for row in rows
                 if type(value := (row.timings or {}).get("tick_to_broker_dispatch_ms")) in (int, float)
                 and 0 <= value < float("inf")]
+    arrow_sdk = [value / 1_000_000 for row in rows
+                 if (timings := row.timings or {}).get("submission_arrow_sdk_timing_origin") == "decision"
+                 and type(value := timings.get("submission_signal_to_arrow_sdk_start_ns")) in (int, float)
+                 and 0 <= value < float("inf")]
     return LatencySummary(
         window_signals=len(rows),
         measured_signals=measured,
@@ -950,6 +1034,10 @@ async def latency_summary(instance_id: int,
             **_latency_metric(dispatch).model_dump(),
             p99_ms=round(_percentile(dispatch, 0.99), 3) if dispatch else None,
         ),
+        decision_to_arrow_sdk=DispatchLatencyMetric(
+            **_latency_metric(arrow_sdk).model_dump(), p99_ms=round(_percentile(arrow_sdk, 0.99), 3),
+        ) if arrow_sdk else None,
+        arrow_sdk_within_1ms=sum(value <= 1 for value in arrow_sdk) if arrow_sdk else None,
         acknowledgement=_latency_metric(values["acknowledgement"]),
         fill=_latency_metric(values["fill"]),
     )

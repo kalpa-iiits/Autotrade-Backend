@@ -409,6 +409,7 @@ class StrategyContext:
             tuple[Callable[[], Awaitable[None]], asyncio.Future[None]]
         ] = asyncio.Queue(maxsize=1)
         self._crossover_dispatcher: asyncio.Task[None] | None = None
+        self._queue_arrow_entries = False
         self._crossover_decision: tuple[int, datetime] | None = None
 
     @property
@@ -1004,10 +1005,12 @@ class StrategyContext:
         else:
             await action
 
-    def start_crossover_dispatcher(self) -> None:
+    def start_crossover_dispatcher(self, *, include_entries: bool = False) -> None:
+        self._queue_arrow_entries = include_entries
         if self._crossover_dispatcher is not None:
             return
-        # One lane per leg. A stalled CE admission or acknowledgement never holds PE's lane.
+        # One lane per instance. Crossover uses a separate instance per leg, while the
+        # Green-Candle Arm shares one lane across both candidates.
         self._crossover_dispatcher = asyncio.create_task(
             self._dispatch_crossover_actions(), name=f"crossover-arm-{self._inst.id}",
         )
@@ -1051,8 +1054,9 @@ class StrategyContext:
                 if wake_on_finish and self._runner.running.get(inst.id) is inst and inst.ticks.empty():
                     inst.enqueue(Clock(utcnow()))
 
-        if name == "exit" and self._crossover_dispatcher is not None:
-            self._crossover_decision = (monotonic_ns(), utcnow())
+        if self._crossover_dispatcher is not None and (name == "exit" or self._queue_arrow_entries):
+            if name == "exit":
+                self._crossover_decision = (monotonic_ns(), utcnow())
             loop = asyncio.get_running_loop()
             done = loop.create_future()
             self._opening_actions[name] = done
@@ -1203,6 +1207,46 @@ class StrategyContext:
                 .group_by(OrderRecord.symbol)
             )
             return dict(rows.all())
+
+    async def paper_session_fills(self, day: date, *, entry_side: Side = Side.SELL) -> tuple[list[Fill], int]:
+        """Recover this strategy's fills and the current simulated position for its symbol."""
+        service = self._runner.service(self._inst.account_id)
+        if service is None or service.name != "paper":
+            raise OrderError("This strategy requires a paper account")
+        start = datetime.combine(day, time.min, IST)
+        orders = select(StrategySignal.order_id).where(
+            StrategySignal.instance_id == self._inst.id, StrategySignal.outcome == "placed",
+        )
+        query = select(Fill).where(
+            Fill.account_id == self._inst.account_id, Fill.symbol == self.symbol,
+            Fill.order_id.in_(orders),
+        )
+        async with db.session() as session:
+            prior = await session.scalar(query.where(Fill.filled_at < start)
+                                         .order_by(Fill.filled_at.desc(), Fill.id.desc()).limit(1))
+            current = list(await session.scalars(
+                query.where(Fill.filled_at >= start, Fill.filled_at < start + timedelta(days=1))
+                .order_by(Fill.filled_at, Fill.id)
+            ))
+        positions = await service.require().get_positions()
+        quantity = sum(p.quantity for p in positions if p.symbol == self.symbol)
+        return ([prior] if prior is not None and prior.side == entry_side.value else []) + current, quantity
+
+    async def session_order_fills(self, day: date) -> list[tuple[str, str, Side, int, float | None]]:
+        """Recover cumulative fills for orders owned by this strategy in the session."""
+        start = datetime.combine(day, time.min, IST)
+        owned = select(StrategySignal.order_id).where(StrategySignal.instance_id == self._inst.id)
+        async with db.session() as session:
+            rows = (await session.execute(
+                select(OrderRecord.id, OrderRecord.symbol, OrderRecord.side,
+                       OrderRecord.filled_quantity, OrderRecord.filled_price)
+                .where(OrderRecord.account_id == self._inst.account_id, OrderRecord.id.in_(owned),
+                       OrderRecord.created_at >= start, OrderRecord.created_at < start + timedelta(days=1),
+                       OrderRecord.filled_quantity > 0)
+                .order_by(OrderRecord.created_at, OrderRecord.id)
+            )).all()
+        return [(order_id, symbol, Side(side), quantity, float(price) if price is not None else None)
+                for order_id, symbol, side, quantity, price in rows]
 
     async def broker_position_quantity(self, symbol: str, product: Product) -> int:
         """Read the exact broker product position before submitting a closing order."""
@@ -3625,6 +3669,8 @@ class StrategyRunner:
             if dep.strategy.keep_running_on_reconciliation_error:
                 raise ReconciliationDeferred("Broker account is unavailable for reconciliation")
             raise StrategyError("Its broker account is not available (deleted?)")
+        if dep.strategy.paper_only and service.name != "paper":
+            raise StrategyError("This strategy requires a paper account")
         brokers = dep.strategy.required_execution_brokers
         if brokers and service.name not in brokers:
             names = " or ".join(broker.upper() for broker in brokers)
@@ -4967,6 +5013,8 @@ class StrategyRunner:
         if filled and (observe := getattr(inst.strategy, "on_opening_ema_order", None)) is not None:
             pending = self._pending_submissions.get((inst.account_id, order.client_order_id))
             observe(order, pending.signal.reason if pending is not None else None)
+        if filled and (observe_fill := getattr(inst.strategy, "on_session_order_fill", None)) is not None:
+            observe_fill(order)
         if (new > 0 or basis_recovered) and inst.worker is not None and not inst.worker.done():
             # A partial fill or its later pricing can make more units eligible for protection.
             inst.enqueue(Clock(utcnow()))
@@ -6722,8 +6770,11 @@ class StrategyRunner:
             if (not closing and inst.config.deployment_key in SIDES
                     and not self.opening_options.entry_enabled(inst.config)):
                 raise OrderError("The auto option leg was disarmed before dispatch")
-            if opening and not closing and (self._shutting_down or self.running.get(inst.id) is not inst):
-                raise OrderError("The opening strategy stopped before entry dispatch")
+            if (not closing and (opening or (service.name == "arrow" and inst.strategy is not None
+                                            and inst.strategy.inline_arrow_dispatch))
+                    and (self._shutting_down or self.running.get(inst.id) is not inst)):
+                raise OrderError("The opening strategy stopped before entry dispatch" if opening
+                                 else "The option strategy stopped before entry dispatch")
             if not closing and basket_entry is not None:
                 if not basket_entry(side, quantity):
                     raise OrderError("The EMA basket stopped or its exposure changed before entry dispatch")
