@@ -133,6 +133,7 @@ def test_live_arm_uses_percent_body_and_updates_trail_after_the_bar(monkeypatch)
         await ctx.tick(7, 1, PE, 100)
         assert ctx.positions == {PE: 130}
         await ctx.tick(7, 6, PE, 140)
+        assert ctx.strategy.stop == 92
         await ctx.tick(7, 8, PE, 110)
         assert ctx.positions == {PE: 130}
         await ctx.tick(7, 10, PE, 120)

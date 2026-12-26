@@ -24,7 +24,7 @@ STRIKE_STEP = 100
 MIN_PREMIUM, MAX_PREMIUM = 75, 600
 MIN_RED_BODY = 4
 WARMUP = 6 * MINUTE
-INITIAL_STOP, TRAIL_ACTIVATION, TRAIL_DISTANCE = 10, 40, 10
+INITIAL_STOP, TRAIL_ACTIVATION, TRAIL_DISTANCE = 8, 40, 10
 DAILY_TRADE_LIMIT = 35
 STOP_REASON = "Option premium stop"
 ARROW_BOOK_AGE_MS = 1_000
@@ -129,7 +129,8 @@ class NiftyGreenCandleOptionArm(Strategy):
                 "Hold one position across both legs. If both signal, choose the larger percentage body. A tie goes to CE.",
             ]},
             {"kind": "exit", "title": "Premium exits", "conditions": [
-                "Start 10 points below the entry fill. At +40 points, trail 10 points below the highest premium using completed 5-second bars. The stop only moves up.",
+                f"Start {INITIAL_STOP} points below the entry fill. At +{TRAIL_ACTIVATION} points, trail "
+                f"{TRAIL_DISTANCE} points below the highest premium using completed 5-second bars. The stop only moves up.",
                 "There is no fixed target. Exit on the stop, at the 30-minute holding limit, or at 15:20 IST, whichever comes first. Intraday orders only.",
             ]},
             {"kind": "risk", "title": "Trade limits", "conditions": [

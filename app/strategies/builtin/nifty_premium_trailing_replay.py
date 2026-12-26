@@ -32,7 +32,8 @@ PRIVATE_ARCHIVE = WORKSPACE / "autotrade_replay_data"
 
 OPTION_NOTE = "Replay the live red-candle premium trailing rules on traded 5-second CE and PE bars, rolling to the nearest weekly expiry."
 SPOT_NOTE = ("Buy NIFTY spot after a red one-minute candle of at least 4 index points. "
-             "The 10-point initial stop trails 10 points behind the high after +40, using completed five-second bars.")
+             f"The {INITIAL_STOP}-point initial stop trails {TRAIL_DISTANCE} points behind the high "
+             f"after +{TRAIL_ACTIVATION}, using completed five-second bars.")
 
 Bars = dict[datetime, Candle]
 Entry = tuple[SimTrade, Bars]
@@ -336,7 +337,8 @@ async def replay_spot(broker: Broker, dep: Deployment, symbol: str, timeframe: s
         f"({len(archive_dates)} archive, {len(days) - len(archive_dates)} broker). Coverage can be partial",
         "Archive data uses native five-second candles or aggregates recorded one-second candles. Index observations require prices, regardless of reported volume",
         "After six opening minutes, buy at the next minute open after a red NIFTY spot candle of at least 4 index points with all twelve observed five-second bars",
-        "Hold one position. Start with a 10-point stop and trail 10 points below the high after +40, based on completed five-second bars. There is no fixed target",
+        f"Hold one position. Start {INITIAL_STOP} points below entry and trail {TRAIL_DISTANCE} points below "
+        f"the high after +{TRAIL_ACTIVATION}, based on completed five-second bars. There is no fixed target",
         "Stop gaps fill at the observed open. Exit by the 30-minute holding limit or at 15:20 IST. If the scheduled bar is missing, use the next same-session open or the last observed close as a proxy",
         "Pause entries at 35 trades per day. Gross fills exclude brokerage, taxes and slippage",
     )
@@ -369,7 +371,8 @@ async def replay_weekly_options(broker: Broker, dep: Deployment, symbol: str, ti
         "Coverage can be partial. Sessions without both contracts are excluded",
         "Fix the 200-point ITM pair from the nearest listed 100-point ATM at each expiry week's first spot open. Ties round up. Use red one-minute premium candles with all twelve traded bars and enter at the next observed opening bar",
         "One position across CE and PE. The larger percentage body wins, with CE first on ties",
-        "10-point initial stop, then trail 10 points below the peak after +40 using completed 5-second bars. Stop gaps fill at the open; other stop touches fill at the active stop",
+        f"{INITIAL_STOP}-point initial stop, then trail {TRAIL_DISTANCE} points below the peak after "
+        f"+{TRAIL_ACTIVATION} using completed 5-second bars. Stop gaps fill at the open; other stop touches fill at the active stop",
         "Exit after 30 minutes or at 15:20 IST. If the scheduled bar is untraded, use the next traded open or the last traded close as a proxy",
         "Pause entries at 35 trades per day. Gross fills exclude fees, taxes and slippage",
     )
