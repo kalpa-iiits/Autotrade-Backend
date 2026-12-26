@@ -70,6 +70,18 @@ def connect_arrow(client, monkeypatch):
     return account_id, sdk, runtime(client, account_id).service.broker
 
 
+def test_arrow_funds_returns_scalar_margins(client, monkeypatch):
+    account_id, sdk, _ = connect_arrow(client, monkeypatch)
+    monkeypatch.setattr(sdk, "get_user_limits", lambda: {"margin": {
+        "usableMargin": "1250.50", "usedMargin": 0, "segmentBreakdown": {"NFO": "300"},
+        "unavailable": "", "nonFinite": "NaN",
+    }}, raising=False)
+
+    response = client.get(f"/api/accounts/{account_id}/funds", headers=AUTH)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"cash": 1250.50, "limits": {"usableMargin": 1250.50, "usedMargin": 0}}
+
+
 @pytest.mark.parametrize("fill_path", ["order_stream", "order_book"])
 def test_strategy_routes_and_reconciles_arrow_fills(deploy, monkeypatch, fill_path):
     deployment = dep(key="arrow-execution", symbol=CALL, quantity=65, max_position=130)

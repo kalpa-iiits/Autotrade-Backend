@@ -11,6 +11,7 @@ from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from functools import partial
+from math import isfinite
 from threading import Barrier, current_thread
 from time import monotonic_ns
 from zoneinfo import ZoneInfo
@@ -733,6 +734,15 @@ class ArrowBroker(Broker):
     async def get_funds(self) -> dict:
         result = await self._read(self._client.get_user_limits)
         margin = result.get("margin", {})
-        cash = margin.get("usableMargin")
-        return {"cash": float(cash) if cash not in (None, "") else None,
-                "limits": {key: float(value) for key, value in margin.items() if value not in (None, "")}}
+        limits = {}
+        # Arrow also includes structured margin breakdowns. This endpoint exposes scalar totals.
+        for key, value in margin.items():
+            if type(value) not in (int, float, str) or value == "":
+                continue
+            try:
+                amount = float(value)
+            except (ValueError, OverflowError):
+                continue
+            if isfinite(amount):
+                limits[key] = amount
+        return {"cash": limits.get("usableMargin"), "limits": limits}
