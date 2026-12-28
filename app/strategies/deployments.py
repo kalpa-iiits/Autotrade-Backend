@@ -15,6 +15,7 @@ try a strategy without real money, run it on a paper account.
 
 from dataclasses import replace
 
+from app.strategies.builtin.ema5 import Ema5
 from app.strategies.builtin.nifty_0922_auto_options import Nifty0922AutoOptionBreakout
 from app.strategies.builtin.nifty_adaptive_premium_reset_13l import (
     NiftyAdaptivePremiumReset13LStrategy,
@@ -170,5 +171,14 @@ DEPLOYMENTS: list[Deployment] = [
         max_orders_per_day=200,
         backtest_initial_capital=1_000_000,
         backtest_fixed_quantity=65,
+    ),
+    Deployment(
+        key="5-ema",
+        label="5 ema",
+        strategy=Ema5,
+        quantity=1,
+        max_order_qty=1_800,
+        max_position=1_800,
+        max_orders_per_day=100_000,
     ),
 ]

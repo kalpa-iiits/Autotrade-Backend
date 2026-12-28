@@ -757,7 +757,7 @@ class StrategyContext:
                 await self._runner._cancel_unfilled(inst, order_id, reason)
 
     async def close_position(
-        self, symbol: str, quantity: int, reason: str, *, product: Product = Product.INTRADAY,
+        self, symbol: str, quantity: int, reason: str, *, product: Product | None = Product.INTRADAY,
         buffered: bool = False, submit_before: datetime | None = None,
     ) -> None:
         """Close a signed strategy position, rechecking that the order reduces exposure."""

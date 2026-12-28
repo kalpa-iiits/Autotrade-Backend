@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 from sqlalchemy import select
 
-from app.brokers.base import Depth, OptionContract
+from app.brokers.base import Candle, Depth, OptionContract
 from app.core.config import settings
 from app.core.market import IST
 from app.core.preflight import check_0922_option_chart_migration
@@ -332,6 +332,54 @@ def test_all_production_deployments_allow_the_shared_position_ceiling():
     assert live
     assert all(d.max_position == 1_800 for d in live)
     assert all((d.max_order_qty or d.quantity) >= 1_800 for d in live)
+
+
+def test_ema5_requires_first_cross_and_takes_profit_from_the_actual_fill(deploy, monkeypatch):
+    deployment = next(d for d in deployments.DEPLOYMENTS if d.key == "5-ema")
+    client = deploy(replace(deployment, symbol=SYM))
+    catalog = client.get("/api/strategies/catalog/5-ema", headers=AUTH).json()
+    assert catalog["label"] == "5 ema"
+
+    broker = runtime(client).service.broker
+    start = datetime(2026, 12, 18, 10, tzinfo=IST)
+    history = [Candle(start - timedelta(minutes=minute), 100, 100, 100, 100) for minute in range(5, 0, -1)]
+    history.append(Candle(start, 80, 80, 80, 80))  # The minute in progress cannot change the EMA.
+    monkeypatch.setattr("app.strategies.builtin.ema5.utcnow", lambda: start)
+    monkeypatch.setattr(broker, "get_history", AsyncMock(return_value=history))
+    row = start_strategy(client, deployment.key)
+    runner = client.app.state.strategy_runner
+
+    async def send(price, second, fill_price=None):
+        broker.prices[SYM] = price if fill_price is None else fill_price
+        await runner.on_tick(ACCOUNT, SYM, price, at=start + timedelta(seconds=second))
+        await runner.drain()
+
+    run(client, send, 98.0, 0)
+    run(client, send, 100.25, 1)
+    run(client, send, 99.50, 2)
+    assert not broker.orders
+
+    run(client, send, 99.0, 3, 99.25)
+    assert [order.side for order in broker.orders.values()] == [Side.BUY]
+    run(client, send, 80.0, 4)
+    run(client, send, 104.24, 5)
+    assert len(broker.orders) == 1
+
+    stopped = client.post(f"/api/strategies/{row['id']}/stop", headers=AUTH)
+    assert stopped.status_code == 200, stopped.text
+    start_strategy(client, deployment.key)
+    run(client, send, 104.25, 6)
+    assert [order.side for order in broker.orders.values()] == [Side.BUY, Side.SELL]
+    run(client, send, 90.0, 7)
+    run(client, send, 95.0, 8)
+    run(client, send, 94.0, 9)
+    assert [order.side for order in broker.orders.values()] == [Side.BUY, Side.SELL, Side.BUY, Side.SELL, Side.BUY]
+
+    run(client, send, 99.0, 60)  # The completed close at 94 moves the EMA from 100 to 98.
+    run(client, send, 97.5, 61)
+    assert len(broker.orders) == 6
+    run(client, send, 97.0, 62)
+    assert len(broker.orders) == 7
 
 
 def test_0922_option_chart_migration_requires_legacy_strategy_to_be_flat(deploy):

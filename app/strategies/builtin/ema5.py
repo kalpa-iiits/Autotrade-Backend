@@ -1,0 +1,110 @@
+from datetime import datetime
+from math import isfinite
+
+from app.brokers import OrderError
+from app.core.db import utcnow
+from app.strategies.backtest import BacktestContext
+from app.strategies.base import Bar, Strategy, Tick
+from app.strategies.instruments import ARROW_FUTURE, OPTION_SYMBOL
+
+EMA_PERIOD = 5
+ENTRY_POINTS = 1.0
+TARGET_POINTS = 5.0
+
+
+class Ema5(Strategy):
+    name = "ema5"
+    description = "Buy one point below the one-minute EMA(5) after the first downward crossover. Take profit at +5 points."
+    tags = ("Long only", "Moving averages")
+    timeframes = ("1m",)
+    default_timeframe = "1m"
+    default_instrument_lot = True
+    primary_symbol_only = True
+    track_primary_entry_fill = True
+    backtest_note = "Historical candles approximate intraminute price moves and the order in which levels are reached."
+
+    @classmethod
+    def uses_instrument_lot(cls, symbol: str) -> bool:
+        return bool(OPTION_SYMBOL.search(symbol) or symbol.endswith("FUT") or ARROW_FUTURE.fullmatch(symbol))
+
+    @classmethod
+    def rules(cls, params: Strategy.Params) -> list[dict]:
+        return [
+            {"kind": "filter", "title": "EMA(5)", "conditions": [
+                "Use completed one-minute closes of the selected instrument. Warm up with at least five closes.",
+                "When starting flat, wait for live price to cross from at or above the EMA to below it.",
+            ]},
+            {"kind": "entry_long", "title": "Buy", "conditions": [
+                "Once armed, buy when live price is at least 1 point below the EMA and the position is flat.",
+                "After taking profit, the same entry level applies without another crossover.",
+            ]},
+            {"kind": "exit", "title": "Take profit", "conditions": [
+                "Submit a sell to close when live price reaches 5 points above the average entry fill.",
+                "No stop-loss.",
+            ]},
+        ]
+
+    async def on_start(self) -> None:
+        self._ema: float | None = None
+        self._closes = 0
+        self._previous_price: float | None = None
+        self._last_tick: datetime | None = None
+        self._armed = self.ctx.position > 0
+        self._backtest = isinstance(self.ctx, BacktestContext)
+        if self._backtest:
+            return
+
+        cutoff = utcnow().replace(second=0, microsecond=0)
+        try:
+            candles = await self.ctx.history("1", days=7)
+        except OrderError as error:
+            self.ctx.log(f"EMA history unavailable, warming up from live candles: {error}")
+        else:
+            closes = {candle.start: candle.close for candle in candles if candle.start < cutoff}
+            for _, close in sorted(closes.items()):
+                self._add_close(close)
+
+    def _add_close(self, close: float) -> None:
+        if isfinite(close) and close > 0:
+            self._ema = close if self._ema is None else self._ema + (close - self._ema) * (2 / (EMA_PERIOD + 1))
+            self._closes += 1
+
+    async def on_bar(self, bar: Bar) -> None:
+        self._add_close(bar.close)
+
+    async def on_tick(self, tick: Tick) -> None:
+        if tick.symbol != self.ctx.symbol or not isfinite(tick.price) or tick.price <= 0:
+            return
+        if self._last_tick is not None and tick.at < self._last_tick:
+            return
+        self._last_tick = tick.at
+        # Only the close is needed, so ticks from the first partial minute are usable.
+        await super().on_tick(tick)
+
+        ema = self._ema
+        previous = self._previous_price
+        ema_ready = ema is not None and self._closes >= EMA_PERIOD
+        self._previous_price = tick.price if ema_ready else None
+        position = self.ctx.position
+        if position > 0:
+            self._armed = True
+        elif ema_ready and previous is not None and previous >= ema > tick.price:
+            self._armed = True
+
+        if not self._backtest and self.ctx.order_pending:
+            return
+        if position > 0:
+            if self._backtest:
+                entry = self.ctx.average_entry_price
+            else:
+                fill = self.ctx.symbol_entry_fill(self.ctx.symbol)
+                entry = fill[0] if fill is not None else None
+            if entry is not None and round(tick.price - entry, 9) >= TARGET_POINTS:
+                reason = "5-point EMA take profit"
+                if self._backtest:
+                    await self.ctx.exit(reason=reason)
+                else:
+                    await self.ctx.close_position(self.ctx.symbol, position, reason, product=None)
+        elif position == 0 and self._armed and ema_ready and round(ema - tick.price, 9) >= ENTRY_POINTS:
+            if self._backtest or self.ctx.entry_orders_available:
+                await self.ctx.buy(reason="Live price at least 1 point below EMA(5)")
