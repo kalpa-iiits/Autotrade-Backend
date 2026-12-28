@@ -112,7 +112,7 @@ class NiftyRedCandleShort(Strategy):
             ]},
             {"kind": "exit", "title": "Trade exits", "conditions": [
                 "The stop is 3 points below entry and the target is 40 points above entry.",
-                "Paper orders use simulated tick prices. Close any remaining position at 15:30 IST.",
+                "Paper fills use Zerodha's last traded price. Close any remaining position at 15:30 IST.",
             ]},
             {"kind": "risk", "title": "Daily loss cutoff", "conditions": [
                 "At each one-minute close, stop for the session at −75 points of realized plus open P&L.",

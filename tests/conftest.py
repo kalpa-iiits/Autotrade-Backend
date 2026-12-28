@@ -41,6 +41,8 @@ def no_real_brokers(monkeypatch):
     def guarded(settings_, broker, *args, **kwargs):
         if broker != "paper":
             raise MissingCredentials(f"Real {broker} connections are disabled in tests")
+        # Existing order and strategy tests control their local paper broker's prices.
+        kwargs.pop("paper_market_data", None)
         return create_broker(settings_, broker, *args, **kwargs)
 
     monkeypatch.setattr(registry, "create_broker", guarded)

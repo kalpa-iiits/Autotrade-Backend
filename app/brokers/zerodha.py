@@ -14,6 +14,7 @@ import logging
 import re
 import struct
 from datetime import date, datetime, time
+from time import monotonic
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
@@ -142,10 +143,13 @@ class ZerodhaBroker(Broker):
         self._token_of: dict[str, int] = {}
         self._symbol_of: dict[int, str] = {}
         self._subscribed: set[int] = set()
-        self._instrument_cache: tuple[date, list[Instrument]] | None = None
+        self._instrument_cache: dict[str, tuple[date, list[Instrument]]] = {}
         self._derivatives_cache: tuple[date, dict[str, list[OptionContract]], list[Instrument]] | None = None
         self._derivatives_lock = asyncio.Lock()
         self._spec_cache: dict[str, tuple[date, dict[str, tuple[float, int]]]] = {}  # exchange -> symbol -> (tick, lot)
+        self._quote_lock = asyncio.Lock()
+        self._next_quote_at = 0.0
+        self._quote_cache: dict[str, dict] = {}
 
     # ---------- lifecycle ----------
 
@@ -243,8 +247,9 @@ class ZerodhaBroker(Broker):
     async def get_instruments(self, exchange: str = "NSE") -> list[Instrument]:
         exchange = exchange.upper()
         today = datetime.now().date()
-        if self._instrument_cache is not None and self._instrument_cache[0] == today:
-            return self._instrument_cache[1]
+        cached = self._instrument_cache.get(exchange)
+        if cached is not None and cached[0] == today:
+            return cached[1]
         try:
             rows = await asyncio.to_thread(self._kite.instruments, exchange)
         except KiteException as e:
@@ -264,7 +269,7 @@ class ZerodhaBroker(Broker):
                 name=str(row.get("name") or ticker).strip(), kind=kind,
             ))
         instruments.sort(key=lambda item: (item.kind != "index", item.ticker))
-        self._instrument_cache = today, instruments
+        self._instrument_cache[exchange] = today, instruments
         return instruments
 
     async def _symbol_spec(self, symbol: str) -> tuple[float, int] | None:
@@ -439,8 +444,7 @@ class ZerodhaBroker(Broker):
     async def get_depth(
         self, symbol: str, *, stream_max_age: float | None = None,
     ) -> Depth | None:
-        split_symbol(symbol)
-        depth = ((await self._call(self._kite.quote, [symbol])).get(symbol) or {}).get("depth")
+        depth = ((await self.get_quote_snapshots([symbol], refresh=True)).get(symbol) or {}).get("depth")
         if not depth:
             return None
         # Kite: "buy" is the bid side, "sell" the ask side; empty levels have price 0.
@@ -452,6 +456,25 @@ class ZerodhaBroker(Broker):
             bid_quantity=int(bid.get("quantity") or 0) or None,
             ask_quantity=int(ask.get("quantity") or 0) or None,
         )
+
+    async def get_quote_snapshots(self, symbols: list[str], *, refresh: bool = False) -> dict[str, dict]:
+        """Share Kite's one-per-second full-quote budget across callers on this account."""
+        wanted = list(dict.fromkeys(symbols))
+        for symbol in wanted:
+            split_symbol(symbol)
+        async with self._quote_lock:
+            if refresh or monotonic() >= self._next_quote_at:
+                self._quote_cache.clear()
+            result = {symbol: self._quote_cache[symbol] for symbol in wanted if symbol in self._quote_cache}
+            missing = [symbol for symbol in wanted if symbol not in result]
+            for offset in range(0, len(missing), 500):
+                await asyncio.sleep(max(0.0, self._next_quote_at - monotonic()))
+                self._next_quote_at = monotonic() + 1
+                batch = missing[offset:offset + 500]
+                rows = await self._call(self._kite.quote, batch)
+                self._quote_cache = {symbol: rows.get(symbol, {}) for symbol in batch}
+                result.update(self._quote_cache)
+            return {symbol: row for symbol, row in result.items() if row}
 
     async def get_quotes(self, symbols: list[str]) -> dict[str, float]:
         for s in symbols:

@@ -54,7 +54,7 @@ class Settings(BaseSettings):
     max_accounts_per_user: int = 10
     # Starting cash of a new paper account (each can set its own).
     paper_starting_cash: float = 1_000_000.0
-    # Seconds between simulated price ticks from paper accounts.
+    # Seconds between Kite quote polls for paper accounts during background market hours.
     tick_interval: float = 1.0
     # Broker login redirects: register these on your Fyers app / Kite developer console. One
     # URL for every account: the login's `state` says which account it is for.

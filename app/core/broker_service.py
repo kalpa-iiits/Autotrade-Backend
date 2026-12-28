@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from app.accounts.models import BrokerApiUsage
 from app.brokers import Broker, MissingCredentials, OrderError
 from app.brokers.base import OrderListener, StrategyTickListener, TickListener
+from app.brokers.paper import PaperBroker
 from app.core import db
 from app.core.config import Settings
 from app.core.db import utcnow
@@ -380,6 +381,23 @@ class BrokerService:
         }
 
     # ---------- orders ----------
+
+    async def accept_paper_order(
+        self, broker: PaperBroker, req: PlaceOrder, *, priority: bool,
+        on_dispatch: Callable[[], None],
+    ) -> Order:
+        """Admit a new local order inline. The caller binds ownership before publishing it."""
+        if self.name != "paper" or req.client_order_id is not None:
+            raise OrderError("Cached placement requires a new paper order")
+        self._require_same_broker(broker)
+        req = req.model_copy(update={"client_order_id": new_client_order_id()[:broker.client_order_id_length]})
+        await self._orders_limit.acquire(priority=priority)
+
+        def before_submit() -> None:
+            self._require_same_broker(broker)
+            on_dispatch()
+
+        return await broker.submit_cached_order(req, before_submit)
 
     async def place_order(
         self,

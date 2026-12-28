@@ -3,24 +3,28 @@ from math import isfinite
 
 from app.brokers import OrderError
 from app.core.db import utcnow
+from app.orders.schemas import Side
 from app.strategies.backtest import BacktestContext
 from app.strategies.base import Bar, Strategy, Tick
 from app.strategies.instruments import ARROW_FUTURE, OPTION_SYMBOL
 
 EMA_PERIOD = 5
-ENTRY_POINTS = 1.0
-TARGET_POINTS = 5.0
+ENTRY_POINTS = 2.0
+TARGET_POINTS = 3.0
+PAPER_DISPATCH_TARGET_MS = 1.0
 
 
 class Ema5(Strategy):
     name = "ema5"
-    description = "Buy one point below the one-minute EMA(5) after the first downward crossover. Take profit at +5 points."
+    description = (
+        f"Buy {ENTRY_POINTS:g} points below the one-minute EMA({EMA_PERIOD}) after the first downward crossover. "
+        f"Take profit {TARGET_POINTS:g} points above the current EMA({EMA_PERIOD})."
+    )
     tags = ("Long only", "Moving averages")
     timeframes = ("1m",)
     default_timeframe = "1m"
     default_instrument_lot = True
     primary_symbol_only = True
-    track_primary_entry_fill = True
     backtest_note = "Historical candles approximate intraminute price moves and the order in which levels are reached."
 
     @classmethod
@@ -30,16 +34,17 @@ class Ema5(Strategy):
     @classmethod
     def rules(cls, params: Strategy.Params) -> list[dict]:
         return [
-            {"kind": "filter", "title": "EMA(5)", "conditions": [
-                "Use completed one-minute closes of the selected instrument. Warm up with at least five closes.",
+            {"kind": "filter", "title": f"EMA({EMA_PERIOD})", "conditions": [
+                f"Use completed one-minute closes of the selected instrument. Warm up with at least {EMA_PERIOD} closes.",
                 "When starting flat, wait for live price to cross from at or above the EMA to below it.",
             ]},
             {"kind": "entry_long", "title": "Buy", "conditions": [
-                "Once armed, buy when live price is at least 1 point below the EMA and the position is flat.",
+                f"Once armed, buy when live price is at least {ENTRY_POINTS:g} points below the EMA and the position is flat.",
                 "After taking profit, the same entry level applies without another crossover.",
             ]},
             {"kind": "exit", "title": "Take profit", "conditions": [
-                "Submit a sell to close when live price reaches 5 points above the average entry fill.",
+                f"Submit a sell to close when price reaches {TARGET_POINTS:g} points above the EMA({EMA_PERIOD}) "
+                "calculated from completed one-minute candles.",
                 "No stop-loss.",
             ]},
         ]
@@ -93,18 +98,18 @@ class Ema5(Strategy):
 
         if not self._backtest and self.ctx.order_pending:
             return
-        if position > 0:
+        if position > 0 and ema_ready and round(tick.price - ema, 9) >= TARGET_POINTS:
+            reason = f"Take profit at EMA({EMA_PERIOD}) + {TARGET_POINTS:g} points"
             if self._backtest:
-                entry = self.ctx.average_entry_price
+                await self.ctx.exit(reason=reason)
+            elif self.ctx.broker_name == "paper":
+                await self.ctx.submit_paper_tick(Side.SELL, reason, target_ms=PAPER_DISPATCH_TARGET_MS)
             else:
-                fill = self.ctx.symbol_entry_fill(self.ctx.symbol)
-                entry = fill[0] if fill is not None else None
-            if entry is not None and round(tick.price - entry, 9) >= TARGET_POINTS:
-                reason = "5-point EMA take profit"
-                if self._backtest:
-                    await self.ctx.exit(reason=reason)
-                else:
-                    await self.ctx.close_position(self.ctx.symbol, position, reason, product=None)
+                await self.ctx.close_position(self.ctx.symbol, position, reason, product=None)
         elif position == 0 and self._armed and ema_ready and round(ema - tick.price, 9) >= ENTRY_POINTS:
             if self._backtest or self.ctx.entry_orders_available:
-                await self.ctx.buy(reason="Live price at least 1 point below EMA(5)")
+                reason = f"Live price at least {ENTRY_POINTS:g} points below EMA({EMA_PERIOD})"
+                if not self._backtest and self.ctx.broker_name == "paper":
+                    await self.ctx.submit_paper_tick(Side.BUY, reason, target_ms=PAPER_DISPATCH_TARGET_MS)
+                else:
+                    await self.ctx.buy(reason=reason)

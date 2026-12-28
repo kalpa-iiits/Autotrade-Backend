@@ -19,7 +19,7 @@ Brokers (each account is one of these):
 
 | broker | orders | live data | symbol format |
 |---|---|---|---|
-| `paper` (default) | simulated fills | simulated prices | `NSE:SBIN-EQ` |
+| `paper` (default) | simulated fills | Zerodha Kite Connect quotes and candles | `NSE:SBIN-EQ` |
 | `fyers` | Fyers API v3 REST | Fyers data + order sockets | `NSE:SBIN-EQ` |
 | `zerodha` | Kite Connect REST | Kite WebSocket (ticks + order updates) | `NSE:SBIN` |
 
@@ -35,7 +35,13 @@ python -m app.accounts.vault generate-key                        # -> AUTOTRADE_
 python -m app.auth.users create admin   # creates autotrade.db and your first user
 ```
 
-Then sign in at http://127.0.0.1:8000 and add a broker account (start with a paper one).
+Then sign in at http://127.0.0.1:8000. For paper trading, add a Paper account and log in to a
+Zerodha account with Kite Connect market-data access under the same app user. Select the Paper
+account for orders and strategies. If several Zerodha accounts are connected, the paper feed
+uses the one with the lowest account ID. Paper orders and balances stay in the simulator.
+Fills use the last traded price from a recent Kite quote. Market orders require a current
+quote, and pending orders pause matching when current quotes are unavailable.
+
 Upgrading from the single-broker version: your `AUTOTRADE_BROKER` / `AUTOTRADE_FYERS_*` /
 `AUTOTRADE_ZERODHA_*` / `AUTOTRADE_API_TOKEN` settings are ignored now (the server logs their
 names). Existing orders and trades move to an "Imported (...)" account owned by the first user:
@@ -296,8 +302,8 @@ to the open position for that account + symbol:
   opens a new position the other way (e.g. SELL 15 while LONG 10 → close, then SHORT 5)
 
 `GET /api/trades/open` (all your accounts, or `?account_id=`) includes `unrealized_pnl` for
-symbols the account's broker is streaming prices for (paper: all; Fyers/Zerodha: symbols someone
-is subscribed to on that account's tickers socket). Without a recent price it is `null` and
+symbols receiving price updates. Paper accounts poll Zerodha for subscribed symbols and symbols
+with paper orders or positions. Without a recent price it is `null` and
 counted in `totals.unpriced`. `GET /api/trades/closed` takes
 `account_id`, `symbol`, `since`, `until` (ISO 8601 close time) and `limit`; its totals (count,
 realized P&L, wins, losses, win rate) cover every match, not just the page. P&L is before
@@ -305,8 +311,8 @@ brokerage, charges and taxes. Only orders this app sees are tracked; trades plac
 before the app connects (or an existing broker position) are not imported.
 
 The file is created with owner-only permissions (it holds password hashes and encrypted broker
-credentials). Paper-broker cash and the simulated broker positions (`/api/accounts/{id}/positions`) are still in memory
-and reset on restart; the `positions` table above keeps its trade history.
+credentials). The Zerodha-fed paper simulator rebuilds its virtual cash and positions from the
+recorded fills when it reconnects or restarts.
 
 Manage users:
 
@@ -408,7 +414,7 @@ recorded orders are the durable simulation history.
 | `sma_crossover` | fast/slow moving average cross on bar closes; long-only or with shorts |
 
 Strategies can read the broker's candle history with `await self.ctx.history("D" or "1", days=...)`
-(Fyers, Zerodha; the paper broker makes up candles for its own symbols).
+(Paper accounts use their Zerodha data source.)
 
 **Writing a strategy:** add a module under `app/strategies/builtin/` with a `Strategy`
 subclass, then add a `Deployment` for it in `deployments.py`. See `app/strategies/base.py`

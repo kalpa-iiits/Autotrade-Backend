@@ -1,9 +1,14 @@
 import logging
+from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from app.brokers.base import Broker, MissingCredentials, OrderError
 from app.brokers.paper import PaperBroker
 from app.core.config import Settings
+
+if TYPE_CHECKING:
+    from app.brokers.zerodha import ZerodhaBroker
 
 log = logging.getLogger(__name__)
 
@@ -15,12 +20,18 @@ def create_broker(
     options: dict,
     access_token: str | None = None,
     account_id: int | None = None,
+    paper_market_data: Callable[[], "ZerodhaBroker"] | None = None,
 ) -> Broker:
     """Build one account's broker from its (decrypted) credentials, options and today's
     access token. Raises MissingCredentials until it can connect (not logged in today ...)."""
     # Real brokers are imported lazily so paper accounts work without their SDKs.
     if broker == "paper":
-        return PaperBroker(options.get("starting_cash", settings.paper_starting_cash), settings.tick_interval)
+        cash = options.get("starting_cash", settings.paper_starting_cash)
+        if paper_market_data is None:
+            return PaperBroker(cash, settings.tick_interval)
+        from app.brokers.zerodha_paper import ZerodhaPaperBroker
+
+        return ZerodhaPaperBroker(cash, settings.tick_interval, paper_market_data)
     if broker == "fyers":
         from app.brokers.fyers import FyersBroker
 

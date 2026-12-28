@@ -174,7 +174,7 @@ DEPLOYMENTS: list[Deployment] = [
     ),
     Deployment(
         key="5-ema",
-        label="5 ema",
+        label="5 EMA",
         strategy=Ema5,
         quantity=1,
         max_order_qty=1_800,

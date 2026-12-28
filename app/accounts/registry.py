@@ -8,27 +8,38 @@ The strategy runner is shared; each instance runs on one account.
 
 import asyncio
 import logging
+from collections.abc import Callable
 from typing import TYPE_CHECKING
+
+from sqlalchemy import select
 
 from app.accounts import store
 from app.accounts.models import BrokerAccount
 from app.accounts.vault import VaultError
 from app.brokers import Broker, MissingCredentials, create_broker
 from app.brokers.base import immediate_order_listener
-from app.core.broker_service import BrokerService
+from app.core import db
+from app.core.broker_service import BrokerNotConnected, BrokerService
 from app.core.config import Settings
 from app.core.connections import ConnectionManager
-from app.orders.schemas import Order
+from app.orders.models import OrderRecord
+from app.orders.schemas import Order, Side
 from app.trades.ledger import TradeLedger
+from app.trades.models import Fill
 
 if TYPE_CHECKING:
+    from app.brokers.zerodha import ZerodhaBroker
+    from app.brokers.zerodha_paper import ZerodhaPaperBroker
     from app.strategies.runner import StrategyRunner
 
 log = logging.getLogger(__name__)
 
 
 class AccountRuntime:
-    def __init__(self, account: BrokerAccount, settings: Settings, runner: "StrategyRunner | None") -> None:
+    def __init__(
+        self, account: BrokerAccount, settings: Settings, runner: "StrategyRunner | None",
+        paper_market_data: Callable[[], "ZerodhaBroker"] | None = None,
+    ) -> None:
         self.id = account.id
         self.user_id = account.user_id
         self.broker = account.broker
@@ -38,6 +49,7 @@ class AccountRuntime:
         self.service = BrokerService(settings, self._build_broker, name=account.broker, account_id=account.id,
                                      records_reliable=self._records_reliable)
         self._settings = settings
+        self._paper_market_data = paper_market_data
 
         s = self.service
         if runner is not None:
@@ -72,8 +84,26 @@ class AccountRuntime:
             credentials, token = store.credentials_of(account), store.token_of(account)
         except VaultError as e:
             raise MissingCredentials(str(e)) from None
-        return create_broker(self._settings, account.broker, credentials, account.options,
-                             access_token=token, account_id=account.id)
+        options = {"paper_market_data": self._paper_market_data} if account.broker == "paper" else {}
+        broker = create_broker(self._settings, account.broker, credentials, account.options, **options,
+                               access_token=token, account_id=account.id)
+        if account.broker == "paper" and self._paper_market_data is not None:
+            from app.brokers.zerodha_paper import ZerodhaPaperBroker
+
+            if isinstance(broker, ZerodhaPaperBroker):
+                await self._restore_paper(broker)
+        return broker
+
+    async def _restore_paper(self, broker: "ZerodhaPaperBroker") -> None:
+        """Rebuild the simulation before a resumed strategy can submit against its position."""
+        async with db.session() as session:
+            fills = await session.scalars(select(Fill).where(Fill.account_id == self.id).order_by(Fill.filled_at, Fill.id))
+            for fill in fills:
+                quantity = fill.quantity if fill.side == Side.BUY.value else -fill.quantity
+                broker.apply_fill(fill.symbol, quantity, float(fill.price))
+            orders = await session.scalars(select(OrderRecord).where(OrderRecord.account_id == self.id))
+            for row in orders:
+                broker.orders[row.id] = Order.model_validate(row, from_attributes=True)
 
     async def _publish_order(self, order: Order) -> None:
         await self.orders_ws.broadcast({"type": "order_update", "account_id": self.id,
@@ -131,6 +161,16 @@ class AccountRegistry:
     def _lock(self, account_id: int) -> asyncio.Lock:
         return self._locks.setdefault(account_id, asyncio.Lock())
 
+    def _paper_market_data(self, user_id: int) -> "ZerodhaBroker":
+        from app.brokers.zerodha import ZerodhaBroker
+
+        for runtime in sorted(self, key=lambda runtime: runtime.id):
+            if runtime.user_id == user_id and runtime.broker == "zerodha":
+                broker = runtime.service.broker
+                if isinstance(broker, ZerodhaBroker):
+                    return broker
+        raise BrokerNotConnected("Log in to a Zerodha account to use live prices for paper trading.")
+
     async def start_all(self, resync: bool = True) -> None:
         """At startup: bring up every active account (in parallel; failures stay per account)."""
         accounts = await store.list_accounts()
@@ -140,7 +180,8 @@ class AccountRegistry:
         async with self._lock(account.id):
             if (existing := self._runtimes.get(account.id)) is not None:
                 return existing
-            runtime = AccountRuntime(account, self.settings, self.runner)
+            source = (lambda: self._paper_market_data(account.user_id)) if account.broker == "paper" else None
+            runtime = AccountRuntime(account, self.settings, self.runner, paper_market_data=source)
             self._runtimes[account.id] = runtime
             await runtime.start(resync=resync)
             return runtime

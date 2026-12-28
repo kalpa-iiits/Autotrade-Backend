@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from math import isfinite
-from time import monotonic, monotonic_ns
+from time import monotonic, monotonic_ns, thread_time_ns
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
@@ -43,6 +43,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.brokers import OrderError
 from app.brokers.base import Depth, OptionContract, OptionGreeks
+from app.brokers.paper import PaperBroker
 from app.core import db
 from app.core.broker_service import BrokerService
 from app.core.config import Settings
@@ -709,6 +710,15 @@ class StrategyContext:
             self._inst, Side.BUY, quantity or self._sized(reason), reason, symbol, product,
             option_price_guard, option_entry_limits=option_entry_limits, submit_before=submit_before,
             reentry_exit_order_ids=reentry_exit_order_ids,
+        )
+
+    async def submit_paper_tick(self, side: Side, reason: str, *, target_ms: float) -> None:
+        """Submit a primary-symbol order in response to a price tick on a paper account."""
+        decision_ns = monotonic_ns()
+        decision_cpu_ns = thread_time_ns()
+        quantity = self._sized(reason) if side == Side.BUY else self.position
+        await self._runner.request_paper_tick(
+            self._inst, side, quantity, reason, decision_ns, decision_cpu_ns, target_ms,
         )
 
     async def sell(self, quantity: int | None = None, reason: str | None = None,
@@ -5591,6 +5601,115 @@ class StrategyRunner:
         if inst.orders_today >= cfg.max_orders_per_day:
             return f"Reached max_orders_per_day ({cfg.max_orders_per_day})"
         return None
+
+    async def request_paper_tick(
+        self, inst: RunningInstance, side: Side, quantity: int, reason: str,
+        decision_ns: int, decision_cpu_ns: int, target_ms: float,
+    ) -> None:
+        """Price and accept a local order before constructing and persisting its signal row."""
+        if quantity <= 0:
+            return
+        account_id, symbol = inst.account_id, inst.symbol
+        service = self.service(account_id)
+        if service is None or service.name != "paper":
+            raise OrderError("Cached placement requires a paper account")
+        key = (account_id, symbol)
+        closing = side == Side.SELL
+        async with self._submission_scope(key), inst.lock:
+            blocked = self._check(inst, side, quantity, symbol)
+            outcome, message = "blocked", blocked
+            dispatched_ns = None
+            dispatched_cpu_ns = None
+            order = None
+            depth = None
+            limit = None
+            signal_price = inst.last_price
+            if blocked is None:
+                def before_submit() -> None:
+                    nonlocal dispatched_ns, dispatched_cpu_ns
+                    if self._shutting_down or self.running.get(inst.id) is not inst:
+                        raise OrderError("Strategy stopped before paper dispatch")
+                    if inst.reconciliation_hold or inst.reconciliation_error:
+                        raise OrderError("Reconciliation changed before paper dispatch")
+                    if closing and not self._is_closing_order(inst, symbol, side, quantity):
+                        raise OrderError("Position changed before paper dispatch")
+                    if not closing and inst.position != 0:
+                        raise OrderError("Position changed before paper entry")
+                    inst.execution_revision += 1
+                    dispatched_cpu_ns = thread_time_ns()
+                    dispatched_ns = monotonic_ns()
+
+                try:
+                    broker = service.require()
+                    if not isinstance(broker, PaperBroker):
+                        raise OrderError("Cached placement requires a local simulator")
+                    if OPTION_SYMBOL.search(symbol):
+                        depth = broker.cached_order_depth(symbol)
+                        if depth is None:
+                            raise OrderError(f"No current paper quote for {symbol}")
+                        mark = depth.bid if closing else depth.ask
+                        buffer_pct = (self.settings.option_exit_limit_buffer_pct if closing
+                                      else self.settings.option_limit_buffer_pct)
+                        limit = option_limit_price(mark, side, buffer_pct, **_option_tick_kwargs(inst, symbol))
+                    order = await service.accept_paper_order(
+                        broker, PlaceOrder(action="place_order", symbol=symbol, side=side, quantity=quantity,
+                                           order_type=OrderType.LIMIT if limit is not None else OrderType.MARKET,
+                                           limit_price=limit),
+                        priority=closing, on_dispatch=before_submit,
+                    )
+                    outcome = "rejected" if order.status == OrderStatus.REJECTED else "placed"
+                    if outcome == "rejected":
+                        message = order.reason
+                    elif depth is not None:
+                        book_side = "bid" if closing else "ask"
+                        message = f"Limit {limit:.2f} (cached {book_side} {mark:g})"
+                except OrderError as exc:
+                    outcome, message = "rejected", str(exc)
+
+            # Store wall time for display and compute latency on the monotonic clock.
+            observed_at = utcnow()
+            observed_ns = monotonic_ns()
+            decided_at = observed_at - timedelta(microseconds=(observed_ns - decision_ns) / 1_000)
+            values = {"phase": "exit" if closing else "entry", "decision_at": decided_at.isoformat()}
+            trace = ExecutionTrace(decision_ns, values, origin_label="decision", decision_ns=decision_ns)
+            if dispatched_ns is not None:
+                elapsed = dispatched_ns - decision_ns
+                dispatched_at = observed_at - timedelta(microseconds=(observed_ns - dispatched_ns) / 1_000)
+                trace.mark("broker_dispatch", at_ns=dispatched_ns, at=dispatched_at)
+                values.update(signal_to_broker_dispatch_ms=round(elapsed / 1_000_000, 3),
+                              dispatch_target_ms=target_ms, dispatch_target_met=elapsed < target_ms * 1_000_000)
+                if dispatched_cpu_ns is not None:
+                    values["dispatch_thread_cpu_ms"] = round((dispatched_cpu_ns - decision_cpu_ns) / 1_000_000, 3)
+            if depth is not None:
+                values.update(initial_price_source=depth.source, initial_limit_price=limit,
+                              initial_bbo_age_ms=depth.age_ms)
+            signal = StrategySignal(instance_id=inst.id, at=decided_at, symbol=symbol, side=side.value,
+                                    quantity=quantity, price=signal_price, reason=reason, outcome=outcome,
+                                    message=message, broker="paper", order_id=order.id if order else None)
+            if order is not None:
+                inst.orders_today += 1
+                owned = (account_id, order.id)
+                self._order_owner[owned] = inst.id
+                self._order_instances[owned] = inst
+                self._order_symbols[owned] = symbol
+                self._order_closing[owned] = closing
+                if order.status not in TERMINAL:
+                    inst.execution_traces_by_order[order.id] = trace
+                    inst.pending_order_ids.add(order.id)
+                else:
+                    trace.mark("terminal_received", at_ns=observed_ns, at=observed_at)
+                    if order.filled_quantity:
+                        trace.mark("fill_received", at_ns=observed_ns, at=observed_at)
+                self._apply_order(inst, order)
+            signal.timings = trace.snapshot()
+            recorded = self._schedule_signal_record(signal, account_id, None, None, key)
+            if order is not None:
+                # The simulator already accepted the order. Make its strategy ownership
+                # durable before the account ledger can persist the resulting fill.
+                await asyncio.shield(recorded)
+                await broker.publish_order(order)
+                if limit is not None and order.id in inst.pending_order_ids:
+                    self._start_chase(inst, order.id, symbol, side, limit, closing)
 
     async def request(self, inst: RunningInstance, side: Side, quantity: int, reason: str | None,
                       symbol: str | None = None,
