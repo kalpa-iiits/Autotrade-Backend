@@ -7,6 +7,8 @@ from app.orders.schemas import Side
 from app.strategies.backtest import BacktestContext
 from app.strategies.base import Bar, Strategy, Tick
 from app.strategies.instruments import ARROW_FUTURE, OPTION_SYMBOL
+from app.strategies.nifty_option_replay import replay_minute_option_pair
+from app.strategies.opening_option_pairs import NIFTY_SPOT
 
 EMA_PERIOD = 5
 ENTRY_POINTS = 2.0
@@ -26,6 +28,13 @@ class Ema5(Strategy):
     default_instrument_lot = True
     primary_symbol_only = True
     backtest_note = "Historical candles approximate intraminute price moves and the order in which levels are reached."
+    backtest_option_symbol = NIFTY_SPOT
+    backtest_option_note = (
+        "Auto selects the upcoming NIFTY expiry separately for each session. You can also choose a fixed expiry. "
+        "The tester picks a CE and PE 200 points ITM from rounded ATM at the 09:20 NIFTY open "
+        "and runs 5 EMA independently on each option premium."
+    )
+    replay_backtest_weekly_options = staticmethod(replay_minute_option_pair)
 
     @classmethod
     def uses_instrument_lot(cls, symbol: str) -> bool:

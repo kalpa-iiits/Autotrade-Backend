@@ -138,6 +138,7 @@ class Strategy(ABC):
     # Shown above its Strategy Tester results, when the backtest differs from live trading.
     backtest_note: ClassVar[str | None] = None
     backtest_symbol: ClassVar[str | None] = None
+    backtest_option_symbol: ClassVar[str | None] = None
     backtest_unavailable: ClassVar[str | None] = None
     backtest_realized_drawdown: ClassVar[bool] = False
     backtest_uses_execution_candles: ClassVar[bool] = True

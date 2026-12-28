@@ -34,6 +34,7 @@ from app.strategies.builtin.nifty_opening_ema_auto import (
 )
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import option_side, search_future_instruments, search_instruments, search_option_instruments
+from app.strategies.nifty_option_replay import archived_option_expiries
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.strategies.opening_ema_basket import ARM_AT, EXIT_AT
 from app.strategies.opening_option_pairs import (
@@ -411,6 +412,7 @@ def _catalog_dict(dep: Deployment) -> dict:
         "paper_only": strategy.paper_only,
         "capital_sizing": strategy.capital_sizing,
         "backtest_symbol": strategy.backtest_symbol,
+        "backtest_option_symbol": strategy.backtest_option_symbol,
         "backtest_initial_capital": dep.backtest_initial_capital,
         "backtest_fixed_quantity": dep.backtest_fixed_quantity,
         "execution_quantity_locked": strategy.fixed_quantity_for_timeframe(dep.timeframe) is not None,
@@ -485,8 +487,10 @@ async def _backtest(request: Request, user: User, key: str, account_id: int, sym
         dep.check_timeframe(timeframe)
     except ValueError as e:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
-    if dep.strategy.backtest_symbol is not None:
-        symbol = dep.strategy.backtest_symbol
+    options_requested = option_expiry is not None or option_lots is not None
+    fixed_symbol = (dep.strategy.backtest_option_symbol if options_requested else None) or dep.strategy.backtest_symbol
+    if fixed_symbol is not None:
+        symbol = fixed_symbol
         if symbol == "NSE:NIFTY50-INDEX" and account.broker == "zerodha":
             symbol = "NSE:NIFTY 50"
     try:
@@ -579,19 +583,33 @@ async def get_catalog(request: Request, key: str, user: User = Depends(require_u
 
 @router.get("/option-expiries")
 async def option_expiries(request: Request, account_id: int, symbol: str = Query(min_length=1, max_length=64),
+                          as_of: date | None = None,
                           user: User = Depends(require_user)) -> list[date]:
-    """Listed expiries with both calls and puts for the underlying."""
+    """Listed expiries with both legs, plus NIFTY archive coverage from an optional historical date."""
     if not owns(user, await store.get_account(account_id)):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")
     service = _runner(request).service(account_id)
     if service is None:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Broker account not available")
+    underlying = symbol.strip()
+    archived = set()
+    if as_of is not None and underlying in ("NSE:NIFTY50-INDEX", "NSE:NIFTY 50"):
+        try:
+            archived = await asyncio.to_thread(archived_option_expiries, as_of)
+        except (OSError, ValueError, KeyError) as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                f"Could not read archived NIFTY expiries: {exc}") from exc
     broker = broker_or_503(service)
     async with broker_errors():
-        contracts = await broker.get_option_contracts(symbol.strip())
+        try:
+            contracts = await broker.get_option_contracts(underlying)
+        except OrderError:
+            if archived:
+                return sorted(archived)
+            raise
     calls = {c.expiry for c in contracts if c.kind == "CE"}
     puts = {c.expiry for c in contracts if c.kind == "PE"}
-    return sorted(calls & puts)
+    return sorted(expiry for expiry in (calls & puts) | archived if as_of is None or expiry >= as_of)
 
 
 @router.get("/catalog/{key}/performance")

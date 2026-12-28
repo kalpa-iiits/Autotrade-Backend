@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 from app.brokers import Broker, OrderError
 from app.brokers.base import Candle, OptionContract
 from app.strategies.backtest_execution import BacktestExecution, adverse_price
-from app.strategies.base import TIMEFRAMES, Tick
+from app.strategies.base import TIMEFRAMES, Bar, Tick
 from app.strategies.deployment import Deployment
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -370,12 +370,20 @@ class Simulation:
 
     # ---------- replay ----------
 
-    async def run(self, candles: list[Candle], execution_candles: tuple[Candle, ...] = ()) -> None:
+    async def run(
+        self, candles: list[Candle], execution_candles: tuple[Candle, ...] = (),
+        *, warmup: tuple[Candle, ...] = (), end_reason: str = "end of backtest",
+    ) -> None:
         self.execution = BacktestExecution(candles, execution_candles)
         dep = self.deployment
         strategy = dep.strategy(dep.params, BacktestContext(self), TIMEFRAMES[self.timeframe])
         try:
             await strategy.on_start()
+            for candle in warmup:
+                await strategy.on_bar(Bar(
+                    self.symbol, candle.start, TIMEFRAMES[self.timeframe],
+                    candle.open, candle.high, candle.low, candle.close, 1,
+                ))
             candle_replay = getattr(strategy, "on_backtest_candle", None)
             if candle_replay is not None:
                 prepare_candles = getattr(strategy, "backtest_candles", None)
@@ -406,7 +414,7 @@ class Simulation:
                 self.mark(last_candle.close, close_at)
             at = max(self.now, self._last_execution_at or self.now)
             price = adverse_price(self.last_price, self.position < 0, self.tick_size)
-            self.request_at(-self.position, price, at, "end of backtest")
+            self.request_at(-self.position, price, at, end_reason)
 
 
 def _ticks(c: Candle, seconds: int = 60) -> list[tuple[datetime, float]]:

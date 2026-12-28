@@ -1,4 +1,5 @@
 import asyncio
+import csv
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -55,6 +56,125 @@ def test_fills_at_the_triggering_price_and_closes_at_the_end():
         (101, 102, 2), (103, 104, 2), (105, 105, 2)]
     assert sim.trades[-1].exit_reason == "end of backtest"
     assert sim.position == 0
+
+
+def test_ema5_replays_both_premiums_for_the_selected_expiry(deploy, monkeypatch, tmp_path):
+    monkeypatch.setenv("AUTOTRADE_NIFTY_CROSSOVER_ARCHIVE", str(tmp_path))
+    spot = "NSE:NIFTY50-INDEX"
+    dep = replace(next(item for item in DEPLOYMENTS if item.key == "5-ema"), symbol=spot)
+    client = deploy(dep)
+    broker = client.app.state.accounts.get(ACCOUNT).service.require()
+    first = date(2026, 12, 18)
+    second = date(2026, 12, 21)
+    expiry = date(2026, 12, 22)
+    call = OptionContract("NFO:NIFTY25100CE", "CE", 25100, expiry, 65)
+    put = OptionContract("NFO:NIFTY25500PE", "PE", 25500, expiry, 65)
+
+    async def contracts(symbol):
+        assert symbol == spot
+        return [call, put]
+
+    def at(day, minute, opened, high, low, closed):
+        return Candle(datetime.combine(day, time(9, minute), IST), opened, high, low, closed)
+
+    async def history(symbol, resolution, start, end):
+        if symbol == spot:
+            return [at(day, 20, 25320, 25320, 25320, 25320) for day in (first, second)]
+        assert symbol in (call.symbol, put.symbol)
+        premium = 100 if symbol == call.symbol else 150
+        days = (first, second) if symbol == call.symbol else (first,)
+        return [
+            row for day in days for row in (
+                *[at(day, minute, premium, premium, premium, premium) for minute in range(15, 20)],
+                at(day, 20, premium, premium, premium - 2, premium),
+                at(day, 21, premium, premium + 3, premium, premium + 3),
+            )
+        ]
+
+    monkeypatch.setattr(broker, "get_option_contracts", contracts)
+    monkeypatch.setattr(broker, "get_history", history)
+    catalog = client.get(f"/api/strategies/catalog/{dep.key}", headers=AUTH).json()
+    assert catalog["backtest_weekly_options"] and catalog["backtest_option_symbol"] == spot
+    url = f"/api/strategies/catalog/{dep.key}/performance"
+    query = {"account_id": ACCOUNT, "symbol": call.symbol, "timeframe": "1m",
+             "start": first, "end": second, "option_expiry": expiry, "option_lots": 2}
+    response = client.get(url, params=query, headers=AUTH)
+    assert response.is_success, response.text
+    report = response.json()
+    assert report["symbol"] == spot
+    assert report["option_expiry"] == expiry.isoformat() and report["option_lots"] == 2
+    assert [(row["option"]["kind"], row["quantity"], row["entry_price"], row["exit_price"])
+            for row in report["trades"]] == [("CE", 130, 98, 103), ("PE", 130, 148, 153)]
+    assert any("1 without both premium histories" in item for item in report["assumptions"])
+
+    contract_query = {key: value for key, value in query.items() if not key.startswith("option_")}
+    direct = client.get(url, params=contract_query, headers=AUTH)
+    assert direct.is_success, direct.text
+    assert direct.json()["symbol"] == call.symbol and direct.json()["option_expiry"] is None
+
+
+def test_ema5_rolls_weekly_expiries_and_supports_a_fixed_expiry(deploy, monkeypatch, tmp_path):
+    monkeypatch.setenv("AUTOTRADE_NIFTY_CROSSOVER_ARCHIVE", str(tmp_path))
+    start, expiry, current_expiry = date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 29)
+    second, second_expiry = date(2026, 12, 21), date(2026, 12, 22)
+    call, put = "NSE:NIFTY26D1525700CE", "NSE:NIFTY26D1526100PE"
+    second_call, second_put = "NSE:NIFTY26D2225400CE", "NSE:NIFTY26D2225800PE"
+    with (tmp_path / "daily_contracts.csv").open("w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(("date", "expiry", "spot_open_0920", "lot", "ce_symbol", "pe_symbol"))
+        writer.writerow((start, expiry, 25926.6, 65, call, put))
+        writer.writerow((second, second_expiry, 25628.8, 65, second_call, second_put))
+    for day in (start, second):
+        for side, base in (("CE", 100), ("PE", 150)):
+            with (tmp_path / f"{day}_{side}.csv").open("w", newline="") as file:
+                writer = csv.writer(file)
+                writer.writerow(("timestamp", "open", "high", "low", "close", "volume"))
+                for minute in range(15, 22):
+                    for offset in range(0, 60, 5):
+                        price = base
+                        if minute == 20 and offset:
+                            price -= 2
+                        if minute == 21:
+                            price += 4
+                        at = datetime.combine(day, time(9, minute, offset), IST)
+                        writer.writerow((int(at.timestamp()), price, price, price, price, 1))
+
+    spot = "NSE:NIFTY50-INDEX"
+    dep = replace(next(item for item in DEPLOYMENTS if item.key == "5-ema"), symbol=spot)
+    client = deploy(dep)
+    broker = client.app.state.accounts.get(ACCOUNT).service.require()
+
+    async def contracts(symbol):
+        return [OptionContract("NSE:CURRENTCE", "CE", 25700, current_expiry, 65),
+                OptionContract("NSE:CURRENTPE", "PE", 26100, current_expiry, 65)]
+
+    async def history(*args):
+        raise AssertionError("An archived session should not query the current broker for candles")
+
+    monkeypatch.setattr(broker, "get_option_contracts", contracts)
+    monkeypatch.setattr(broker, "get_history", history)
+    query = {"account_id": ACCOUNT, "symbol": spot, "as_of": start}
+    expiries = client.get("/api/strategies/option-expiries", params=query, headers=AUTH).json()
+    assert expiries == [expiry.isoformat(), second_expiry.isoformat(), current_expiry.isoformat()]
+    url = f"/api/strategies/catalog/{dep.key}/performance"
+    params = {"account_id": ACCOUNT, "symbol": spot, "timeframe": "1m", "start": start, "end": second, "option_lots": 1}
+    response = client.get(url, headers=AUTH, params=params)
+    assert response.is_success, response.text
+    rolled = response.json()
+    assert rolled["option_expiry"] is None
+    assert {(row["entry_at"][:10], row["option"]["expiry"], row["option"]["symbol"])
+            for row in rolled["trades"]} == {
+        (start.isoformat(), expiry.isoformat(), call), (start.isoformat(), expiry.isoformat(), put),
+        (second.isoformat(), second_expiry.isoformat(), second_call),
+        (second.isoformat(), second_expiry.isoformat(), second_put),
+    }
+
+    response = client.get(url, headers=AUTH, params={**params, "option_expiry": expiries[0]})
+    assert response.is_success, response.text
+    report = response.json()
+    assert report["option_expiry"] == expiry.isoformat()
+    assert {row["option"]["symbol"] for row in report["trades"]} == {call, put}
+    assert all(row["quantity"] == 65 and row["option"]["expiry"] == expiry.isoformat() for row in report["trades"])
 
 
 def test_size_comes_from_equity_and_compounds():
