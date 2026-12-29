@@ -23,6 +23,7 @@ WARMUP_DAYS = timedelta(days=10)
 EMA_PERIOD = 200
 TAKE_PROFIT = 28
 DAILY_GOAL = 100
+MAX_TRADES_PER_DAY = 50
 ENTRY_REASONS = {1: "Five-second close crossed above EMA 200", -1: "Five-second close crossed below EMA 200"}
 GOAL_EXIT = "Daily running profit reached +100 points intrabar"
 EMA_EXIT = "Five-second close below EMA 200"
@@ -65,6 +66,7 @@ class Session:
     realized: float = 0.0
     halted: bool = False
     take_profit: float = TAKE_PROFIT
+    entries: int = 0
 
     def observe_close(self, close: float) -> int:
         previous_ema = self.ema
@@ -79,11 +81,16 @@ class Session:
     def fill(self, side: int, price: float) -> None:
         if not self.position:
             self.position, self.entry = side, price
+            self.entries += 1
         elif self.position == -side and self.entry is not None:
             self.realized = round(self.realized + self.position * (price - self.entry), 8)
             self.position, self.entry = 0, None
         else:
             raise ValueError("Expected one NIFTY paper position at a time")
+
+    @property
+    def can_enter(self) -> bool:
+        return not self.halted and self.entries < MAX_TRADES_PER_DAY and self.realized < DAILY_GOAL
 
     def decision(self, close: float, crossover: int, *, final_bar: bool) -> tuple[str | None, int]:
         if self.halted or (not self.position and self.realized >= DAILY_GOAL):
@@ -195,6 +202,7 @@ class NiftyEma200Tp28(Strategy):
                             "After a take-profit, wait for a fresh crossover. Flatten at the final session close."]},
             {"kind": "risk", "title": "Daily limits",
              "conditions": ["Stop for the session and flatten as soon as realized plus open P&L reaches +100 points.",
+                            f"Open at most {MAX_TRADES_PER_DAY} trades per day. A reversal counts as a new entry.",
                             "Use the previous regular session's five-second candles to warm up EMA 200."]},
         ]
 
@@ -280,7 +288,7 @@ class NiftyEma200Tp28(Strategy):
         signal, self._entry_pending = self._entry_pending, None
         if session.realized >= DAILY_GOAL:
             await self._halt()
-        if signal and signal.closed_at <= tick.at < signal.deadline and not session.halted:
+        if signal and signal.closed_at <= tick.at < signal.deadline and session.can_enter:
             submit = self.ctx.buy if signal.side > 0 else self.ctx.sell
             await submit(reason=ENTRY_REASONS[signal.side], submit_before=signal.deadline)
 
@@ -418,7 +426,7 @@ def _replay(
             if reason and session.position:
                 sim.request_at(-sim.position, candle.open, candle.start, reason)
                 session.fill(-session.position, candle.open)
-            if entry and candle.start == entry.closed_at and not session.halted and session.realized < DAILY_GOAL:
+            if entry and candle.start == entry.closed_at and session.can_enter:
                 sim.request_at(entry.side * fixed_quantity, candle.open, candle.start, ENTRY_REASONS[entry.side])
                 if sim.position:
                     session.fill(entry.side, candle.open)
@@ -454,6 +462,7 @@ def _replay(
             PROFIT_EXIT_ASSUMPTION,
             "Candles before 09:16 IST update EMA 200. Only crossovers confirmed at or after 09:16 can open a trade.",
             "Entries use the following five-second open when available. EMA exits use the next observed open or the last close of the session.",
+            f"At most {MAX_TRADES_PER_DAY} entries per IST session. The final trade uses the normal exit rules.",
             f"{fixed_quantity} units per trade. The +{take_profit:g} trade target and +100 daily goal use the instrument’s price points per unit.",
             "Historical fills omit spreads, slippage and costs.",
         ),

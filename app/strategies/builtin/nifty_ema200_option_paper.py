@@ -11,7 +11,7 @@ from app.core.db import utcnow
 from app.orders.schemas import Order, Product, Side
 from app.strategies.base import BarBuilder, Tick
 from app.strategies.builtin.nifty_ema200_tp28 import (
-    BAR_LENGTH, DAILY_GOAL, ENTRY_REASONS, GOAL_EXIT, SESSION_END, SESSION_EXIT, TRADE_START, WARMUP_DAYS,
+    BAR_LENGTH, DAILY_GOAL, ENTRY_REASONS, GOAL_EXIT, MAX_TRADES_PER_DAY, SESSION_END, SESSION_EXIT, TRADE_START, WARMUP_DAYS,
     EntrySignal, NiftyEma200Tp28, Session, _candles_by_day, _new_session, _regular, profit_exit,
 )
 from app.strategies.nifty_option_replay import unique_candles
@@ -37,6 +37,7 @@ class Basis:
     symbol: str | None = None
     quantity: int = 0
     entry: float | None = None
+    entries: int = 0
 
 
 def _basis(fills: dict[str, tuple[str, Side, int, float | None]]) -> Basis | None:
@@ -47,6 +48,7 @@ def _basis(fills: dict[str, tuple[str, Side, int, float | None]]) -> Basis | Non
         signed = quantity if side == Side.BUY else -quantity
         if basis.symbol is None:
             basis.symbol, basis.quantity, basis.entry = symbol, signed, price
+            basis.entries += 1
         elif symbol == basis.symbol and signed == -basis.quantity:
             direction = 1 if basis.quantity > 0 else -1
             basis.realized = round(basis.realized + direction * (price - basis.entry), 8)
@@ -88,6 +90,7 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
                 f"Take profit intrabar at +{params.take_profit_points:g} premium points. Exit on a five-second close on the other side of EMA 200 or at the session close.",
                 "On an opposite crossover, close the held contract before entering in the other direction.",
                 "Flatten and stop for the day as soon as realized plus open profit reaches +100 points.",
+                f"Open at most {MAX_TRADES_PER_DAY} trades per day across CE and PE. A reversal counts as a new entry.",
             ]},
         ]
 
@@ -267,7 +270,8 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
         basis = _basis(self.fills)
         if basis is None or basis.symbol is not None or basis.realized >= DAILY_GOAL:
             await self._halt()
-        if self.halted or not self.ctx.entry_orders_available:
+            return
+        if self.halted or basis.entries >= MAX_TRADES_PER_DAY or not self.ctx.entry_orders_available:
             return
         units = self.ctx.option_quantity(chart.contract.lot)
         if not units:

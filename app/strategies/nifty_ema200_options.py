@@ -8,7 +8,8 @@ from datetime import date, datetime, timedelta
 from app.brokers.base import Broker, Candle, OptionContract, OrderError
 from app.strategies.backtest import IST, BacktestError, Run, SimTrade, Simulation
 from app.strategies.builtin.nifty_ema200_tp28 import (
-    BAR_LENGTH, DAILY_GOAL, EMA_PERIOD, ENTRY_REASONS, GOAL_EXIT, PROFIT_EXIT_ASSUMPTION, SESSION_EXIT, TRADE_START,
+    BAR_LENGTH, DAILY_GOAL, EMA_PERIOD, ENTRY_REASONS, GOAL_EXIT, MAX_TRADES_PER_DAY, PROFIT_EXIT_ASSUMPTION,
+    SESSION_EXIT, TRADE_START,
     _load_seconds, _new_session,
 )
 from app.strategies.deployment import Deployment
@@ -96,6 +97,7 @@ def _replay_pairs(
             "Use the upcoming expiry each session." if expiry is None else f"Use the selected {expiry} expiry.",
             "Each contract uses its own five-second EMA 200. Go long after a cross above or short after a cross below, filled at the following open.",
             "Hold one position at a time. Reverse the held contract on its opposite crossover. If both legs signal while flat, choose CE.",
+            f"At most {MAX_TRADES_PER_DAY} entries per IST session across both legs. The final trade uses the normal exit rules.",
             f"The +100-point daily exit is shared across both legs. TP {dep.params.take_profit_points:g} and daily P&L use premium points per unit.",
             PROFIT_EXIT_ASSUMPTION,
             "Prices use recorded candles. Closing the position when observations end uses the last observed close; fees and slippage are excluded.",
@@ -177,7 +179,8 @@ def _replay_pair_day(
             realized = exit_trade(active, opening[active].open, at, exit_reason)
             halted = halted or realized >= DAILY_GOAL
             active = exit_reason = None
-        if active is None and candidates and not halted:
+        if (active is None and candidates and not halted
+                and sum(chart.entries for chart in charts.values()) < MAX_TRADES_PER_DAY):
             kind = min(candidates)
             if kind in opening:
                 chart, sim = charts[kind], sims[kind]

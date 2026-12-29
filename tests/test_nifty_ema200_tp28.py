@@ -5,6 +5,8 @@ from datetime import date, datetime, time, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from app.brokers.base import Candle, OptionContract
 from app.orders.schemas import Side
 from app.strategies.backtest import IST, Backtester
@@ -175,23 +177,31 @@ def test_performance_uses_saved_spot_on_disconnected_zerodha_account(deploy, mon
     assert "NSE:SBIN" in missing.json()["detail"]
 
 
-def test_both_replays_can_exceed_fifty_trades():
+def test_replays_cap_filled_entries_per_day_and_share_the_options_limit():
     day = date(2026, 12, 29)
     start = datetime.combine(day, time(9, 16), IST)
     prior = start - timedelta(days=1)
     warmup = [Candle(prior + timedelta(seconds=5*i), 100, 100, 100, 100) for i in range(200)]
     prices = [101, 101, 99, 99] * 60
     bars = [Candle(start + timedelta(seconds=5*i), p, p, p, p) for i, p in enumerate(prices)]
-    manual = _replay(DEPLOYMENT, NIFTY_SPOT, day, day, 500_000, 100, 65,
-                     warmup + bars, start + timedelta(hours=6), {day: "test"})
-    assert len(manual.trades) == 120 and manual.blocked == 0
+    tomorrow = day + timedelta(days=1)
+    next_bars = [Candle(bar.start + timedelta(days=1), bar.open, bar.high, bar.low, bar.close) for bar in bars]
+    manual = _replay(DEPLOYMENT, NIFTY_SPOT, day, tomorrow, 500_000, 100, 65,
+                     warmup + bars + next_bars, start + timedelta(days=1, hours=6), {day: "test", tomorrow: "test"})
+    for session in (day, tomorrow):
+        trades = [trade for trade in manual.trades if trade.entry_at.astimezone(IST).date() == session]
+        assert len(trades) == 50
+        assert trades[-1].exit_reason == SHORT_EMA_EXIT
 
     legs = {
-        kind: (OptionContract(f"NSE:NIFTY26DEC{strike}{kind}", kind, strike, day, 65), warmup, bars)
-        for kind, strike in (("CE", 24900), ("PE", 25300))
+        kind: (OptionContract(f"NSE:NIFTY26DEC{strike}{kind}", kind, strike, day, 65), warmup, session_bars)
+        for kind, strike, session_bars in (("CE", 24900, bars[:60]), ("PE", 25300, bars[60:]))
     }
-    trades, _, blocked = _replay_pair_day(DEPLOYMENT, day, 500_000, 100, 1, legs)
-    assert len(trades) == 120 and blocked == 0
+    trades, _, _ = _replay_pair_day(DEPLOYMENT, day, 500_000, 100, 1, legs)
+    assert len(trades) == 50
+    assert {trade.option.kind for trade in trades} == {"CE", "PE"}
+    assert trades[-1].option.kind == "PE"
+    assert trades[-1].exit_reason in (EMA_EXIT, SHORT_EMA_EXIT)
 
 
 def test_automatic_options_replay_buys_selected_contract_after_close(deploy, monkeypatch, tmp_path):
@@ -312,13 +322,20 @@ def test_session_boundary_flattens_even_if_final_bar_has_no_ticks():
     asyncio.run(run())
 
 
-def test_spot_paper_runner_reverses_then_covers_a_profitable_short(deploy, monkeypatch):
+@pytest.mark.parametrize(("prior_entries", "late_ticks", "exit_price"), [
+    (0, [(14, 93), (15, 92), (19, 205), (20, 206)], 93),
+    (48, [(14, 202), (15, 203), (19, 199), (20, 198)], 203),
+])
+def test_spot_paper_runner_keeps_exits_enabled_after_recovering_fills(deploy, monkeypatch, prior_entries, late_ticks, exit_price):
     today = datetime.now(IST).date()
     start = datetime.combine(today, time(9, 15, 55), IST)
     prior = start - timedelta(days=1)
     warmup = [Candle(prior + timedelta(seconds=5*i), 200, 200, 200, 200) for i in range(200)]
     clock = [start - timedelta(seconds=6)]
     monkeypatch.setattr(StrategyContext, "five_second_history", AsyncMock(return_value=warmup))
+    prior_fills = [(f"{i}-{side.value}", NIFTY_SPOT, side, 1, 200)
+                   for i in range(prior_entries) for side in (Side.BUY, Side.SELL)]
+    monkeypatch.setattr(StrategyContext, "session_order_fills", AsyncMock(return_value=prior_fills))
     for module in ("app.strategies.builtin.nifty_ema200_tp28", "app.strategies.runner", "app.core.broker_service"):
         monkeypatch.setattr(f"{module}.utcnow", lambda: clock[0])
 
@@ -337,11 +354,11 @@ def test_spot_paper_runner_reverses_then_covers_a_profitable_short(deploy, monke
     run(client, send, 201, 0)
     assert not broker.orders
 
-    for second, price in [(5, 202), (9, 199), (10, 198), (14, 93), (15, 92), (19, 205), (20, 206)]:
+    for second, price in [(5, 202), (9, 199), (10, 198), *late_ticks]:
         run(client, send, price, second)
 
     assert [(order.side, order.filled_price) for order in broker.orders.values()] == [
-        (Side.BUY, 202), (Side.SELL, 198), (Side.SELL, 198), (Side.BUY, 93),
+        (Side.BUY, 202), (Side.SELL, 198), (Side.SELL, 198), (Side.BUY, exit_price),
     ]
     assert runner.running[instance["id"]].position == 0
 

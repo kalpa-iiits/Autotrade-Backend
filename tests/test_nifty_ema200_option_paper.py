@@ -3,6 +3,8 @@ from datetime import date, datetime, time, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from app.brokers.base import Candle, OptionContract, OrderError
 from app.orders.schemas import Order, OrderStatus, OrderType, Side
 from app.strategies.backtest import IST
@@ -16,7 +18,8 @@ from tests.test_strategies import deploy  # noqa: F401 (fixture)
 DEPLOYMENT = next(item for item in DEPLOYMENTS if item.key == "nifty-ema200-tp28-options")
 
 
-def test_paper_and_backtester_agree_on_option_entry_and_exit(monkeypatch):
+@pytest.mark.parametrize("starting_entries", [0, 49])
+def test_paper_and_backtester_agree_on_option_entry_and_exit(monkeypatch, starting_entries):
     day = date(2026, 12, 29)
     selection = datetime.combine(day, time(9, 16), IST)
     clock = [selection]
@@ -28,9 +31,11 @@ def test_paper_and_backtester_agree_on_option_entry_and_exit(monkeypatch):
                 for i in range(200)]
     monkeypatch.setattr(paper, "utcnow", lambda: clock[0])
     monkeypatch.setattr(paper, "archived_instrument_sessions", lambda *args: ({previous[0].start.date(): previous}, {}))
+    earlier_fills = [(f"{i}-{side.value}", call.symbol if i % 2 else put.symbol, side, 65, 100)
+                     for i in range(starting_entries) for side in (Side.BUY, Side.SELL)]
     ctx = SimpleNamespace(
         positions={}, pending_order_symbols=set(), strategy_state={}, dropped_ticks=0, order_pending=False,
-        entry_orders_available=True, session_order_fills=AsyncMock(return_value=[]),
+        entry_orders_available=True, session_order_fills=AsyncMock(return_value=earlier_fills),
         preselect_option_symbols=AsyncMock(return_value=True),
         history=AsyncMock(return_value=[Candle(selection, 25332.55, 25335, 25330, 25332)]),
         option_contracts=AsyncMock(return_value=[wrong, put, call]),
@@ -86,12 +91,13 @@ def test_paper_and_backtester_agree_on_option_entry_and_exit(monkeypatch):
             await tick(put.symbol, 101, 5*i)
             await tick(call.symbol, opened, 5*i)
             if i in profit_ticks:
-                assert ctx.positions
+                if not starting_entries or i == 1:
+                    assert ctx.positions
                 await tick(call.symbol, profit_ticks[i], 5*i+1)
                 assert not ctx.positions
             await tick(call.symbol, closed, 5*i+4)
         assert not ctx.positions
-        assert strategy.halted
+        assert strategy.halted == (starting_entries == 0)
     asyncio.run(run_paper())
 
     calls = [Candle(start + timedelta(seconds=5*i), opened, max(opened, closed, profit_ticks.get(i, opened)),
@@ -114,7 +120,7 @@ def test_paper_and_backtester_agree_on_option_entry_and_exit(monkeypatch):
             (opening, trade.option.symbol, trade.quantity, trade.entry_price, trade.entry_at, trade.entry_reason),
             (closing, trade.option.symbol, trade.quantity, trade.exit_price, exit_at, trade.exit_reason),
         ])
-    assert fills == expected
+    assert fills == (expected[:2] if starting_entries else expected)
 
 
 def test_paper_option_instance_can_be_added_stopped(deploy):
