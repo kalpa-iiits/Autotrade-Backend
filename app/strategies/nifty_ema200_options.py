@@ -8,9 +8,9 @@ from datetime import date, datetime, timedelta
 from app.brokers.base import Broker, Candle, OptionContract, OrderError
 from app.strategies.backtest import IST, BacktestError, Run, SimTrade, Simulation
 from app.strategies.builtin.nifty_ema200_tp28 import (
-    BAR_LENGTH, DAILY_GOAL, EMA_PERIOD, ENTRY_REASONS, GOAL_EXIT, MAX_TRADES_PER_DAY, PROFIT_EXIT_ASSUMPTION,
+    BAR_LENGTH, DAILY_GOAL, GOAL_EXIT, MAX_TRADES_PER_DAY, PROFIT_EXIT_ASSUMPTION,
     SESSION_EXIT, TRADE_START,
-    _load_seconds, _new_session,
+    _load_seconds, _new_session, entry_reason,
 )
 from app.strategies.deployment import Deployment
 from app.strategies.nifty_option_replay import archive_options, broker_schedule
@@ -61,7 +61,7 @@ async def replay_ema200_options(
             prior = max((d for d in sessions if d < day), default=None)
             warmup = sessions.get(prior, [])
             bars = [c for c in sessions.get(day, []) if c.start + BAR_LENGTH <= now]
-            if len(warmup) >= EMA_PERIOD and any(c.start.astimezone(IST).time() >= TRADE_START for c in bars):
+            if len(warmup) >= dep.params.ema_length and any(c.start.astimezone(IST).time() >= TRADE_START for c in bars):
                 ready[day][contract.kind] = contract, warmup, bars
 
     return await asyncio.to_thread(
@@ -87,7 +87,7 @@ def _replay_pairs(
         blocked += day_blocked
         days += 1
     if not chart_times:
-        raise BacktestError("No paired option sessions have five-second premium history and EMA 200 warmup for both contracts.")
+        raise BacktestError(f"No paired option sessions have five-second premium history and EMA {dep.params.ema_length} warmup for both contracts.")
     return Run(
         dep.key, symbol, "5s", capital, size_pct, start, end, len(chart_times),
         min(chart_times), max(chart_times), blocked, trades, [],
@@ -95,7 +95,7 @@ def _replay_pairs(
             "Select the CE 200 points below and PE 200 points above rounded ATM using the 09:16 IST NIFTY open.",
             "Archived pairs are used when their strikes match the 09:16 selection.",
             "Use the upcoming expiry each session." if expiry is None else f"Use the selected {expiry} expiry.",
-            "Each contract uses its own five-second EMA 200. Go long after a cross above or short after a cross below, filled at the following open.",
+            f"Each contract uses its own five-second EMA {dep.params.ema_length}. Go long after a cross above or short after a cross below, filled at the following open.",
             "Hold one position at a time. Reverse the held contract on its opposite crossover. If both legs signal while flat, choose CE.",
             f"At most {MAX_TRADES_PER_DAY} entries per IST session across both legs. The final trade uses the normal exit rules.",
             f"The +100-point daily exit is shared across both legs. TP {dep.params.take_profit_points:g} and daily P&L use premium points per unit.",
@@ -105,6 +105,7 @@ def _replay_pairs(
             f"and {unlisted} broker sessions without both strikes.",
         ),
         option_expiry=expiry, option_lots=lots, take_profit_points=dep.params.take_profit_points,
+        ema_length=dep.params.ema_length,
     )
 
 
@@ -113,7 +114,8 @@ def _replay_pair_day(
     legs: dict[str, tuple[OptionContract, list[Candle], list[Candle]]],
 ) -> tuple[list[SimTrade], list[datetime], int]:
     arm = datetime.combine(day, TRADE_START, IST)
-    charts = {kind: _new_session(day, leg[1], dep.params.take_profit_points) for kind, leg in legs.items()}
+    ema_length = dep.params.ema_length
+    charts = {kind: _new_session(day, leg[1], dep.params.take_profit_points, ema_length) for kind, leg in legs.items()}
     sims = {
         kind: Simulation(dep, contract.symbol, "5s", [], capital, size_pct,
                          fixed_quantity=lots * contract.lot, enforce_order_cap=False)
@@ -186,7 +188,7 @@ def _replay_pair_day(
                 chart, sim = charts[kind], sims[kind]
                 chart.realized = realized
                 side, price = candidates[kind], opening[kind].open
-                sim.request_at(side * sim.quantity, price, at, ENTRY_REASONS[side])
+                sim.request_at(side * sim.quantity, price, at, entry_reason(side, ema_length))
                 if sim.position:
                     chart.fill(side, price)
                     active = kind

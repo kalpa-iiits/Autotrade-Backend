@@ -8,6 +8,8 @@ from app.strategies.base import TIMEFRAMES, Strategy
 
 KEY_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 TakeProfitPoints = Annotated[float, Field(ge=0.01, allow_inf_nan=False)]
+EmaLength = Annotated[int, Field(ge=2, le=4500)]
+EDITABLE_PARAMETERS = ("take_profit_points", "ema_length")
 
 
 @dataclass(frozen=True)
@@ -18,7 +20,7 @@ class Deployment:
 
     `key` identifies it in the database across restarts: keep it stable. `symbol` is an optional
     suggestion for new instances and `timeframe` is the initial selection; after creation the
-    app owns both and any opt-in take-profit overrides. Changes to execution settings declared
+    app owns both and any editable strategy parameters. Changes to execution settings declared
     in code take effect at startup and stop affected running instances.
     """
 
@@ -70,13 +72,14 @@ class Deployment:
             )
 
     @property
-    def take_profit_points(self) -> float | None:
-        return getattr(self.params, "take_profit_points", None)
+    def editable_parameters(self) -> dict[str, int | float]:
+        return self.params.model_dump(include=set(EDITABLE_PARAMETERS))
 
-    def params_with_take_profit(self, points: float | None) -> BaseModel:
-        if points is None or self.take_profit_points is None:
+    def params_with_overrides(self, values: dict) -> BaseModel:
+        overrides = {key: values[key] for key in self.editable_parameters if key in values}
+        if not overrides:
             return self.params
-        return self.strategy.Params.model_validate(self.params.model_dump() | {"take_profit_points": points})
+        return self.strategy.Params.model_validate(self.params.model_dump() | overrides)
 
     def settings(self) -> dict:
         """Fields copied from code onto every instance of this deployment at startup.

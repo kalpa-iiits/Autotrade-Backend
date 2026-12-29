@@ -2133,6 +2133,7 @@ class StrategyRunner:
 
             for dep in deployments:
                 defaults = dep.settings()
+                editable = dep.editable_parameters
                 for row in by_key.get(dep.key, []):
                     if dep.key in RETIRED_AUTO_LEGS:
                         # A running legacy leg must still resume to manage its own exposure.
@@ -2141,14 +2142,14 @@ class StrategyRunner:
                         continue
                     current_params = row.params or {}
                     wanted = defaults
-                    if dep.take_profit_points is not None:
-                        current_params = {"take_profit_points": dep.take_profit_points} | current_params
-                        params = dep.params_with_take_profit(current_params["take_profit_points"])
+                    if editable:
+                        current_params = editable | current_params
+                        params = dep.params_with_overrides(current_params)
                         wanted = defaults | {"params": params.model_dump(mode="json")}
                     # These labels are display names and do not affect execution.
                     changed = any(
                         (current_params if k == "params" else getattr(row, k)) != v for k, v in wanted.items()
-                        if k != "label" or (dep.key not in SIDES and dep.take_profit_points is None)
+                        if k != "label" or (dep.key not in SIDES and not editable)
                     )
                     for k, v in wanted.items():
                         setattr(row, k, v)
@@ -3775,7 +3776,7 @@ class StrategyRunner:
         context = StrategyContext(
             self, inst, manual_start=manual_start, broker_exit_reconciled=broker_exit_reconciled,
         )
-        params = dep.params_with_take_profit((config.params or {}).get("take_profit_points"))
+        params = dep.params_with_overrides(config.params or {})
         inst.strategy = dep.strategy(params, context, TIMEFRAMES[config.timeframe])
         try:
             await inst.strategy.on_start()

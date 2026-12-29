@@ -11,7 +11,7 @@ from app.core.db import utcnow
 from app.orders.schemas import Order, Side
 from app.strategies.backtest import IST, BacktestError, Run, Simulation
 from app.strategies.base import MARKET_OPEN, Bar, Strategy, Tick
-from app.strategies.deployment import Deployment, TakeProfitPoints
+from app.strategies.deployment import Deployment, EmaLength, TakeProfitPoints
 from app.strategies.nifty_option_replay import unique_candles
 from app.strategies.nifty_spot_seconds import archived_instrument_sessions, fyers_history_symbol
 from app.strategies.opening_option_pairs import NIFTY_SPOT
@@ -24,10 +24,7 @@ EMA_PERIOD = 200
 TAKE_PROFIT = 28
 DAILY_GOAL = 100
 MAX_TRADES_PER_DAY = 50
-ENTRY_REASONS = {1: "Five-second close crossed above EMA 200", -1: "Five-second close crossed below EMA 200"}
 GOAL_EXIT = "Daily running profit reached +100 points intrabar"
-EMA_EXIT = "Five-second close below EMA 200"
-SHORT_EMA_EXIT = "Five-second close above EMA 200"
 SESSION_EXIT = "Regular session close"
 HALT_DAY = "ema200_tp28_halt_day"
 PROFIT_EXIT_ASSUMPTION = (
@@ -35,6 +32,21 @@ PROFIT_EXIT_ASSUMPTION = (
     "Fills use the first applicable target level, or the recorded open if it gaps past a target. "
     "Touches after the open are timestamped at the candle close because the exact tick time is unavailable."
 )
+
+
+def entry_reason(side: int, ema_length: int) -> str:
+    direction = "above" if side > 0 else "below"
+    return f"Five-second close crossed {direction} EMA {ema_length}"
+
+
+def ema_exit_reason(position: int, ema_length: int) -> str:
+    direction = "below" if position > 0 else "above"
+    return f"Five-second close {direction} EMA {ema_length}"
+
+
+ENTRY_REASONS = {side: entry_reason(side, EMA_PERIOD) for side in (1, -1)}
+EMA_EXIT = ema_exit_reason(1, EMA_PERIOD)
+SHORT_EMA_EXIT = ema_exit_reason(-1, EMA_PERIOD)
 
 
 def target_exit_reason(points: float) -> str:
@@ -67,10 +79,11 @@ class Session:
     halted: bool = False
     take_profit: float = TAKE_PROFIT
     entries: int = 0
+    ema_length: int = EMA_PERIOD
 
     def observe_close(self, close: float) -> int:
         previous_ema = self.ema
-        self.ema += 2 / (EMA_PERIOD + 1) * (close - self.ema)
+        self.ema += 2 / (self.ema_length + 1) * (close - self.ema)
         previous_close, self.previous_close = self.previous_close, close
         if previous_close <= previous_ema and close > self.ema:
             return 1
@@ -100,7 +113,7 @@ class Session:
             return (SESSION_EXIT if self.position else None), 0
         if self.position:
             if self.position * (close - self.ema) < 0:
-                return (EMA_EXIT if self.position > 0 else SHORT_EMA_EXIT), crossover
+                return ema_exit_reason(self.position, self.ema_length), crossover
             return None, 0
         return None, crossover
 
@@ -140,10 +153,10 @@ def _candles_by_day(candles: list[Candle]) -> dict[date, list[Candle]]:
     return {day: list(bars.values()) for day, bars in dated.items()}
 
 
-def _new_session(day: date, previous: list[Candle], take_profit: float) -> Session:
-    if len(previous) < EMA_PERIOD:
-        raise OrderError("At least 200 five-second bars from the previous NIFTY session are required.")
-    session = Session(day, previous[0].close, previous[0].close, take_profit=take_profit)
+def _new_session(day: date, previous: list[Candle], take_profit: float, ema_length: int) -> Session:
+    if len(previous) < ema_length:
+        raise OrderError(f"At least {ema_length} five-second bars from the previous session are required.")
+    session = Session(day, previous[0].close, previous[0].close, take_profit=take_profit, ema_length=ema_length)
     for candle in previous[1:]:
         session.observe_close(candle.close)
     return session
@@ -152,9 +165,10 @@ def _new_session(day: date, previous: list[Candle], take_profit: float) -> Sessi
 class NiftyEma200Tp28(Strategy):
     class Params(Strategy.Params):
         take_profit_points: TakeProfitPoints = TAKE_PROFIT
+        ema_length: EmaLength = EMA_PERIOD
 
     name = "nifty_ema200_tp28"
-    description = "Trade both directions on confirmed NIFTY 50 five-second EMA 200 crossovers."
+    description = "Trade both directions on confirmed NIFTY 50 five-second EMA crossovers."
     tags = ("Intraday", "Crossover", "Paper")
     timeframes = ("5s",)
     default_timeframe = "5s"
@@ -192,9 +206,9 @@ class NiftyEma200Tp28(Strategy):
     @classmethod
     def rules(cls, params: "NiftyEma200Tp28.Params") -> list[dict]:
         return [
-            {"kind": "entry_long", "title": "Cross above EMA 200",
+            {"kind": "entry_long", "title": f"Cross above EMA {params.ema_length}",
              "conditions": ["Starting at 09:16 IST, a completed five-second candle closes above EMA 200 after closing at or below it."]},
-            {"kind": "entry_short", "title": "Cross below EMA 200",
+            {"kind": "entry_short", "title": f"Cross below EMA {params.ema_length}",
              "conditions": ["Starting at 09:16 IST, a completed five-second candle closes below EMA 200 after closing at or above it."]},
             {"kind": "exit", "title": "Profit and EMA exits",
              "conditions": [f"Take profit intrabar at +{params.take_profit_points:g} points. Close on an EMA signal only after a five-second close.",
@@ -203,7 +217,7 @@ class NiftyEma200Tp28(Strategy):
             {"kind": "risk", "title": "Daily limits",
              "conditions": ["Stop for the session and flatten as soon as realized plus open P&L reaches +100 points.",
                             f"Open at most {MAX_TRADES_PER_DAY} trades per day. A reversal counts as a new entry.",
-                            "Use the previous regular session's five-second candles to warm up EMA 200."]},
+                            f"Use the previous regular session's five-second candles to warm up EMA {params.ema_length}."]},
         ]
 
     async def on_start(self) -> None:
@@ -227,7 +241,7 @@ class NiftyEma200Tp28(Strategy):
         self._entry_pending = self._exit_pending = None
         history = _candles_by_day(await self.ctx.five_second_history(day - WARMUP_DAYS, day))
         previous = max((d for d in history if d < day), default=None)
-        session = _new_session(day, history.get(previous, []), self.params.take_profit_points)
+        session = _new_session(day, history.get(previous, []), self.params.take_profit_points, self.params.ema_length)
         for candle in history.get(day, []):
             if candle.start + BAR_LENGTH <= before:
                 session.observe_close(candle.close)
@@ -290,7 +304,7 @@ class NiftyEma200Tp28(Strategy):
             await self._halt()
         if signal and signal.closed_at <= tick.at < signal.deadline and session.can_enter:
             submit = self.ctx.buy if signal.side > 0 else self.ctx.sell
-            await submit(reason=ENTRY_REASONS[signal.side], submit_before=signal.deadline)
+            await submit(reason=entry_reason(signal.side, session.ema_length), submit_before=signal.deadline)
 
     async def _submit_exit(self, at: datetime) -> None:
         boundary = at.replace(second=at.second // 5 * 5, microsecond=0)
@@ -410,16 +424,17 @@ def _replay(
     if not requested:
         raise BacktestError(f"No five-second history for {symbol} in this range. Choose dates in the archive or connect FYERS.")
     previous = dict(zip(dates[1:], dates))
-    ready = [day for day in requested if day in previous and len(history[previous[day]]) >= EMA_PERIOD]
+    ema_length = dep.params.ema_length
+    ready = [day for day in requested if day in previous and len(history[previous[day]]) >= ema_length]
     if not ready:
-        raise BacktestError(f"No session for {symbol} has enough previous-session five-second candles to warm up EMA 200.")
+        raise BacktestError(f"No session for {symbol} has the {ema_length} previous-session five-second candles required by EMA {ema_length}.")
     sim = Simulation(dep, symbol, "5s", [], capital, size_pct, fixed_quantity=fixed_quantity, enforce_order_cap=False)
     closes = []
     count = 0
     take_profit = dep.params.take_profit_points
     for day in ready:
         bars = history[day]
-        session = _new_session(day, history[previous[day]], take_profit)
+        session = _new_session(day, history[previous[day]], take_profit, ema_length)
         reason, entry = None, None
         exit_on_close = False
         for candle in bars:
@@ -427,7 +442,7 @@ def _replay(
                 sim.request_at(-sim.position, candle.open, candle.start, reason)
                 session.fill(-session.position, candle.open)
             if entry and candle.start == entry.closed_at and session.can_enter:
-                sim.request_at(entry.side * fixed_quantity, candle.open, candle.start, ENTRY_REASONS[entry.side])
+                sim.request_at(entry.side * fixed_quantity, candle.open, candle.start, entry_reason(entry.side, ema_length))
                 if sim.position:
                     session.fill(entry.side, candle.open)
             if profit := session.replay_profit_exit(candle):
@@ -460,11 +475,12 @@ def _replay(
               if len(ready) < len(requested) else ()),
             "EMA entries, EMA exits and reversals are evaluated after a completed five-second candle.",
             PROFIT_EXIT_ASSUMPTION,
-            "Candles before 09:16 IST update EMA 200. Only crossovers confirmed at or after 09:16 can open a trade.",
+            f"Candles before 09:16 IST update EMA {ema_length}. Only crossovers confirmed at or after 09:16 can open a trade.",
             "Entries use the following five-second open when available. EMA exits use the next observed open or the last close of the session.",
             f"At most {MAX_TRADES_PER_DAY} entries per IST session. The final trade uses the normal exit rules.",
             f"{fixed_quantity} units per trade. The +{take_profit:g} trade target and +100 daily goal use the instrument’s price points per unit.",
             "Historical fills omit spreads, slippage and costs.",
         ),
         take_profit_points=take_profit,
+        ema_length=ema_length,
     )

@@ -77,7 +77,7 @@ def test_tester_uses_wicks_for_profit_and_five_second_closes_for_ema(monkeypatch
     async def reports():
         tester = Backtester()
         default = await tester.run(1, broker, DEPLOYMENT, NIFTY_SPOT, "5s", day, day)
-        custom_dep = replace(DEPLOYMENT, params=DEPLOYMENT.params_with_take_profit(19.5))
+        custom_dep = replace(DEPLOYMENT, params=DEPLOYMENT.params_with_overrides({"take_profit_points": 19.5}))
         custom = await tester.run(1, broker, custom_dep, NIFTY_SPOT, "5s", day, day)
         return default, custom
 
@@ -99,6 +99,23 @@ def test_tester_uses_wicks_for_profit_and_five_second_closes_for_ema(monkeypatch
     assert custom.trades[0].entry_at == trade.entry_at
     assert custom.trades[0].exit_price == 122.5
     assert custom.trades[0].exit_reason == "Position reached +19.5 points intrabar"
+
+
+def test_ema_length_changes_the_crossover_and_required_warmup():
+    day = date(2026, 12, 29)
+    start = datetime.combine(day, time(9, 16), IST)
+    previous = start - timedelta(days=1)
+    warmup = [Candle(previous + timedelta(seconds=5*i), 100, 100, 100, 100) for i in range(200)]
+    bars = [Candle(start + timedelta(seconds=5*i), p, p, p, p) for i, p in enumerate(range(110, 98, -1))]
+    now = start + timedelta(hours=7)
+    fast_dep = replace(DEPLOYMENT, params=DEPLOYMENT.params_with_overrides({"ema_length": 2}))
+    standard = _replay(DEPLOYMENT, NIFTY_SPOT, day, day, 500_000, 100, 65, warmup + bars, now, {day: "test"})
+    fast = _replay(fast_dep, NIFTY_SPOT, day, day, 500_000, 100, 65, warmup[-2:] + bars, now, {day: "test"})
+    assert fast.report()["ema_length"] == 2 and standard.report()["ema_length"] == 200
+    assert fast.trades[0].entry_at == standard.trades[0].entry_at
+    assert fast.trades[0].exit_at < standard.trades[0].exit_at
+    assert fast.trades[0].exit_reason == "Five-second close below EMA 2"
+    assert fast.trades[1].entry_reason == "Five-second close crossed below EMA 2"
 
 
 def test_performance_uses_saved_spot_on_disconnected_zerodha_account(deploy, monkeypatch, tmp_path):
@@ -257,11 +274,13 @@ def test_automatic_options_replay_buys_selected_contract_after_close(deploy, mon
         f"/api/strategies/catalog/{DEPLOYMENT.key}/performance",
         headers=AUTH,
         params={"account_id": ACCOUNT, "symbol": NIFTY_SPOT, "timeframe": "5s", "start": day, "end": day,
-                "option_lots": 2, "take_profit_points": 4},
+                "option_lots": 2, "take_profit_points": 4, "ema_length": 30},
     )
     assert custom.status_code == 200, custom.text
     assert custom.json()["take_profit_points"] == 4
+    assert custom.json()["ema_length"] == 30
     assert custom.json()["trades"][0]["exit_price"] == 106
+    assert custom.json()["trades"][0]["entry_reason"] == "Five-second close crossed above EMA 30"
 
     write_spot(25150)
     wrong_pair = client.get(
@@ -363,7 +382,7 @@ def test_spot_paper_runner_keeps_exits_enabled_after_recovering_fills(deploy, mo
     assert runner.running[instance["id"]].position == 0
 
 
-def test_paper_take_profit_is_persisted_and_locked_while_running(deploy, monkeypatch):
+def test_paper_parameters_are_persisted_and_locked_while_running(deploy, monkeypatch):
     today = datetime.now(IST).date()
     prior = datetime.combine(today - timedelta(days=1), time(9, 16), IST)
     warmup = [Candle(prior + timedelta(seconds=5*i), 200, 200, 200, 200) for i in range(200)]
@@ -374,18 +393,38 @@ def test_paper_take_profit_is_persisted_and_locked_while_running(deploy, monkeyp
 
     created = client.post("/api/strategies", headers=AUTH, json={
         "account_id": ACCOUNT, "deployment_key": DEPLOYMENT.key, "symbol": NIFTY_SPOT,
-        "timeframe": "5s", "take_profit_points": 18.5,
+        "timeframe": "5s", "take_profit_points": 18.5, "ema_length": 75,
     })
     assert created.status_code == 201, created.text
     assert created.json()["params"]["take_profit_points"] == 18.5
+    assert created.json()["params"]["ema_length"] == 75
     instance = f"/api/strategies/{created.json()['id']}"
     invalid = client.patch(instance, headers=AUTH, json={"take_profit_points": 0})
     assert invalid.status_code == 422
     updated = client.patch(instance, headers=AUTH, json={"take_profit_points": 37})
     assert updated.status_code == 200 and updated.json()["params"]["take_profit_points"] == 37
+    assert updated.json()["params"]["ema_length"] == 75
+
+    async def restore_legacy_params():
+        from app.core import db
+        from app.strategies.models import StrategyInstance
+
+        async with db.session() as session, session.begin():
+            row = await session.get(StrategyInstance, created.json()["id"])
+            row.params = {"take_profit_points": 37}
+
+    run(client, restore_legacy_params)
+    run(client, runner.sync, [DEPLOYMENT])
+    rows = client.get("/api/strategies", headers=AUTH, params={"account_id": ACCOUNT}).json()["strategies"]
+    assert rows[0]["params"] == {"take_profit_points": 37, "ema_length": 200}
+
+    assert client.patch(instance, headers=AUTH, json={"ema_length": 4501}).status_code == 422
+    updated = client.patch(instance, headers=AUTH, json={"ema_length": 50})
+    assert updated.status_code == 200 and updated.json()["params"] == {"take_profit_points": 37, "ema_length": 50}
 
     run(client, runner.sync, [DEPLOYMENT])
     active = start_strategy(client, DEPLOYMENT.key)
     assert runner.running[active["id"]].strategy.params.take_profit_points == 37
-    locked = client.patch(instance, headers=AUTH, json={"take_profit_points": 20})
+    assert runner.running[active["id"]].strategy.params.ema_length == 50
+    locked = client.patch(instance, headers=AUTH, json={"ema_length": 20})
     assert locked.status_code == 409

@@ -176,7 +176,7 @@ DEPLOYMENTS: list[Deployment] = [
     ),
     Deployment(
         key="nifty-ema200-tp28-options",
-        label="NIFTY EMA 200 · 200 ITM CE + PE · Intrabar Profit Exits · Paper",
+        label="NIFTY EMA · 200 ITM CE + PE · Intrabar Profit Exits · Paper",
         strategy=NiftyEma200OptionPaper,
         symbol=NIFTY_SPOT,
         quantity=65,
@@ -187,7 +187,7 @@ DEPLOYMENTS: list[Deployment] = [
     ),
     Deployment(
         key="nifty-ema200-tp28",
-        label="NIFTY EMA 200 · Long & Short · 5s EMA · Intrabar TP",
+        label="NIFTY EMA · Long & Short · 5s · Intrabar TP",
         strategy=NiftyEma200Tp28,
         symbol=NIFTY_SPOT,
         quantity=1,

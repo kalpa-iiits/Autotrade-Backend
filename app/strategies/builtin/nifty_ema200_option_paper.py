@@ -11,15 +11,15 @@ from app.core.db import utcnow
 from app.orders.schemas import Order, Product, Side
 from app.strategies.base import BarBuilder, Tick
 from app.strategies.builtin.nifty_ema200_tp28 import (
-    BAR_LENGTH, DAILY_GOAL, ENTRY_REASONS, GOAL_EXIT, MAX_TRADES_PER_DAY, SESSION_END, SESSION_EXIT, TRADE_START, WARMUP_DAYS,
-    EntrySignal, NiftyEma200Tp28, Session, _candles_by_day, _new_session, _regular, profit_exit,
+    BAR_LENGTH, DAILY_GOAL, GOAL_EXIT, MAX_TRADES_PER_DAY, SESSION_END, SESSION_EXIT, TRADE_START, WARMUP_DAYS,
+    EntrySignal, NiftyEma200Tp28, Session, _candles_by_day, _new_session, _regular, entry_reason, profit_exit,
 )
 from app.strategies.nifty_option_replay import unique_candles
 from app.strategies.nifty_spot_seconds import archived_instrument_sessions, fyers_history_symbol
 from app.strategies.opening_option_pairs import IST, select_pair
 
 HALT_DAY = "ema200_option_paper_halt_day"
-RECOVERY_EXIT = "EMA 200 options paper position recovery"
+RECOVERY_EXIT = "EMA options paper position recovery"
 
 
 @dataclass
@@ -60,7 +60,7 @@ def _basis(fills: dict[str, tuple[str, Side, int, float | None]]) -> Basis | Non
 
 class NiftyEma200OptionPaper(NiftyEma200Tp28):
     name = "nifty_ema200_option_paper"
-    description = "Paper-trade the daily 200-point ITM CE and PE on their own five-second EMA 200 crossovers."
+    description = "Paper-trade the daily 200-point ITM CE and PE on their own five-second EMA crossovers."
     tags = ("NIFTY Options", "Long and short", "Paper")
     backtest_default_market = "options"
     primary_symbol_only = False
@@ -80,14 +80,14 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
         return [
             {"kind": "entry_long", "title": "Buy the selected CE or PE", "conditions": [
                 "Select the nearest-expiry CE 200 points below ATM and PE 200 points above ATM using the 09:16 IST NIFTY open.",
-                "Go long when the option's own five-second close crosses above EMA 200.",
+                f"Go long when the option's own five-second close crosses above EMA {params.ema_length}.",
             ]},
             {"kind": "entry_short", "title": "Short the selected CE or PE", "conditions": [
-                "Go short when the option's own five-second close crosses below EMA 200.",
+                f"Go short when the option's own five-second close crosses below EMA {params.ema_length}.",
                 "Hold one position at a time in whole lots. If both legs signal while flat, choose CE.",
             ]},
             {"kind": "exit", "title": "Premium target and EMA exits", "conditions": [
-                f"Take profit intrabar at +{params.take_profit_points:g} premium points. Exit on a five-second close on the other side of EMA 200 or at the session close.",
+                f"Take profit intrabar at +{params.take_profit_points:g} premium points. Exit on a five-second close on the other side of EMA {params.ema_length} or at the session close.",
                 "On an opposite crossover, close the held contract before entering in the other direction.",
                 "Flatten and stop for the day as soon as realized plus open profit reaches +100 points.",
                 f"Open at most {MAX_TRADES_PER_DAY} trades per day across CE and PE. A reversal counts as a new entry.",
@@ -133,7 +133,7 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
                 if len(bars) >= len(saved.get(session_day, ())):
                     saved[session_day] = bars
         prior = max((d for d in saved if d < day), default=None)
-        session = _new_session(day, saved.get(prior, []), self.params.take_profit_points)
+        session = _new_session(day, saved.get(prior, []), self.params.take_profit_points, self.params.ema_length)
         for bar in sorted(saved.get(day, []), key=lambda candle: candle.start):
             if bar.start + BAR_LENGTH <= now:
                 session.observe_close(bar.close)
@@ -154,7 +154,7 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
             pair = select_pair(await self.ctx.option_contracts(), spot, self.day)
             charts = await asyncio.gather(*(self._warm_chart(contract, now) for contract in pair.values()))
         except (OrderError, ValueError, KeyError, OSError) as exc:
-            self.ctx.log(f"Waiting for the EMA 200 option pair or warmup: {exc}")
+            self.ctx.log(f"Waiting for the option pair or EMA {self.params.ema_length} warmup: {exc}")
             return
         selected = {chart.contract.symbol: chart for chart in charts}
         if await self.ctx.preselect_option_symbols(set(selected) | set(self.ctx.positions)):
@@ -278,5 +278,5 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
             self.ctx.log(f"Use a whole number of lots for {tick.symbol}")
             return
         submit = self.ctx.buy if signal.side > 0 else self.ctx.sell
-        await submit(units, ENTRY_REASONS[signal.side], symbol=tick.symbol, product=Product.INTRADAY,
+        await submit(units, entry_reason(signal.side, chart.session.ema_length), symbol=tick.symbol, product=Product.INTRADAY,
                      submit_before=signal.deadline)
