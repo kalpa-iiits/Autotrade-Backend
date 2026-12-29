@@ -2,9 +2,10 @@ from datetime import datetime
 from math import isfinite
 
 from app.brokers import OrderError
+from app.brokers.base import Candle
 from app.core.db import utcnow
 from app.orders.schemas import Side
-from app.strategies.backtest import BacktestContext
+from app.strategies.backtest import ASSUMPTIONS, BacktestContext, _ticks
 from app.strategies.base import Bar, Strategy, Tick
 from app.strategies.instruments import ARROW_FUTURE, OPTION_SYMBOL
 from app.strategies.nifty_option_replay import replay_minute_option_pair
@@ -14,6 +15,12 @@ EMA_PERIOD = 5
 ENTRY_POINTS = 2.0
 TARGET_POINTS = 3.0
 PAPER_DISPATCH_TARGET_MS = 1.0
+REPLAY_ASSUMPTIONS = (
+    f"Buy fills are modeled at EMA({EMA_PERIOD}) − {ENTRY_POINTS:g} and take-profit fills at "
+    f"EMA({EMA_PERIOD}) + {TARGET_POINTS:g} once price touches or passes the respective level. "
+    "The EMA uses completed one-minute closes.",
+    "Five-second candles where available, or one-minute candles otherwise, approximate the order of level touches.",
+)
 
 
 class Ema5(Strategy):
@@ -27,7 +34,7 @@ class Ema5(Strategy):
     default_timeframe = "1m"
     default_instrument_lot = True
     primary_symbol_only = True
-    backtest_note = "Historical candles approximate intraminute price moves and the order in which levels are reached."
+    backtest_note = " ".join(REPLAY_ASSUMPTIONS)
     backtest_option_symbol = NIFTY_SPOT
     backtest_option_note = (
         "Auto selects the upcoming NIFTY expiry separately for each session. You can also choose a fixed expiry. "
@@ -35,6 +42,10 @@ class Ema5(Strategy):
         "and runs 5 EMA independently on each option premium."
     )
     replay_backtest_weekly_options = staticmethod(replay_minute_option_pair)
+
+    @classmethod
+    def backtest_assumptions(cls, params: Strategy.Params) -> tuple[str, ...]:
+        return (*REPLAY_ASSUMPTIONS, *ASSUMPTIONS[1:])
 
     @classmethod
     def uses_instrument_lot(cls, symbol: str) -> bool:
@@ -86,14 +97,23 @@ class Ema5(Strategy):
     async def on_bar(self, bar: Bar) -> None:
         self._add_close(bar.close)
 
+    async def on_backtest_candle(self, candle: Candle) -> None:
+        execution = self.ctx.execution_candles(candle)
+        for bar in execution or (candle,):
+            for at, price in _ticks(bar, 5 if execution else 60):
+                await self.on_tick(Tick(self.ctx.symbol, price, at))
+                self.ctx.mark(price, at)
+        self._add_close(candle.close)
+
     async def on_tick(self, tick: Tick) -> None:
         if tick.symbol != self.ctx.symbol or not isfinite(tick.price) or tick.price <= 0:
             return
         if self._last_tick is not None and tick.at < self._last_tick:
             return
         self._last_tick = tick.at
-        # Only the close is needed, so ticks from the first partial minute are usable.
-        await super().on_tick(tick)
+        if not self._backtest:
+            # Only the close is needed, so ticks from the first partial minute are usable.
+            await super().on_tick(tick)
 
         ema = self._ema
         previous = self._previous_price
@@ -110,7 +130,9 @@ class Ema5(Strategy):
         if position > 0 and ema_ready and round(tick.price - ema, 9) >= TARGET_POINTS:
             reason = f"Take profit at EMA({EMA_PERIOD}) + {TARGET_POINTS:g} points"
             if self._backtest:
-                await self.ctx.exit(reason=reason)
+                target = ema + TARGET_POINTS
+                self.ctx.mark(target, tick.at)
+                await self.ctx.exit_at(target, tick.at, reason, observed=True, limit=True)
             elif self.ctx.broker_name == "paper":
                 await self.ctx.submit_paper_tick(Side.SELL, reason, target_ms=PAPER_DISPATCH_TARGET_MS)
             else:
@@ -118,7 +140,10 @@ class Ema5(Strategy):
         elif position == 0 and self._armed and ema_ready and round(ema - tick.price, 9) >= ENTRY_POINTS:
             if self._backtest or self.ctx.entry_orders_available:
                 reason = f"Live price at least {ENTRY_POINTS:g} points below EMA({EMA_PERIOD})"
-                if not self._backtest and self.ctx.broker_name == "paper":
+                if self._backtest:
+                    reason = f"Buy at EMA({EMA_PERIOD}) − {ENTRY_POINTS:g} points"
+                    await self.ctx.buy_at(ema - ENTRY_POINTS, tick.at, reason, observed=True, limit=True)
+                elif self.ctx.broker_name == "paper":
                     await self.ctx.submit_paper_tick(Side.BUY, reason, target_ms=PAPER_DISPATCH_TARGET_MS)
                 else:
                     await self.ctx.buy(reason=reason)

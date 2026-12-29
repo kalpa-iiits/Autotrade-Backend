@@ -86,8 +86,8 @@ def test_ema5_replays_both_premiums_for_the_selected_expiry(deploy, monkeypatch,
         return [
             row for day in days for row in (
                 *[at(day, minute, premium, premium, premium, premium) for minute in range(15, 20)],
-                at(day, 20, premium, premium, premium - 2, premium),
-                at(day, 21, premium, premium + 3, premium, premium + 3),
+                at(day, 20, premium, premium, premium - 8, premium - 3),
+                at(day, 21, premium - 3, premium + 8, premium - 3, premium + 8),
             )
         ]
 
@@ -104,13 +104,16 @@ def test_ema5_replays_both_premiums_for_the_selected_expiry(deploy, monkeypatch,
     assert report["symbol"] == spot
     assert report["option_expiry"] == expiry.isoformat() and report["option_lots"] == 2
     assert [(row["option"]["kind"], row["quantity"], row["entry_price"], row["exit_price"])
-            for row in report["trades"]] == [("CE", 130, 98, 103), ("PE", 130, 148, 153)]
+            for row in report["trades"]] == [("CE", 130, 98, 102), ("PE", 130, 148, 152)]
     assert any("1 without both premium histories" in item for item in report["assumptions"])
 
     contract_query = {key: value for key, value in query.items() if not key.startswith("option_")}
+    contract_query["end"] = first
     direct = client.get(url, params=contract_query, headers=AUTH)
     assert direct.is_success, direct.text
-    assert direct.json()["symbol"] == call.symbol and direct.json()["option_expiry"] is None
+    direct_report = direct.json()
+    assert direct_report["symbol"] == call.symbol and direct_report["option_expiry"] is None
+    assert [(row["entry_price"], row["exit_price"]) for row in direct_report["trades"]] == [(98, 102)]
 
 
 def test_ema5_rolls_weekly_expiries_and_supports_a_fixed_expiry(deploy, monkeypatch, tmp_path):
@@ -133,9 +136,9 @@ def test_ema5_rolls_weekly_expiries_and_supports_a_fixed_expiry(deploy, monkeypa
                     for offset in range(0, 60, 5):
                         price = base
                         if minute == 20 and offset:
-                            price -= 2
+                            price -= 6
                         if minute == 21:
-                            price += 4
+                            price += 8
                         at = datetime.combine(day, time(9, minute, offset), IST)
                         writer.writerow((int(at.timestamp()), price, price, price, price, 1))
 
@@ -168,6 +171,12 @@ def test_ema5_rolls_weekly_expiries_and_supports_a_fixed_expiry(deploy, monkeypa
         (second.isoformat(), second_expiry.isoformat(), second_call),
         (second.isoformat(), second_expiry.isoformat(), second_put),
     }
+
+    assert {(row["option"]["kind"], row["entry_price"], row["exit_price"]) for row in rolled["trades"]} == {
+        ("CE", 98, 101), ("PE", 148, 151),
+    }
+    assert all(row["entry_at"].endswith("09:20:05+05:30") and row["exit_at"].endswith("09:21:00+05:30")
+               for row in rolled["trades"])
 
     response = client.get(url, headers=AUTH, params={**params, "option_expiry": expiries[0]})
     assert response.is_success, response.text

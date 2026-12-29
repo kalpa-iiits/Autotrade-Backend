@@ -233,9 +233,10 @@ async def replay_minute_option_pair(
                 "Each session selects the CE 200 points below and PE 200 points above the rounded ATM strike "
                 "using the 09:20 IST NIFTY open",
                 "The two legs trade their own premiums, with the selected number of lots applied to each leg",
-                "Earlier session candles warm up the EMA. Signals approximate moves within one-minute candles",
-                "Fills use the next usable five-second open or the estimated minute price, with one adverse tick when available",
-                "Open positions are closed at the last available price of each replayed session",
+                "Earlier session candles warm up the EMA",
+                *((dep.strategy.backtest_note,) if dep.strategy.backtest_note else ()),
+                "Open positions are closed at the last available price of each replayed session "
+                "with one adverse tick when available",
                 f"Replayed {pairs} paired sessions, including {len(covered)} archived sessions. "
                 f"Skipped {unlisted} sessions without eligible strikes "
                 f"and {skipped} without both premium histories",
