@@ -1,0 +1,360 @@
+"""Close-confirmed NIFTY 50 long-only EMA strategy with paper execution."""
+
+import asyncio
+from collections import Counter
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
+from math import isfinite
+
+from app.brokers.base import Broker, Candle, OrderError
+from app.orders.schemas import Order, Side
+from app.strategies.backtest import IST, BacktestError, Run, Simulation
+from app.strategies.base import MARKET_OPEN, Bar, Strategy, Tick
+from app.strategies.deployment import Deployment
+from app.strategies.nifty_option_replay import unique_candles
+from app.strategies.nifty_spot_seconds import archived_instrument_sessions, fyers_history_symbol
+from app.strategies.opening_option_pairs import NIFTY_SPOT
+
+BAR_LENGTH = timedelta(seconds=5)
+SESSION_END = time(15, 30)
+WARMUP_DAYS = timedelta(days=10)
+EMA_PERIOD = 200
+TAKE_PROFIT = 28
+DAILY_GOAL = 100
+PAPER_MAX_TRADES = 50
+ENTRY_REASON = "Five-second close crossed above EMA 200"
+GOAL_EXIT = "Daily running profit reached +100 points at the five-second close"
+TARGET_EXIT = "Position reached +28 points at the five-second close"
+EMA_EXIT = "Five-second close below EMA 200"
+RECOVERY_EXIT = "Flatten a short left by the previous strategy version"
+SESSION_EXIT = "Regular session close"
+HALT_DAY = "ema200_tp28_halt_day"
+
+
+@dataclass
+class Session:
+    day: date
+    ema: float
+    previous_close: float
+    position: int = 0
+    entry: float | None = None
+    realized: float = 0.0
+    entries: int = 0
+    halted: bool = False
+
+    def observe_close(self, close: float) -> bool:
+        previous_ema = self.ema
+        self.ema += 2 / (EMA_PERIOD + 1) * (close - self.ema)
+        previous_close, self.previous_close = self.previous_close, close
+        return previous_close <= previous_ema and close > self.ema
+
+    def fill(self, side: int, price: float) -> None:
+        if not self.position:
+            self.position, self.entry = side, price
+            self.entries += 1
+        elif self.position == -side and self.entry is not None:
+            self.realized = round(self.realized + self.position * (price - self.entry), 8)
+            self.position, self.entry = 0, None
+        else:
+            raise ValueError("Expected one NIFTY paper position at a time")
+
+    def decision(self, close: float, crossed_above: bool, *, final_bar: bool) -> tuple[str | None, bool]:
+        if self.position < 0:
+            return RECOVERY_EXIT, False
+        move = round(self.position * (close - self.entry), 8) if self.entry is not None else 0.0
+        if self.halted or self.realized + move >= DAILY_GOAL:
+            self.halted = True
+            return (GOAL_EXIT if self.position else None), False
+        if final_bar:
+            return (SESSION_EXIT if self.position else None), False
+        if self.position:
+            if move >= TAKE_PROFIT:
+                return TARGET_EXIT, False
+            return (EMA_EXIT if close < self.ema else None), False
+        return None, crossed_above
+
+
+def _regular(at: datetime) -> bool:
+    return MARKET_OPEN <= at.astimezone(IST).time() < SESSION_END
+
+
+def _candles_by_day(candles: list[Candle]) -> dict[date, list[Candle]]:
+    dated: dict[date, dict[datetime, Candle]] = {}
+    for candle in sorted(candles, key=lambda item: item.start):
+        if _regular(candle.start):
+            dated.setdefault(candle.start.astimezone(IST).date(), {})[candle.start] = candle
+    return {day: list(bars.values()) for day, bars in dated.items()}
+
+
+def _new_session(day: date, previous: list[Candle]) -> Session:
+    if len(previous) < EMA_PERIOD:
+        raise OrderError("At least 200 five-second bars from the previous NIFTY session are required.")
+    session = Session(day, previous[0].close, previous[0].close)
+    for candle in previous[1:]:
+        session.observe_close(candle.close)
+    return session
+
+
+class NiftyEma200Tp28(Strategy):
+    name = "nifty_ema200_tp28"
+    description = "Buy NIFTY 50 on confirmed five-second crosses above EMA 200."
+    tags = ("Intraday", "Crossover", "Paper")
+    timeframes = ("5s",)
+    default_timeframe = "5s"
+    clock_interval = 0.25
+    paper_only = True
+    primary_symbol_only = True
+    capital_sizing = False
+    backtest_option_symbol = NIFTY_SPOT
+    backtest_option_note = (
+        "Selects the nearest-expiry CE and PE 200 points ITM at 09:20 IST. "
+        "Each option uses its own completed five-second premium candles."
+    )
+    backtest_without_broker = True
+    backtest_fixed_size_only = True
+    backtest_note = (
+        "This long-only version checks entries and exits only at five-second closes. "
+        "The earlier intrabar results use different exit timing."
+    )
+
+    @classmethod
+    def check_symbol(cls, symbol: str) -> None:
+        if symbol != NIFTY_SPOT:
+            raise ValueError("This strategy uses NSE:NIFTY50-INDEX on a paper account.")
+
+    @classmethod
+    def check_backtest_symbol(cls, symbol: str) -> None:
+        fyers_history_symbol(symbol)
+
+    @classmethod
+    def fixed_quantity_for_timeframe(cls, timeframe: str) -> int:
+        return 1
+
+    @classmethod
+    def fixed_backtest_quantity_for_timeframe(cls, timeframe: str) -> None:
+        return None
+
+    @classmethod
+    def rules(cls, params: Strategy.Params) -> list[dict]:
+        return [
+            {"kind": "entry_long", "title": "Cross above EMA 200",
+             "conditions": ["A completed five-second candle closes above EMA 200 after closing at or below it."]},
+            {"kind": "exit", "title": "Close-confirmed exit",
+             "conditions": ["At a five-second close, exit at +28 points on the trade or on a close below EMA 200.",
+                            "After a take-profit, wait for a fresh crossover. Flatten at the final session close."]},
+            {"kind": "risk", "title": "Daily limits",
+             "conditions": ["Paper execution stops opening trades after 50 entries.",
+                            "Stop for the session and flatten when a five-second close puts realized plus open P&L at +100 points.",
+                            "Use the previous regular session's five-second candles to warm up EMA 200."]},
+        ]
+
+    async def on_start(self) -> None:
+        now = datetime.now(IST)
+        self._session: Session | None = None
+        self._last_tick: datetime | None = None
+        self._processed: datetime | None = None
+        self._capture_from = datetime.fromtimestamp(
+            (int(now.timestamp()) // self.bar_seconds + 1) * self.bar_seconds, IST,
+        )
+        self._seen_fills: set[str] = set()
+        self._carry = False
+        self._exit_pending: str | None = None
+        self._square_off_at: datetime | None = None
+        await self._load_session(now)
+
+    async def _load_session(self, before: datetime) -> None:
+        day = before.astimezone(IST).date()
+        history = _candles_by_day(await self.ctx.five_second_history(day - WARMUP_DAYS, day))
+        previous = max((d for d in history if d < day), default=None)
+        session = _new_session(day, history.get(previous, []))
+        for candle in history.get(day, []):
+            if candle.start + BAR_LENGTH <= before:
+                session.observe_close(candle.close)
+                self._processed = candle.start
+        self._seen_fills.clear()
+        for order_id, symbol, side, quantity, price in await self.ctx.session_order_fills(day):
+            if symbol != self.ctx.symbol:
+                continue
+            if quantity != 1 or price is None or not isfinite(price):
+                raise OrderError("NIFTY paper fill history could not be reconciled")
+            session.fill(1 if side == Side.BUY else -1, price)
+            self._seen_fills.add(order_id)
+        self._carry = self.ctx.position != session.position
+        session.halted = self.ctx.strategy_state.get(HALT_DAY) == day.isoformat()
+        self._session = session
+
+    def on_session_order_fill(self, order: Order) -> None:
+        session = self._session
+        if (session is None or order.symbol != self.ctx.symbol or order.id in self._seen_fills
+                or order.created_at.astimezone(IST).date() != session.day
+                or order.filled_quantity != 1 or order.filled_price is None):
+            return
+        self._seen_fills.add(order.id)
+        if not self._carry:
+            session.fill(1 if order.side == Side.BUY else -1, float(order.filled_price))
+
+    async def on_tick(self, tick: Tick) -> None:
+        if (tick.symbol != self.ctx.symbol or tick.at < self._capture_from or not _regular(tick.at)
+                or (self._last_tick is not None and tick.at < self._last_tick)):
+            return
+        self._last_tick = tick.at
+        await super().on_tick(tick)
+
+    async def on_clock(self, now: datetime) -> None:
+        if bar := self._bars.close_due(now):
+            await self.on_bar(bar)
+        local = now.astimezone(IST)
+        end = datetime.combine(local.date(), SESSION_END, IST)
+        if not end <= local < end + 3 * BAR_LENGTH or not self.ctx.position or self.ctx.order_pending:
+            return
+        boundary = end + ((local - end) // BAR_LENGTH) * BAR_LENGTH
+        if self._square_off_at != boundary:
+            self._square_off_at = boundary
+            await self.ctx.exit(reason=SESSION_EXIT)
+
+    async def on_bar(self, bar: Bar) -> None:
+        if not _regular(bar.start) or (self._processed is not None and bar.start <= self._processed):
+            return
+        day = bar.start.astimezone(IST).date()
+        if self._session is None or day != self._session.day:
+            await self._load_session(bar.start)
+        session = self._session
+        self._processed = bar.start
+        crossed_above = session.observe_close(bar.close)
+        if self.ctx.order_pending:
+            return
+        if self._carry or session.position != self.ctx.position:
+            if self.ctx.position:
+                self._carry = True
+                await self._halt()
+                await self.ctx.exit(reason="Flatten unmatched NIFTY paper position at the five-second close")
+            return
+        closed_at = bar.start + BAR_LENGTH
+        final = closed_at.astimezone(IST).time() >= SESSION_END
+        if final:
+            self._square_off_at = closed_at
+        reason, buy = session.decision(bar.close, crossed_above, final_bar=final)
+        if session.halted:
+            await self._halt()
+        if not self.ctx.position:
+            self._exit_pending = None
+        elif reason or self._exit_pending:
+            self._exit_pending = reason or self._exit_pending
+            await self.ctx.exit(reason=self._exit_pending)
+            if not self.ctx.position:
+                self._exit_pending = None
+        if (buy and not self.ctx.position and not self.ctx.order_pending
+                and not session.position and session.entries < PAPER_MAX_TRADES
+                and session.realized < DAILY_GOAL and not session.halted):
+            await self.ctx.buy(reason=ENTRY_REASON, submit_before=closed_at + BAR_LENGTH)
+
+    async def _halt(self) -> None:
+        session = self._session
+        session.halted = True
+        day = session.day.isoformat()
+        if self.ctx.strategy_state.get(HALT_DAY) != day:
+            await self.ctx.save_strategy_state(self.ctx.strategy_state | {HALT_DAY: day})
+
+    @staticmethod
+    async def replay_backtest_spot(
+        broker: Broker | None, dep: Deployment, symbol: str, timeframe: str, start: date, end: date,
+        capital: float, size_pct: float, fixed_quantity: int,
+    ) -> Run:
+        dep.check_timeframe(timeframe)
+        now = datetime.now(IST)
+        sessions, sources = await _load_seconds(broker, symbol, start, end, now)
+        candles = [c for bars in sessions.values() for c in bars]
+        return await asyncio.to_thread(
+            _replay, dep, symbol, start, end, capital, size_pct, fixed_quantity, candles, now, sources,
+        )
+
+    @staticmethod
+    async def replay_backtest_weekly_options(
+        broker: Broker | None, dep: Deployment, symbol: str, timeframe: str, start: date, end: date,
+        capital: float, size_pct: float, expiry: date | None, lots: int,
+    ) -> Run:
+        from app.strategies.nifty_ema200_options import replay_ema200_options
+
+        dep.check_timeframe(timeframe)
+        return await replay_ema200_options(broker, dep, symbol, start, end, capital, size_pct, expiry, lots)
+
+
+async def _load_seconds(
+    broker: Broker | None, symbol: str, start: date, end: date, now: datetime,
+) -> tuple[dict[date, list[Candle]], dict[date, str]]:
+    history_symbol = fyers_history_symbol(symbol)
+    first = start - WARMUP_DAYS
+    try:
+        sessions, sources = await asyncio.to_thread(archived_instrument_sessions, history_symbol, first, end)
+    except (OSError, ValueError, KeyError) as exc:
+        raise BacktestError(f"Could not read saved history for {symbol}: {exc}") from exc
+    recent = max(first, now.date() - timedelta(days=29))
+    if broker is not None and recent <= end:
+        try:
+            async with asyncio.timeout(15):
+                seconds = await broker.get_backtest_execution_history(history_symbol, recent, end)
+        except (OrderError, OSError, TimeoutError) as exc:
+            if not any(start <= day <= end for day in sessions):
+                raise BacktestError(f"Could not load five-second FYERS history for {symbol}: {exc}") from exc
+            seconds = []
+        for day, bars in _candles_by_day(unique_candles(seconds)).items():
+            saved_count = len(sessions.get(day, ()))
+            if len(bars) > saved_count or (len(bars) == saved_count and sources.get(day) == "saved Breeze"):
+                sessions[day], sources[day] = bars, "connected FYERS"
+    return sessions, sources
+
+
+def _replay(
+    dep: Deployment, symbol: str, start: date, end: date, capital: float, size_pct: float, fixed_quantity: int,
+    candles: list[Candle], now: datetime, sources: dict[date, str],
+) -> Run:
+    history = _candles_by_day([c for c in candles if c.start + BAR_LENGTH <= now])
+    dates = list(history)
+    requested = [day for day in dates if start <= day <= end]
+    if not requested:
+        raise BacktestError(f"No five-second history for {symbol} in this range. Choose dates in the archive or connect FYERS.")
+    previous = dict(zip(dates[1:], dates))
+    ready = [day for day in requested if day in previous and len(history[previous[day]]) >= EMA_PERIOD]
+    if not ready:
+        raise BacktestError(f"No session for {symbol} has enough previous-session five-second candles to warm up EMA 200.")
+    sim = Simulation(dep, symbol, "5s", [], capital, size_pct, fixed_quantity=fixed_quantity, enforce_order_cap=False)
+    closes = []
+    count = 0
+    for day in ready:
+        bars = history[day]
+        session = _new_session(day, history[previous[day]])
+        reason, buy = None, False
+        exit_on_close = False
+        for candle in bars:
+            if reason and session.position:
+                sim.request_at(-sim.position, candle.open, candle.start, reason)
+                session.fill(-session.position, candle.open)
+            if buy and not session.halted and session.realized < DAILY_GOAL:
+                sim.request_at(fixed_quantity, candle.open, candle.start, ENTRY_REASON)
+                if sim.position:
+                    session.fill(1, candle.open)
+            closed_at = candle.start + BAR_LENGTH
+            sim.mark(candle.close, closed_at)
+            crossed_above = session.observe_close(candle.close)
+            exit_on_close = closed_at.astimezone(IST).time() >= SESSION_END
+            reason, buy = session.decision(candle.close, crossed_above, final_bar=exit_on_close)
+        last = bars[-1]
+        if sim.position:
+            at = last.start + BAR_LENGTH
+            sim.request_at(-sim.position, last.close, at, reason if exit_on_close and reason else SESSION_EXIT)
+        closes.append((last.start + BAR_LENGTH, last.close))
+        count += len(bars)
+    return Run(
+        dep.key, symbol, "5s", capital, size_pct, start, end, count, history[ready[0]][0].start,
+        closes[-1][0], sim.blocked, sim.trades, closes, fixed_quantity,
+        assumptions=(
+            f"Source coverage: {', '.join(f'{n} {source}' for source, n in Counter(sources[day] for day in ready).items())} "
+            f"sessions from {ready[0]} to {ready[-1]}. Dates without candles are skipped.",
+            *((f"Skipped {len(requested) - len(ready)} sessions with insufficient previous-session warmup.",)
+              if len(ready) < len(requested) else ()),
+            "EMA and both profit thresholds are evaluated after a completed five-second candle.",
+            "Orders use the next available five-second open within the session. Remaining positions are marked out at the last close.",
+            f"{fixed_quantity} units per trade. The +28 trade target and +100 daily goal use the instrument’s price points per unit.",
+            "Historical fills omit spreads, slippage and costs.",
+        ),
+    )

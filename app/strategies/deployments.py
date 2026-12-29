@@ -20,6 +20,8 @@ from app.strategies.builtin.nifty_0922_auto_options import Nifty0922AutoOptionBr
 from app.strategies.builtin.nifty_adaptive_premium_reset_13l import (
     NiftyAdaptivePremiumReset13LStrategy,
 )
+from app.strategies.builtin.nifty_ema200_option_paper import NiftyEma200OptionPaper
+from app.strategies.builtin.nifty_ema200_tp28 import NiftyEma200Tp28
 from app.strategies.builtin.nifty_open_reference_futures import (
     EMA_PERIOD as OPEN_REFERENCE_EMA_PERIOD,
     REFERENCE_TIME as OPEN_REFERENCE_TIME,
@@ -170,6 +172,26 @@ DEPLOYMENTS: list[Deployment] = [
         max_position=1_800,
         max_orders_per_day=200,
         backtest_initial_capital=1_000_000,
+        backtest_fixed_quantity=65,
+    ),
+    Deployment(
+        key="nifty-ema200-tp28-options",
+        label="NIFTY EMA 200 · 200 ITM CE + PE · Paper",
+        strategy=NiftyEma200OptionPaper,
+        symbol=NIFTY_SPOT,
+        quantity=65,
+        max_order_qty=1_800,
+        max_position=1_800,
+        max_orders_per_day=9_000,
+        backtest_fixed_quantity=65,
+    ),
+    Deployment(
+        key="nifty-ema200-tp28",
+        label="NIFTY EMA 200 · Long Only · 5s Close · TP 28",
+        strategy=NiftyEma200Tp28,
+        symbol=NIFTY_SPOT,
+        quantity=1,
+        max_orders_per_day=100,
         backtest_fixed_quantity=65,
     ),
     Deployment(

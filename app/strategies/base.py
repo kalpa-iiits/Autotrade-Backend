@@ -48,7 +48,9 @@ def before_market_open(at: datetime) -> bool:
 
 TIMEFRAMES: dict[str, int] = {
     "1m": 60, "3m": 180, "5m": 300, "10m": 600, "15m": 900, "30m": 1800, "60m": 3600,
+    "5s": 5,
 }
+DEFAULT_TIMEFRAMES = tuple(key for key in TIMEFRAMES if key != "5s")
 
 
 @dataclass
@@ -145,6 +147,7 @@ class Strategy(ABC):
     backtest_commission_per_unit: ClassVar[float] = 0.0  # per side
     backtest_fixed_size_only: ClassVar[bool] = False
     backtest_show_gross: ClassVar[bool] = False
+    backtest_without_broker: ClassVar[bool] = False
     paper_only: ClassVar[bool] = False
 
     @classmethod
@@ -221,7 +224,7 @@ class Strategy(ABC):
     clock_interval: ClassVar[float | None] = None
 
     # Timeframes this strategy may run on, and the one new deployments get by default.
-    timeframes: ClassVar[tuple[str, ...]] = tuple(TIMEFRAMES)
+    timeframes: ClassVar[tuple[str, ...]] = DEFAULT_TIMEFRAMES
     default_timeframe: ClassVar[str] = "5m"
     bar_offset_seconds: ClassVar[int] = 0
 

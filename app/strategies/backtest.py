@@ -8,7 +8,7 @@ their own bar grouping and explicitly specify prices observed at an open or rest
 
 A test covers a date range (up to MAX_RANGE_DAYS) and starting capital. Trades are sized from
 the capital like TradingView's "% of equity" order size unless the deployment specifies a fixed
-backtest quantity. The deployment's max_orders_per_day still applies; live position limits don't.
+backtest quantity. The deployment's order cap applies unless the strategy replay opts out.
 """
 
 import asyncio
@@ -212,6 +212,7 @@ class Simulation:
     size_pct: float = DEFAULT_SIZE_PCT
     tick_size: float | None = None
     fixed_quantity: int | None = DEPLOYMENT_SIZE  # units per entry; None sizes from `size_pct` of equity
+    enforce_order_cap: bool = field(default=True, kw_only=True)
     position: int = 0
     last_price: float | None = None
     now: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
@@ -260,7 +261,7 @@ class Simulation:
         if day != self._orders_day:
             self._orders_day, self._orders_count = day, 0
         if not reduces_only and (abs(new) > max(self.quantity, abs(self.position))
-                                 or self._orders_count >= self.max_orders_per_day):
+                                 or (self.enforce_order_cap and self._orders_count >= self.max_orders_per_day)):
             self.blocked += 1
             return
         self._orders_count += 1
@@ -746,7 +747,7 @@ class Backtester:
             raise BacktestError(f"Pick a range of at most {MAX_RANGE_DAYS} days")
         return start, end
 
-    async def run(self, account_id: int, broker: Broker, dep: Deployment, symbol: str, timeframe: str,
+    async def run(self, account_id: int, broker: Broker | None, dep: Deployment, symbol: str, timeframe: str,
                   start: date, end: date, capital: float = DEFAULT_CAPITAL, size_pct: float = DEFAULT_SIZE_PCT,
                   fixed_quantity: int | None = DEPLOYMENT_SIZE, *,
                   option_expiry: date | None = None, option_lots: int | None = None) -> Run:
@@ -761,6 +762,11 @@ class Backtester:
         weekly_replay = getattr(dep.strategy, "replay_backtest_weekly_options", None)
         spot_replay = getattr(dep.strategy, "replay_backtest_spot", None)
         use_weekly = weekly_replay is not None and (option_lots is not None or option_expiry is not None)
+        archived_replay = dep.strategy.backtest_without_broker and (
+            use_weekly or (spot_replay is not None and option_expiry is None)
+        )
+        if broker is None and not archived_replay:
+            raise BacktestError("A connected broker is required for this backtest.")
         lots = option_lots or 1
         if option_expiry is not None:
             if not use_weekly and replay_options is None and getattr(dep.strategy, "select_backtest_short_option", None) is None:

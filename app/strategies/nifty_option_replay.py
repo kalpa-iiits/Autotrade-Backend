@@ -72,6 +72,26 @@ def _archived_seconds(path: Path, day: date) -> list[Candle]:
     ])
 
 
+def archived_exact_option(symbol: str, start: date, end: date) -> dict[date, list[Candle]]:
+    """Find the named contract in the manifest without requiring a second option leg."""
+    directory = _option_archive_directory()
+    manifest = directory / "daily_contracts.csv"
+    if not manifest.is_file():
+        return {}
+    sessions = {}
+    with manifest.open(newline="") as source:
+        for row in csv.DictReader(source):
+            day = date.fromisoformat(row["date"])
+            if not start <= day <= end:
+                continue
+            for side in ("CE", "PE"):
+                if row[f"{side.lower()}_symbol"] == symbol:
+                    candles = _archived_seconds(directory / f"{day}_{side}.csv", day)
+                    if candles:
+                        sessions[day] = candles
+    return sessions
+
+
 def archive_options(start: date, end: date, expiry: date | None) -> tuple[dict[OptionContract, list[Candle]], set[date]]:
     directory = _option_archive_directory()
     manifest = directory / "daily_contracts.csv"

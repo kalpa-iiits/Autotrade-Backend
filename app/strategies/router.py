@@ -423,6 +423,7 @@ def _catalog_dict(dep: Deployment) -> dict:
         "backtest_option_pair": hasattr(strategy, "replay_backtest_option_pair"),
         "backtest_weekly_options": hasattr(strategy, "replay_backtest_weekly_options"),
         "backtest_spot_five_second": hasattr(strategy, "replay_backtest_spot"),
+        "backtest_default_market": getattr(strategy, "backtest_default_market", "spot"),
         "backtest_option_note": getattr(strategy, "backtest_option_note", None),
         "backtest_commission_per_unit": strategy.backtest_commission_per_unit,
         **{k: v for k, v in dep.settings().items() if k in
@@ -500,13 +501,19 @@ async def _backtest(request: Request, user: User, key: str, account_id: int, sym
     if size_mode == "fixed" and not quantity:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "A fixed order size needs a quantity")
     fixed = quantity if size_mode == "fixed" else None if size_mode == "pct" else DEPLOYMENT_SIZE
-    service = runner.service(account_id)
-    if service is None:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Broker account not available")
-    broker = broker_or_503(service)
     async with broker_errors():
         try:
             start, end = Backtester.check_range(start, end)
+            if dep.strategy.backtest_without_broker:
+                try:
+                    broker = runner.accounts.five_second_history_broker(account_id)
+                except OrderError:
+                    broker = None
+            else:
+                service = runner.service(account_id)
+                if service is None:
+                    raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Broker account not available")
+                broker = broker_or_503(service)
             return await runner.backtester.run(account_id, broker, dep, symbol.strip(), timeframe, start, end,
                                                capital, size_pct, fixed,
                                                option_expiry=option_expiry, option_lots=option_lots)
@@ -589,8 +596,6 @@ async def option_expiries(request: Request, account_id: int, symbol: str = Query
     if not owns(user, await store.get_account(account_id)):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")
     service = _runner(request).service(account_id)
-    if service is None:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Broker account not available")
     underlying = symbol.strip()
     archived = set()
     if as_of is not None and underlying in ("NSE:NIFTY50-INDEX", "NSE:NIFTY 50"):
@@ -599,6 +604,10 @@ async def option_expiries(request: Request, account_id: int, symbol: str = Query
         except (OSError, ValueError, KeyError) as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
                                 f"Could not read archived NIFTY expiries: {exc}") from exc
+    if archived and (service is None or not service.connected):
+        return sorted(archived)
+    if service is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Broker account not available")
     broker = broker_or_503(service)
     async with broker_errors():
         try:

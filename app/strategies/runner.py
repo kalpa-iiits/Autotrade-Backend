@@ -1488,6 +1488,12 @@ class StrategyContext:
         broker = service.require()
         return await broker.get_history(symbol or self.symbol, resolution, today - timedelta(days=days), today)
 
+    async def five_second_history(self, start: date, end: date, *, symbol: str | None = None) -> list:
+        from app.strategies.nifty_spot_seconds import fyers_history_symbol
+
+        broker = self._runner.accounts.five_second_history_broker(self._inst.account_id)
+        return await broker.get_backtest_execution_history(fyers_history_symbol(symbol or self.symbol), start, end)
+
     def log(self, message: str, *, level: int = logging.INFO) -> None:
         log.log(level, "[strategy %s %s] %s", self._inst.id, self._inst.config.label, message)
 

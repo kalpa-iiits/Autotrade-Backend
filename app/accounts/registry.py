@@ -16,7 +16,7 @@ from sqlalchemy import select
 from app.accounts import store
 from app.accounts.models import BrokerAccount
 from app.accounts.vault import VaultError
-from app.brokers import Broker, MissingCredentials, create_broker
+from app.brokers import Broker, MissingCredentials, OrderError, create_broker
 from app.brokers.base import immediate_order_listener
 from app.core import db
 from app.core.broker_service import BrokerNotConnected, BrokerService
@@ -157,6 +157,16 @@ class AccountRegistry:
 
     def __iter__(self):
         return iter(list(self._runtimes.values()))
+
+    def five_second_history_broker(self, account_id: int) -> Broker:
+        runtime = self.get(account_id)
+        if runtime is not None:
+            if runtime.broker == "fyers" and runtime.service.connected:
+                return runtime.service.require()
+            for source in self:
+                if source.user_id == runtime.user_id and source.broker == "fyers" and source.service.connected:
+                    return source.service.require()
+        raise OrderError("Connect a FYERS account with five-second history to use this strategy.")
 
     def _lock(self, account_id: int) -> asyncio.Lock:
         return self._locks.setdefault(account_id, asyncio.Lock())
