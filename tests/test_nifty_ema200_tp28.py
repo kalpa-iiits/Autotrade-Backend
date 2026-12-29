@@ -1,5 +1,6 @@
 import asyncio
 import csv
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -71,7 +72,14 @@ def test_tester_uses_wicks_for_profit_and_five_second_closes_for_ema(monkeypatch
         return candles
 
     broker = SimpleNamespace(get_backtest_execution_history=history)
-    run = asyncio.run(Backtester().run(1, broker, DEPLOYMENT, NIFTY_SPOT, "5s", day, day))
+    async def reports():
+        tester = Backtester()
+        default = await tester.run(1, broker, DEPLOYMENT, NIFTY_SPOT, "5s", day, day)
+        custom_dep = replace(DEPLOYMENT, params=DEPLOYMENT.params_with_take_profit(19.5))
+        custom = await tester.run(1, broker, custom_dep, NIFTY_SPOT, "5s", day, day)
+        return default, custom
+
+    run, custom = asyncio.run(reports())
     assert run.candles == 10
     trade, short, second, last = run.trades
     assert trade.long and not short.long and second.long and not last.long
@@ -85,6 +93,10 @@ def test_tester_uses_wicks_for_profit_and_five_second_closes_for_ema(monkeypatch
     assert second.exit_at == start + timedelta(seconds=45)
     assert second.exit_reason == EMA_EXIT
     assert second.exit_at == last.entry_at
+    assert custom.report()["take_profit_points"] == 19.5
+    assert custom.trades[0].entry_at == trade.entry_at
+    assert custom.trades[0].exit_price == 122.5
+    assert custom.trades[0].exit_reason == "Position reached +19.5 points intrabar"
 
 
 def test_performance_uses_saved_spot_on_disconnected_zerodha_account(deploy, monkeypatch, tmp_path):
@@ -211,7 +223,8 @@ def test_automatic_options_replay_buys_selected_contract_after_close(deploy, mon
                 writer = csv.writer(file)
                 writer.writerow(("timestamp", "open", "high", "low", "close", "volume"))
                 for i, price in enumerate(closes):
-                    writer.writerow((int(at.timestamp()) + i * 5, price, price, price, price, 100))
+                    high = 110 if i == 1 and at == start else price
+                    writer.writerow((int(at.timestamp()) + i * 5, price, high, price, price, 100))
     client = deploy(DEPLOYMENT)
     response = client.get(
         f"/api/strategies/catalog/{DEPLOYMENT.key}/performance",
@@ -229,6 +242,16 @@ def test_automatic_options_replay_buys_selected_contract_after_close(deploy, mon
     assert datetime.fromisoformat(trade["exit_at"]) == start + timedelta(seconds=10)
     assert trade["exit_price"] == 205
     assert trade["exit_reason"] == GOAL_EXIT
+
+    custom = client.get(
+        f"/api/strategies/catalog/{DEPLOYMENT.key}/performance",
+        headers=AUTH,
+        params={"account_id": ACCOUNT, "symbol": NIFTY_SPOT, "timeframe": "5s", "start": day, "end": day,
+                "option_lots": 2, "take_profit_points": 4},
+    )
+    assert custom.status_code == 200, custom.text
+    assert custom.json()["take_profit_points"] == 4
+    assert custom.json()["trades"][0]["exit_price"] == 106
 
     write_spot(25150)
     wrong_pair = client.get(
@@ -321,3 +344,31 @@ def test_spot_paper_runner_reverses_then_covers_a_profitable_short(deploy, monke
         (Side.BUY, 202), (Side.SELL, 198), (Side.SELL, 198), (Side.BUY, 93),
     ]
     assert runner.running[instance["id"]].position == 0
+
+
+def test_paper_take_profit_is_persisted_and_locked_while_running(deploy, monkeypatch):
+    today = datetime.now(IST).date()
+    prior = datetime.combine(today - timedelta(days=1), time(9, 16), IST)
+    warmup = [Candle(prior + timedelta(seconds=5*i), 200, 200, 200, 200) for i in range(200)]
+    monkeypatch.setattr(StrategyContext, "five_second_history", AsyncMock(return_value=warmup))
+    client = deploy()
+    runner = client.app.state.strategy_runner
+    run(client, runner.sync, [DEPLOYMENT])
+
+    created = client.post("/api/strategies", headers=AUTH, json={
+        "account_id": ACCOUNT, "deployment_key": DEPLOYMENT.key, "symbol": NIFTY_SPOT,
+        "timeframe": "5s", "take_profit_points": 18.5,
+    })
+    assert created.status_code == 201, created.text
+    assert created.json()["params"]["take_profit_points"] == 18.5
+    instance = f"/api/strategies/{created.json()['id']}"
+    invalid = client.patch(instance, headers=AUTH, json={"take_profit_points": 0})
+    assert invalid.status_code == 422
+    updated = client.patch(instance, headers=AUTH, json={"take_profit_points": 37})
+    assert updated.status_code == 200 and updated.json()["params"]["take_profit_points"] == 37
+
+    run(client, runner.sync, [DEPLOYMENT])
+    active = start_strategy(client, DEPLOYMENT.key)
+    assert runner.running[active["id"]].strategy.params.take_profit_points == 37
+    locked = client.patch(instance, headers=AUTH, json={"take_profit_points": 20})
+    assert locked.status_code == 409

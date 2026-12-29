@@ -85,7 +85,7 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
                 "Hold one position at a time in whole lots. If both legs signal while flat, choose CE.",
             ]},
             {"kind": "exit", "title": "Premium target and EMA exits", "conditions": [
-                "Take profit intrabar at +28 premium points. Exit on a five-second close on the other side of EMA 200 or at the session close.",
+                f"Take profit intrabar at +{params.take_profit_points:g} premium points. Exit on a five-second close on the other side of EMA 200 or at the session close.",
                 "On an opposite crossover, close the held contract before entering in the other direction.",
                 "Flatten and stop for the day as soon as realized plus open profit reaches +100 points.",
             ]},
@@ -130,7 +130,7 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
                 if len(bars) >= len(saved.get(session_day, ())):
                     saved[session_day] = bars
         prior = max((d for d in saved if d < day), default=None)
-        session = _new_session(day, saved.get(prior, []))
+        session = _new_session(day, saved.get(prior, []), self.params.take_profit_points)
         for bar in sorted(saved.get(day, []), key=lambda candle: candle.start):
             if bar.start + BAR_LENGTH <= now:
                 session.observe_close(bar.close)
@@ -248,7 +248,8 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
             if self.exit_reason is None and not self.ctx.order_pending:
                 basis = _basis(self.fills)
                 if basis and basis.symbol == tick.symbol and basis.quantity == quantity:
-                    self.exit_reason = profit_exit(quantity, basis.entry, basis.realized, tick.price)
+                    self.exit_reason = profit_exit(quantity, basis.entry, basis.realized, tick.price,
+                                                   self.params.take_profit_points)
                     if self.exit_reason == GOAL_EXIT:
                         await self._halt()
             if self.exit_reason:

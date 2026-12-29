@@ -2132,17 +2132,23 @@ class StrategyRunner:
                 by_key.setdefault(row.deployment_key, []).append(row)
 
             for dep in deployments:
-                wanted = dep.settings()
+                defaults = dep.settings()
                 for row in by_key.get(dep.key, []):
                     if dep.key in RETIRED_AUTO_LEGS:
                         # A running legacy leg must still resume to manage its own exposure.
                         row.auto_armed = False
-                        row.label = wanted["label"]
+                        row.label = defaults["label"]
                         continue
-                    # An auto option leg's display name does not affect its trading settings.
+                    current_params = row.params or {}
+                    wanted = defaults
+                    if dep.take_profit_points is not None:
+                        current_params = {"take_profit_points": dep.take_profit_points} | current_params
+                        params = dep.params_with_take_profit(current_params["take_profit_points"])
+                        wanted = defaults | {"params": params.model_dump(mode="json")}
+                    # These labels are display names and do not affect execution.
                     changed = any(
-                        getattr(row, k) != v for k, v in wanted.items()
-                        if k != "label" or dep.key not in SIDES
+                        (current_params if k == "params" else getattr(row, k)) != v for k, v in wanted.items()
+                        if k != "label" or (dep.key not in SIDES and dep.take_profit_points is None)
                     )
                     for k, v in wanted.items():
                         setattr(row, k, v)
@@ -3593,8 +3599,11 @@ class StrategyRunner:
 
         task.add_done_callback(finished)
 
+    def instance_start_lock(self, instance_id: int) -> asyncio.Lock:
+        return self._start_locks.setdefault(instance_id, asyncio.Lock())
+
     async def start(self, instance_id: int, *, manual_start: bool = False) -> None:
-        async with self._start_locks.setdefault(instance_id, asyncio.Lock()):
+        async with self.instance_start_lock(instance_id):
             try:
                 await self._start(instance_id, manual_start=manual_start)
             except ReconciliationDeferred as exc:
@@ -3766,7 +3775,8 @@ class StrategyRunner:
         context = StrategyContext(
             self, inst, manual_start=manual_start, broker_exit_reconciled=broker_exit_reconciled,
         )
-        inst.strategy = dep.strategy(dep.params, context, TIMEFRAMES[config.timeframe])
+        params = dep.params_with_take_profit((config.params or {}).get("take_profit_points"))
+        inst.strategy = dep.strategy(params, context, TIMEFRAMES[config.timeframe])
         try:
             await inst.strategy.on_start()
         except StrategyError:
@@ -3868,7 +3878,7 @@ class StrategyRunner:
 
     async def stop(self, instance_id: int, status: str = "stopped", error: str | None = None) -> None:
         if status == "stopped":
-            async with self._start_locks.setdefault(instance_id, asyncio.Lock()):
+            async with self.instance_start_lock(instance_id):
                 await self._stop(instance_id, status, error)
                 self._clear_retry(instance_id)
         else:

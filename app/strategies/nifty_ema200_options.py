@@ -96,13 +96,13 @@ def _replay_pairs(
             "Use the upcoming expiry each session." if expiry is None else f"Use the selected {expiry} expiry.",
             "Each contract uses its own five-second EMA 200. Go long after a cross above or short after a cross below, filled at the following open.",
             "Hold one position at a time. Reverse the held contract on its opposite crossover. If both legs signal while flat, choose CE.",
-            "The +100-point running-profit exit is shared across both legs. TP 28 and daily P&L use premium points per unit.",
+            f"The +100-point daily exit is shared across both legs. TP {dep.params.take_profit_points:g} and daily P&L use premium points per unit.",
             PROFIT_EXIT_ASSUMPTION,
             "Prices use recorded candles. Closing the position when observations end uses the last observed close; fees and slippage are excluded.",
             f"Replayed {days} paired sessions. Skipped {selected_days - days} without usable premium history or warmup "
             f"and {unlisted} broker sessions without both strikes.",
         ),
-        option_expiry=expiry, option_lots=lots,
+        option_expiry=expiry, option_lots=lots, take_profit_points=dep.params.take_profit_points,
     )
 
 
@@ -111,7 +111,7 @@ def _replay_pair_day(
     legs: dict[str, tuple[OptionContract, list[Candle], list[Candle]]],
 ) -> tuple[list[SimTrade], list[datetime], int]:
     arm = datetime.combine(day, TRADE_START, IST)
-    charts = {kind: _new_session(day, leg[1]) for kind, leg in legs.items()}
+    charts = {kind: _new_session(day, leg[1], dep.params.take_profit_points) for kind, leg in legs.items()}
     sims = {
         kind: Simulation(dep, contract.symbol, "5s", [], capital, size_pct,
                          fixed_quantity=lots * contract.lot, enforce_order_cap=False)

@@ -563,6 +563,7 @@ class Run:
     option_lots: int | None = None
     commission_per_unit: float = 0.0
     show_gross: bool = False
+    take_profit_points: float | None = None
 
     def report(self, *, gross_only: bool = False) -> dict:
         capital = self.capital
@@ -574,6 +575,7 @@ class Run:
             "deployment_key": self.deployment_key, "symbol": self.symbol, "timeframe": self.timeframe,
             "capital": capital, "size_pct": self.size_pct,
             "fixed_quantity": self.fixed_quantity,
+            **({"take_profit_points": self.take_profit_points} if self.take_profit_points is not None else {}),
             "option_expiry": self.option_expiry.isoformat() if self.option_expiry else None,
             "option_lots": self.option_lots,
             "commission_per_unit": self.commission_per_unit,

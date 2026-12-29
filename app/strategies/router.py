@@ -9,9 +9,10 @@ start/stop them, and see their signals. Users only ever see and touch their own 
 
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -32,7 +33,7 @@ from app.strategies.builtin.nifty_green_candle_option_arm import EXECUTION_BROKE
 from app.strategies.builtin.nifty_opening_ema_auto import (
     BREAKOUT_ENTRY_CUTOFF, BREAKOUT_FROM, BREAKOUT_REFERENCE, BREAKOUT_STOP_POINTS,
 )
-from app.strategies.deployment import Deployment
+from app.strategies.deployment import Deployment, TakeProfitPoints
 from app.strategies.instruments import option_side, search_future_instruments, search_instruments, search_option_instruments
 from app.strategies.nifty_option_replay import archived_option_expiries
 from app.strategies.models import StrategyInstance, StrategySignal
@@ -77,12 +78,14 @@ class InstanceCreate(Sizing):
     account_id: int
     symbol: str = Field(min_length=1, max_length=64)
     timeframe: str
+    take_profit_points: TakeProfitPoints | None = None
 
 
 class InstanceUpdate(Sizing):
     symbol: str | None = Field(default=None, min_length=1, max_length=64)
     timeframe: str | None = None
     opening_lots: int | None = Field(default=None, gt=0, strict=True)
+    take_profit_points: TakeProfitPoints | None = None
 
 
 class OpeningOptionPairCreate(BaseModel):
@@ -415,6 +418,7 @@ def _catalog_dict(dep: Deployment) -> dict:
         "backtest_option_symbol": strategy.backtest_option_symbol,
         "backtest_initial_capital": dep.backtest_initial_capital,
         "backtest_fixed_quantity": dep.backtest_fixed_quantity,
+        "take_profit_points": dep.take_profit_points,
         "execution_quantity_locked": strategy.fixed_quantity_for_timeframe(dep.timeframe) is not None,
         "backtest_quantity_locked": strategy.fixed_backtest_quantity_for_timeframe(dep.timeframe) is not None,
         "backtest_fixed_size_only": strategy.backtest_fixed_size_only,
@@ -475,15 +479,25 @@ def _backtest_deployment(runner: StrategyRunner, key: str) -> Deployment:
     return _deployment(runner, key)
 
 
+def _with_take_profit(dep: Deployment, points: float | None) -> Deployment:
+    if points is None:
+        return dep
+    if dep.take_profit_points is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This strategy has no editable take-profit target")
+    return replace(dep, params=dep.params_with_take_profit(points))
+
+
 async def _backtest(request: Request, user: User, key: str, account_id: int, symbol: str, timeframe: str,
                     start: date | None, end: date | None, capital: float, size_pct: float,
                     size_mode: str | None = None, quantity: int | None = None,
-                    option_expiry: date | None = None, option_lots: int | None = None) -> Run:
+                    option_expiry: date | None = None, option_lots: int | None = None,
+                    take_profit_points: float | None = None) -> Run:
     runner = _runner(request)
     dep = _backtest_deployment(runner, key)
     account = await store.get_account(account_id)
     if not owns(user, account):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")
+    dep = _with_take_profit(dep, take_profit_points)
     try:
         dep.check_timeframe(timeframe)
     except ValueError as e:
@@ -631,13 +645,14 @@ async def performance(request: Request, key: str, account_id: int, symbol: str =
                       quantity: int | None = Query(None, gt=0, description="Units per entry when size_mode=fixed"),
                       option_expiry: date | None = None,
                       option_lots: int | None = Query(None, gt=0),
+                      take_profit_points: Annotated[TakeProfitPoints | None, Query()] = None,
                       user: User = Depends(require_user)):
     """Strategy tester: backtest on one timeframe over a date range (default: the last year) of
     the account's broker history. Entries use a fixed `quantity` or `size_pct` of equity
     (`size_mode`; by default the deployment's fixed tester quantity, if it has one). Summary for all / long / short trades, every simulated trade with
     its run-up and drawdown, and buy & hold for comparison. Cached for the IST day."""
     run = await _backtest(request, user, key, account_id, symbol, timeframe, start, end, capital, size_pct,
-                          size_mode, quantity, option_expiry, option_lots)
+                          size_mode, quantity, option_expiry, option_lots, take_profit_points)
     return run.report(gross_only=run.show_gross)
 
 
@@ -650,13 +665,14 @@ async def performance_matrix(request: Request, key: str, account_id: int, symbol
                              quantity: int | None = Query(None, gt=0),
                              option_expiry: date | None = None,
                              option_lots: int | None = Query(None, gt=0),
+                             take_profit_points: Annotated[TakeProfitPoints | None, Query()] = None,
                              user: User = Depends(require_user)):
     """The same range on every timeframe the strategy supports: summaries only."""
     dep = _backtest_deployment(_runner(request), key)
     out = {}
     for tf in dep.strategy.timeframes:
         run = await _backtest(request, user, key, account_id, symbol, tf, start, end, capital, size_pct,
-                              size_mode, quantity, option_expiry, option_lots)
+                              size_mode, quantity, option_expiry, option_lots, take_profit_points)
         symbol = run.symbol
         out[tf] = run.report(gross_only=run.show_gross)["summary"]["all"]
     return {"symbol": symbol.strip(), "timeframes": out}
@@ -676,7 +692,7 @@ async def add_instance(request: Request, body: InstanceCreate, user: User = Depe
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The opening strategies manage this hedge instance automatically")
     symbol = body.symbol.strip()
     _check_timeframe(runner, body.deployment_key, body.timeframe)
-    dep = runner.deployments[body.deployment_key]
+    dep = _with_take_profit(runner.deployments[body.deployment_key], body.take_profit_points)
     if dep.strategy.paper_only and account.broker != "paper":
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This strategy requires a paper account")
     warning = await _check_symbol(runner, body.account_id, symbol, body.deployment_key)
@@ -685,11 +701,17 @@ async def add_instance(request: Request, body: InstanceCreate, user: User = Depe
     if existing is not None and existing.status != "archived":
         raise HTTPException(status.HTTP_409_CONFLICT,
                             f"{body.deployment_key} already runs on {symbol} {body.timeframe} (#{existing.id})")
+    if (existing is not None and body.take_profit_points is not None
+            and body.take_profit_points != (existing.params or {}).get("take_profit_points")
+            and await runner.has_unsettled_execution(existing)):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Settle this strategy's positions and orders before changing take profit")
     sizing = _sizing(body, None, dep.settings(), dep, timeframe=body.timeframe)
     async with db.session() as s, s.begin():
         if existing is not None:  # bring the archived one back, with its history
             row = await s.get(StrategyInstance, existing.id)
             row.status, row.last_error = "stopped", None
+            if body.take_profit_points is not None:
+                row.params = dep.params.model_dump(mode="json")
             for k, v in sizing.items():
                 setattr(row, k, v)
         else:
@@ -875,6 +897,9 @@ async def update_instance(request: Request, instance_id: int, body: InstanceUpda
             return await _update_instance(runner, await _get(instance_id, user), body)
     if body.opening_lots is not None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Opening lots apply to the auto option legs")
+    if body.take_profit_points is not None:
+        async with runner.instance_start_lock(instance_id):
+            return await _update_instance(runner, await _get(instance_id, user), body)
     return await _update_instance(runner, row, body)
 
 
@@ -892,6 +917,12 @@ async def _update_instance(runner: StrategyRunner, row: StrategyInstance, body: 
     timeframe = body.timeframe or row.timeframe
     _check_timeframe(runner, row.deployment_key, timeframe)
     dep = runner.deployments[row.deployment_key]
+    configured = _with_take_profit(dep, body.take_profit_points)
+    tp_changed = body.take_profit_points is not None and body.take_profit_points != (
+        (row.params or {}).get("take_profit_points", dep.take_profit_points)
+    )
+    if tp_changed and (runner.strategy_active(row) or await runner.has_unsettled_execution(row)):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Stop the strategy and settle its positions and orders before changing take profit")
     if (
         dep.strategy.track_primary_entry_fill and symbol != row.symbol
         and await runner.has_unsettled_execution(row)
@@ -942,6 +973,8 @@ async def _update_instance(runner: StrategyRunner, row: StrategyInstance, body: 
             row = await s.get(StrategyInstance, instance_id)
             for k, v in sizing.items():
                 setattr(row, k, v)
+            if tp_changed:
+                row.params = configured.params.model_dump(mode="json")
             if target_changed and (row.symbol, row.timeframe) != (symbol, timeframe):
                 # Its position history belongs to the old symbol: a different instrument now.
                 row.symbol, row.timeframe, row.last_error = symbol, timeframe, None
