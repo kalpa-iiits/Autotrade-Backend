@@ -108,7 +108,7 @@ def test_ema5_replays_both_premiums_for_the_selected_expiry(deploy, monkeypatch,
     assert report["symbol"] == spot
     assert report["option_expiry"] == expiry.isoformat() and report["option_lots"] == 2
     assert [(row["option"]["kind"], row["quantity"], row["entry_price"], row["exit_price"])
-            for row in report["trades"]] == [("CE", 130, 98, 102), ("PE", 130, 144, 153)]
+            for row in report["trades"]] == [("CE", 130, 98, 104), ("PE", 130, 144, 155)]
     assert report["trades"][1]["entry_at"].endswith("09:21:00+05:30")
     assert any("1 without both premium histories" in item for item in report["assumptions"])
 
@@ -118,7 +118,7 @@ def test_ema5_replays_both_premiums_for_the_selected_expiry(deploy, monkeypatch,
     assert direct.is_success, direct.text
     direct_report = direct.json()
     assert direct_report["symbol"] == call.symbol and direct_report["option_expiry"] is None
-    assert [(row["entry_price"], row["exit_price"]) for row in direct_report["trades"]] == [(98, 102)]
+    assert [(row["entry_price"], row["exit_price"]) for row in direct_report["trades"]] == [(98, 104)]
 
 
 def test_ema5_rolls_weekly_expiries_and_supports_a_fixed_expiry(deploy, monkeypatch, tmp_path):
@@ -178,7 +178,7 @@ def test_ema5_rolls_weekly_expiries_and_supports_a_fixed_expiry(deploy, monkeypa
     }
 
     assert {(row["option"]["kind"], row["entry_price"], row["exit_price"]) for row in rolled["trades"]} == {
-        ("CE", 94, 101), ("PE", 144, 151),
+        ("CE", 94, 103), ("PE", 144, 153),
     }
     assert all(row["entry_at"].endswith("09:20:05+05:30") and row["exit_at"].endswith("09:21:00+05:30")
                for row in rolled["trades"])
@@ -189,6 +189,33 @@ def test_ema5_rolls_weekly_expiries_and_supports_a_fixed_expiry(deploy, monkeypa
     assert report["option_expiry"] == expiry.isoformat()
     assert {row["option"]["symbol"] for row in report["trades"]} == {call, put}
     assert all(row["quantity"] == 65 and row["option"]["expiry"] == expiry.isoformat() for row in report["trades"])
+
+
+@pytest.mark.parametrize("first_cutoff_minute", [15, 16, None])
+def test_ema5_squares_off_each_session_and_blocks_late_entries(first_cutoff_minute):
+    dep = next(item for item in DEPLOYMENTS if item.key == "5-ema")
+    start = datetime(2026, 12, 17, 15, 9, tzinfo=IST)
+    bars = []
+    for day, cutoff_minute in enumerate((first_cutoff_minute, 15)):
+        opened = start + timedelta(days=day)
+        bars.extend(candles((100,) * 5, opened))
+        entry = opened.replace(minute=14)
+        bars.append(Candle(entry, 100, 100, 94, 99))
+        if cutoff_minute is not None:
+            cutoff = opened.replace(minute=cutoff_minute)
+            bars.append(Candle(cutoff, 92, 120, 90, 100))
+            bars.append(Candle(opened.replace(minute=17), 90, 120, 80, 100))
+
+    sim = Simulation(dep, SYM, "1m", daily=[], capital=1000, size_pct=100, tick_size=0.05)
+    asyncio.run(sim.run(bars))
+    first, second = sim.trades
+    assert first.exit_reason == second.exit_reason == "15:15 IST square-off"
+    if first_cutoff_minute is None:
+        assert (first.exit_at, first.exit_price) == (start.replace(minute=14, second=59), 98.95)
+    else:
+        assert (first.exit_at, first.exit_price) == (start.replace(minute=first_cutoff_minute), 91.95)
+    assert (second.exit_at, second.exit_price) == (start.replace(minute=15) + timedelta(days=1), 91.95)
+    assert sim.position == 0
 
 
 def test_size_comes_from_equity_and_compounds():

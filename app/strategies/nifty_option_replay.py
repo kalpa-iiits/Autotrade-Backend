@@ -235,7 +235,7 @@ async def replay_minute_option_pair(
                 "The two legs trade their own premiums, with the selected number of lots applied to each leg",
                 "Earlier session candles warm up the EMA",
                 *((dep.strategy.backtest_note,) if dep.strategy.backtest_note else ()),
-                "Open positions are closed at the last available price of each replayed session "
+                "If history ends before the strategy can exit, open positions close at the last available price "
                 "with one adverse tick when available",
                 f"Replayed {pairs} paired sessions, including {len(covered)} archived sessions. "
                 f"Skipped {unlisted} sessions without eligible strikes "

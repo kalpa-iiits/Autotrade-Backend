@@ -20,7 +20,7 @@ from app.strategies.base import Bar, BarBuilder, Strategy, Tick
 from app.strategies.builtin.sma_crossover import SmaCrossover
 from app.strategies.deployment import Deployment
 from app.strategies.models import StrategySignal
-from app.strategies.runner import SUBMISSION_STRATEGY_STATE, StrategyError, _stopped_entry_residual
+from app.strategies.runner import Clock, SUBMISSION_STRATEGY_STATE, StrategyError, _stopped_entry_residual
 from tests.conftest import ACCOUNT, TOKEN, add_user, run, runtime
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -346,6 +346,7 @@ def test_ema5_requires_first_cross_and_trades_at_the_current_ema_offsets(deploy,
     history = [Candle(start - timedelta(minutes=minute), 100, 100, 100, 100) for minute in range(5, 0, -1)]
     history.append(Candle(start, 80, 80, 80, 80))  # The minute in progress cannot change the EMA.
     monkeypatch.setattr("app.strategies.builtin.ema5.utcnow", lambda: start)
+    monkeypatch.setattr("app.strategies.runner.utcnow", lambda: start)
     monkeypatch.setattr(broker, "get_history", AsyncMock(return_value=history))
     monkeypatch.setattr(broker, "get_lot_size", AsyncMock(return_value=1))
     rest_depth = AsyncMock(side_effect=AssertionError("Paper strategy must use the cached quote"))
@@ -366,25 +367,40 @@ def test_ema5_requires_first_cross_and_trades_at_the_current_ema_offsets(deploy,
     run(client, send, 98.0, 3, 98.25)
     assert [order.side for order in broker.orders.values()] == [Side.BUY]
     run(client, send, 80.0, 4)
-    run(client, send, 102.99, 5)
+    run(client, send, 104.99, 5)
     assert len(broker.orders) == 1
 
     stopped = client.post(f"/api/strategies/{row['id']}/stop", headers=AUTH)
     assert stopped.status_code == 200, stopped.text
     start_strategy(client, deployment.key)
-    run(client, send, 103.0, 6)
+    run(client, send, 105.0, 6)
     assert [order.side for order in broker.orders.values()] == [Side.BUY, Side.SELL]
     run(client, send, 98.0, 7)
     run(client, send, 94.0, 8)
     assert [order.side for order in broker.orders.values()] == [Side.BUY, Side.SELL, Side.BUY]
 
-    run(client, send, 100.99, 60)  # The completed close at 94 moves the EMA from 100 to 98.
+    run(client, send, 102.99, 60)  # The completed close at 94 moves the EMA from 100 to 98.
     assert len(broker.orders) == 3
-    run(client, send, 101.0, 61)
+    run(client, send, 103.0, 61)
     assert [order.side for order in broker.orders.values()] == [Side.BUY, Side.SELL, Side.BUY, Side.SELL]
-    run(client, send, 94.0, 120)  # Opens below the new entry threshold of 97.
+    run(client, send, 94.0, 120)  # Opens below the updated entry level.
     assert [order.side for order in broker.orders.values()] == [Side.BUY, Side.SELL, Side.BUY, Side.SELL, Side.BUY]
     assert broker.positions[symbol].avg_price == 94
+
+    async def check_clock(at):
+        running = next(iter(runner.running.values()))
+        running.enqueue(Clock(at))
+        await runner.drain()
+
+    cutoff = start.replace(hour=15, minute=15)
+    run(client, check_clock, cutoff - timedelta(seconds=1))
+    assert len(broker.orders) == 5
+    run(client, check_clock, cutoff)  # The square-off needs no new price tick.
+    assert [order.side for order in broker.orders.values()][-1] == Side.SELL
+    assert len(broker.orders) == 6
+    run(client, send, 90, int((cutoff - start).total_seconds()) + 1)
+    assert len(broker.orders) == 6
+    assert any(item["reason"] == "15:15 IST square-off" for item in signals(client, row["id"]))
     rest_depth.assert_not_awaited()
     recorded = signals(client, row["id"])
     assert {item["timings"]["phase"] for item in recorded} == {"entry", "exit"}
