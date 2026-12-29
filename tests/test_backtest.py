@@ -82,9 +82,13 @@ def test_ema5_replays_both_premiums_for_the_selected_expiry(deploy, monkeypatch,
             return [at(day, 20, 25320, 25320, 25320, 25320) for day in (first, second)]
         assert symbol in (call.symbol, put.symbol)
         premium = 100 if symbol == call.symbol else 150
-        days = (first, second) if symbol == call.symbol else (first,)
+        if symbol == put.symbol:
+            return [
+                *[at(first, minute, premium, premium, premium, premium) for minute in range(15, 21)],
+                at(first, 21, 144, 158, 140, 158),
+            ]
         return [
-            row for day in days for row in (
+            row for day in (first, second) for row in (
                 *[at(day, minute, premium, premium, premium, premium) for minute in range(15, 20)],
                 at(day, 20, premium, premium, premium - 8, premium - 3),
                 at(day, 21, premium - 3, premium + 8, premium - 3, premium + 8),
@@ -104,7 +108,8 @@ def test_ema5_replays_both_premiums_for_the_selected_expiry(deploy, monkeypatch,
     assert report["symbol"] == spot
     assert report["option_expiry"] == expiry.isoformat() and report["option_lots"] == 2
     assert [(row["option"]["kind"], row["quantity"], row["entry_price"], row["exit_price"])
-            for row in report["trades"]] == [("CE", 130, 98, 102), ("PE", 130, 148, 152)]
+            for row in report["trades"]] == [("CE", 130, 98, 102), ("PE", 130, 144, 153)]
+    assert report["trades"][1]["entry_at"].endswith("09:21:00+05:30")
     assert any("1 without both premium histories" in item for item in report["assumptions"])
 
     contract_query = {key: value for key, value in query.items() if not key.startswith("option_")}
@@ -173,7 +178,7 @@ def test_ema5_rolls_weekly_expiries_and_supports_a_fixed_expiry(deploy, monkeypa
     }
 
     assert {(row["option"]["kind"], row["entry_price"], row["exit_price"]) for row in rolled["trades"]} == {
-        ("CE", 98, 101), ("PE", 148, 151),
+        ("CE", 94, 101), ("PE", 144, 151),
     }
     assert all(row["entry_at"].endswith("09:20:05+05:30") and row["exit_at"].endswith("09:21:00+05:30")
                for row in rolled["trades"])

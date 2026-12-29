@@ -16,8 +16,8 @@ ENTRY_POINTS = 2.0
 TARGET_POINTS = 3.0
 PAPER_DISPATCH_TARGET_MS = 1.0
 REPLAY_ASSUMPTIONS = (
-    f"Buy fills are modeled at EMA({EMA_PERIOD}) − {ENTRY_POINTS:g} and take-profit fills at "
-    f"EMA({EMA_PERIOD}) + {TARGET_POINTS:g} once price touches or passes the respective level. "
+    f"Buy fills use EMA({EMA_PERIOD}) − {ENTRY_POINTS:g} on an intrabar touch, or the candle open if it is lower. "
+    f"Take-profit fills use EMA({EMA_PERIOD}) + {TARGET_POINTS:g}. "
     "The EMA uses completed one-minute closes.",
     "Five-second candles where available, or one-minute candles otherwise, approximate the order of level touches.",
 )
@@ -59,7 +59,8 @@ class Ema5(Strategy):
                 "When starting flat, wait for live price to cross from at or above the EMA to below it.",
             ]},
             {"kind": "entry_long", "title": "Buy", "conditions": [
-                f"Once armed, buy when live price is at least {ENTRY_POINTS:g} points below the EMA and the position is flat.",
+                f"Once armed and flat, submit a buy on the first tick at least {ENTRY_POINTS:g} points below the EMA, "
+                "including the opening tick.",
                 "After taking profit, the same entry level applies without another crossover.",
             ]},
             {"kind": "exit", "title": "Take profit", "conditions": [
@@ -101,11 +102,11 @@ class Ema5(Strategy):
         execution = self.ctx.execution_candles(candle)
         for bar in execution or (candle,):
             for at, price in _ticks(bar, 5 if execution else 60):
-                await self.on_tick(Tick(self.ctx.symbol, price, at))
+                await self.on_tick(Tick(self.ctx.symbol, price, at), opening=at == bar.start)
                 self.ctx.mark(price, at)
         self._add_close(candle.close)
 
-    async def on_tick(self, tick: Tick) -> None:
+    async def on_tick(self, tick: Tick, *, opening: bool = False) -> None:
         if tick.symbol != self.ctx.symbol or not isfinite(tick.price) or tick.price <= 0:
             return
         if self._last_tick is not None and tick.at < self._last_tick:
@@ -141,8 +142,10 @@ class Ema5(Strategy):
             if self._backtest or self.ctx.entry_orders_available:
                 reason = f"Live price at least {ENTRY_POINTS:g} points below EMA({EMA_PERIOD})"
                 if self._backtest:
-                    reason = f"Buy at EMA({EMA_PERIOD}) − {ENTRY_POINTS:g} points"
-                    await self.ctx.buy_at(ema - ENTRY_POINTS, tick.at, reason, observed=True, limit=True)
+                    entry = ema - ENTRY_POINTS
+                    reason = f"Buy at or below EMA({EMA_PERIOD}) − {ENTRY_POINTS:g} points"
+                    fill = min(entry, tick.price) if opening else entry
+                    await self.ctx.buy_at(fill, tick.at, reason, observed=True, limit=True)
                 elif self.ctx.broker_name == "paper":
                     await self.ctx.submit_paper_tick(Side.BUY, reason, target_ms=PAPER_DISPATCH_TARGET_MS)
                 else:

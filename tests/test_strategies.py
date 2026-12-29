@@ -382,8 +382,9 @@ def test_ema5_requires_first_cross_and_trades_at_the_current_ema_offsets(deploy,
     assert len(broker.orders) == 3
     run(client, send, 101.0, 61)
     assert [order.side for order in broker.orders.values()] == [Side.BUY, Side.SELL, Side.BUY, Side.SELL]
-    run(client, send, 96.0, 62)
+    run(client, send, 94.0, 120)  # Opens below the new entry threshold of 97.
     assert [order.side for order in broker.orders.values()] == [Side.BUY, Side.SELL, Side.BUY, Side.SELL, Side.BUY]
+    assert broker.positions[symbol].avg_price == 94
     rest_depth.assert_not_awaited()
     recorded = signals(client, row["id"])
     assert {item["timings"]["phase"] for item in recorded} == {"entry", "exit"}
