@@ -5,42 +5,46 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from app.brokers.base import Candle, OptionContract
+from app.orders.schemas import Side
 from app.strategies.backtest import IST, Backtester
 from app.strategies.base import Tick
 from app.strategies.builtin.nifty_ema200_tp28 import (
-    EMA_EXIT, ENTRY_REASON, GOAL_EXIT, NIFTY_SPOT, PAPER_MAX_TRADES, SESSION_EXIT, TARGET_EXIT,
+    EMA_EXIT, ENTRY_REASONS, GOAL_EXIT, NIFTY_SPOT, SESSION_EXIT, SHORT_EMA_EXIT, TARGET_EXIT,
     NiftyEma200Tp28, Session, _replay,
 )
 from app.strategies.deployments import DEPLOYMENTS
 from app.strategies.nifty_ema200_options import _replay_pair_day
+from app.strategies.runner import StrategyContext
 from tests.conftest import ACCOUNT, run
-from tests.test_strategies import AUTH, deploy  # noqa: F401 (fixture)
+from tests.test_strategies import AUTH, deploy, start_strategy  # noqa: F401 (fixture)
 
 DEPLOYMENT = next(dep for dep in DEPLOYMENTS if dep.key == "nifty-ema200-tp28")
 
 
 def test_paper_exits_only_after_the_five_second_close():
-    start = datetime(2026, 12, 29, 9, 15, tzinfo=IST)
+    start = datetime(2026, 12, 29, 9, 16, tzinfo=IST)
     ctx = SimpleNamespace(
-        symbol=NIFTY_SPOT, position=1, order_pending=False, strategy_state={},
+        symbol=NIFTY_SPOT, position=-1, order_pending=False, strategy_state={},
         exit=AsyncMock(), save_strategy_state=AsyncMock(),
     )
     strategy = NiftyEma200Tp28(DEPLOYMENT.params, ctx, 5)
-    strategy._session = Session(start.date(), 100, 101, position=1, entry=100, entries=1)
+    strategy._session = Session(start.date(), 200, 199, position=-1, entry=201)
     strategy._last_tick = strategy._processed = None
     strategy._capture_from = start
     strategy._carry = False
-    strategy._exit_pending = None
+    strategy._entry_pending = strategy._exit_pending = strategy._last_exit_at = None
 
     async def run():
-        await strategy.on_tick(Tick(NIFTY_SPOT, 205, start))
-        await strategy.on_tick(Tick(NIFTY_SPOT, 102, start + timedelta(seconds=4)))
+        await strategy.on_tick(Tick(NIFTY_SPOT, 95, start))
+        await strategy.on_tick(Tick(NIFTY_SPOT, 198, start + timedelta(seconds=4)))
         await strategy.on_clock(start + timedelta(seconds=5))
         ctx.exit.assert_not_awaited()
-        await strategy.on_tick(Tick(NIFTY_SPOT, 201, start + timedelta(seconds=5)))
+        await strategy.on_tick(Tick(NIFTY_SPOT, 101, start + timedelta(seconds=5)))
         await strategy.on_clock(start + timedelta(seconds=9))
         ctx.exit.assert_not_awaited()
         await strategy.on_clock(start + timedelta(seconds=10))
+        ctx.exit.assert_not_awaited()
+        await strategy.on_tick(Tick(NIFTY_SPOT, 99, start + timedelta(seconds=10)))
         ctx.exit.assert_awaited_once_with(reason=GOAL_EXIT)
         ctx.save_strategy_state.assert_awaited_once()
 
@@ -51,7 +55,7 @@ def test_tester_uses_five_second_closes_and_next_opens(monkeypatch, tmp_path):
     monkeypatch.setenv("AUTOTRADE_NIFTY_FYERS_SPOT_ARCHIVE", str(tmp_path))
     monkeypatch.setenv("AUTOTRADE_NIFTY_SPOT_ARCHIVE", str(tmp_path))
     day = datetime.now(IST).date() - timedelta(days=2)
-    start = datetime.combine(day, time(9, 15), IST)
+    start = datetime.combine(day, time(9, 16), IST)
     previous = start - timedelta(days=1)
     candles = [Candle(previous + timedelta(seconds=5*i), 100, 100, 100, 100) for i in range(200)]
     candles += [
@@ -74,21 +78,25 @@ def test_tester_uses_five_second_closes_and_next_opens(monkeypatch, tmp_path):
     broker = SimpleNamespace(get_backtest_execution_history=history)
     run = asyncio.run(Backtester().run(1, broker, DEPLOYMENT, NIFTY_SPOT, "5s", day, day))
     assert run.candles == 10
-    trade, second = run.trades
-    assert trade.long and second.long
+    trade, short, second, last = run.trades
+    assert trade.long and not short.long and second.long and not last.long
     assert (trade.entry_price, trade.exit_price, trade.exit_reason) == (103, 133, TARGET_EXIT)
     assert trade.entry_at == start + timedelta(seconds=5)
     assert trade.exit_at == start + timedelta(seconds=15)
+    assert short.entry_at == start + timedelta(seconds=30)
+    assert (short.entry_price, short.exit_price, short.exit_reason) == (99, 106, SHORT_EMA_EXIT)
+    assert short.exit_at == second.entry_at
     assert second.entry_at == start + timedelta(seconds=40)
     assert second.exit_at == start + timedelta(seconds=45)
     assert second.exit_reason == EMA_EXIT
+    assert second.exit_at == last.entry_at
 
 
 def test_performance_uses_saved_spot_on_disconnected_zerodha_account(deploy, monkeypatch, tmp_path):
     monkeypatch.setenv("AUTOTRADE_NIFTY_FYERS_SPOT_ARCHIVE", str(tmp_path))
     monkeypatch.setenv("AUTOTRADE_NIFTY_SPOT_ARCHIVE", str(tmp_path))
     day = datetime.now(IST).date() - timedelta(days=45)
-    open_at = datetime.combine(day, time(9, 15), IST)
+    open_at = datetime.combine(day, time(9, 16), IST)
     previous = open_at - timedelta(days=1)
     for at, closes in ((previous, [100] * 200), (open_at, [101, 103, 99, 98])):
         folder = tmp_path / f"{at.date()}_5s"
@@ -124,7 +132,7 @@ def test_performance_uses_saved_spot_on_disconnected_zerodha_account(deploy, mon
         report = response.json()
         assert report["symbol"] == symbol
         assert report["candles"] == 4
-        assert len(report["trades"]) == 1
+        assert [trade["direction"] for trade in report["trades"]] == ["LONG", "SHORT"]
         assert report["fixed_quantity"] == report["trades"][0]["quantity"] == 65
         assert report["trades"][0]["pnl"] == -325
         assert "saved FYERS" in report["assumptions"][0]
@@ -162,31 +170,42 @@ def test_performance_uses_saved_spot_on_disconnected_zerodha_account(deploy, mon
 
 def test_both_replays_can_exceed_fifty_trades():
     day = date(2026, 12, 29)
-    start = datetime.combine(day, time(9, 20), IST)
+    start = datetime.combine(day, time(9, 16), IST)
     prior = start - timedelta(days=1)
     warmup = [Candle(prior + timedelta(seconds=5*i), 100, 100, 100, 100) for i in range(200)]
     prices = [101, 101, 99, 99] * 60
     bars = [Candle(start + timedelta(seconds=5*i), p, p, p, p) for i, p in enumerate(prices)]
     manual = _replay(DEPLOYMENT, NIFTY_SPOT, day, day, 500_000, 100, 65,
                      warmup + bars, start + timedelta(hours=6), {day: "test"})
-    assert len(manual.trades) == 60 and manual.blocked == 0
+    assert len(manual.trades) == 120 and manual.blocked == 0
 
     legs = {
         kind: (OptionContract(f"NSE:NIFTY26DEC{strike}{kind}", kind, strike, day, 65), warmup, bars)
         for kind, strike in (("CE", 24900), ("PE", 25300))
     }
     trades, _, blocked = _replay_pair_day(DEPLOYMENT, day, 500_000, 100, 1, legs)
-    assert len(trades) == 60 and blocked == 0
+    assert len(trades) == 120 and blocked == 0
 
 
 def test_automatic_options_replay_buys_selected_contract_after_close(deploy, monkeypatch, tmp_path):
     monkeypatch.setenv("AUTOTRADE_NIFTY_CROSSOVER_ARCHIVE", str(tmp_path))
     monkeypatch.setenv("AUTOTRADE_NIFTY_FYERS_SPOT_ARCHIVE", str(tmp_path))
+    monkeypatch.setenv("AUTOTRADE_NIFTY_SPOT_ARCHIVE", str(tmp_path))
     day = datetime.now(IST).date() - timedelta(days=2)
     previous = day - timedelta(days=1)
-    start = datetime.combine(day, time(9, 20), IST)
+    start = datetime.combine(day, time(9, 16), IST)
     prior_start = start - timedelta(days=1)
     call, put = "NSE:NIFTY26DEC24900CE", "NSE:NIFTY26DEC25300PE"
+    spot_file = tmp_path / f"{day}_5s" / "NIFTY50-INDEX.csv"
+    spot_file.parent.mkdir()
+
+    def write_spot(price):
+        with spot_file.open("w", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(("timestamp", "open", "high", "low", "close"))
+            writer.writerow((int(start.timestamp()), price, price, price, price))
+
+    write_spot(25050)
     with (tmp_path / "daily_contracts.csv").open("w", newline="") as file:
         writer = csv.writer(file)
         writer.writerow(("date", "expiry", "spot_open_0920", "lot", "ce_symbol", "pe_symbol"))
@@ -216,15 +235,26 @@ def test_automatic_options_replay_buys_selected_contract_after_close(deploy, mon
     assert datetime.fromisoformat(trade["exit_at"]) == start + timedelta(seconds=15)
     assert trade["exit_reason"] == GOAL_EXIT
 
+    write_spot(25150)
+    wrong_pair = client.get(
+        f"/api/strategies/catalog/{DEPLOYMENT.key}/performance",
+        headers=AUTH,
+        params={"account_id": ACCOUNT, "symbol": NIFTY_SPOT, "timeframe": "5s", "start": day, "end": day,
+                "option_lots": 1},
+    )
+    assert wrong_pair.status_code == 422
+    assert "09:16 IST" in wrong_pair.json()["detail"]
 
-def test_paper_buy_waits_for_a_confirmed_cross_above():
-    start = datetime(2026, 12, 29, 9, 15, tzinfo=IST)
-    ctx = SimpleNamespace(symbol=NIFTY_SPOT, position=0, order_pending=False, buy=AsyncMock())
+
+def test_paper_entries_wait_for_confirmed_crosses_in_both_directions():
+    start = datetime(2026, 12, 29, 9, 16, tzinfo=IST)
+    ctx = SimpleNamespace(symbol=NIFTY_SPOT, position=0, order_pending=False, buy=AsyncMock(), sell=AsyncMock())
     strategy = NiftyEma200Tp28(DEPLOYMENT.params, ctx, 5)
     strategy._session = Session(start.date(), 100, 99)
     strategy._last_tick = strategy._processed = None
     strategy._capture_from = start
     strategy._carry = False
+    strategy._entry_pending = strategy._exit_pending = None
 
     async def run():
         await strategy.on_tick(Tick(NIFTY_SPOT, 105, start))
@@ -235,13 +265,14 @@ def test_paper_buy_waits_for_a_confirmed_cross_above():
         await strategy.on_clock(start + timedelta(seconds=9))
         ctx.buy.assert_not_awaited()
         await strategy.on_clock(start + timedelta(seconds=10))
-        ctx.buy.assert_awaited_once_with(reason=ENTRY_REASON, submit_before=start + timedelta(seconds=15))
-        strategy._session.entries = PAPER_MAX_TRADES
+        ctx.buy.assert_not_awaited()
         await strategy.on_tick(Tick(NIFTY_SPOT, 99, start + timedelta(seconds=10)))
+        ctx.buy.assert_awaited_once_with(reason=ENTRY_REASONS[1], submit_before=start + timedelta(seconds=15))
+        ctx.sell.assert_not_awaited()
         await strategy.on_clock(start + timedelta(seconds=15))
+        ctx.sell.assert_not_awaited()
         await strategy.on_tick(Tick(NIFTY_SPOT, 105, start + timedelta(seconds=15)))
-        await strategy.on_clock(start + timedelta(seconds=20))
-        assert ctx.buy.await_count == 1
+        ctx.sell.assert_awaited_once_with(reason=ENTRY_REASONS[-1], submit_before=start + timedelta(seconds=20))
 
     asyncio.run(run())
 
@@ -251,6 +282,7 @@ def test_session_boundary_flattens_even_if_final_bar_has_no_ticks():
     ctx = SimpleNamespace(position=1, order_pending=False, exit=AsyncMock())
     strategy = NiftyEma200Tp28(DEPLOYMENT.params, ctx, 5)
     strategy._square_off_at = None
+    strategy._exit_pending = None
 
     async def run():
         await strategy.on_clock(end - timedelta(milliseconds=100))
@@ -260,3 +292,37 @@ def test_session_boundary_flattens_even_if_final_bar_has_no_ticks():
         ctx.exit.assert_awaited_once_with(reason=SESSION_EXIT)
 
     asyncio.run(run())
+
+
+def test_spot_paper_runner_reverses_then_covers_a_profitable_short(deploy, monkeypatch):
+    today = datetime.now(IST).date()
+    start = datetime.combine(today, time(9, 15, 55), IST)
+    prior = start - timedelta(days=1)
+    warmup = [Candle(prior + timedelta(seconds=5*i), 200, 200, 200, 200) for i in range(200)]
+    clock = [start - timedelta(seconds=6)]
+    monkeypatch.setattr(StrategyContext, "five_second_history", AsyncMock(return_value=warmup))
+    for module in ("app.strategies.builtin.nifty_ema200_tp28", "app.strategies.runner", "app.core.broker_service"):
+        monkeypatch.setattr(f"{module}.utcnow", lambda: clock[0])
+
+    client = deploy(DEPLOYMENT)
+    runner = client.app.state.strategy_runner
+    broker = runner.service(ACCOUNT).broker
+    instance = start_strategy(client, DEPLOYMENT.key)
+
+    async def send(price, seconds):
+        clock[0] = start + timedelta(seconds=seconds)
+        broker.prices[NIFTY_SPOT] = price
+        await runner.on_tick(ACCOUNT, NIFTY_SPOT, price, at=clock[0])
+        await runner.drain()
+
+    run(client, send, 199, -5)
+    run(client, send, 201, 0)
+    assert not broker.orders
+
+    for second, price in [(5, 202), (9, 199), (10, 198), (14, 93), (15, 92), (19, 205), (20, 206)]:
+        run(client, send, price, second)
+
+    assert [(order.side, order.filled_price) for order in broker.orders.values()] == [
+        (Side.BUY, 202), (Side.SELL, 198), (Side.SELL, 198), (Side.BUY, 92),
+    ]
+    assert runner.running[instance["id"]].position == 0

@@ -1,4 +1,4 @@
-"""Buy-only EMA 200 replay on Crossover Arm's daily NIFTY option pair."""
+"""Long and short EMA 200 replay on Crossover Arm's daily NIFTY option pair."""
 
 import asyncio
 from collections import defaultdict
@@ -8,11 +8,11 @@ from datetime import date, datetime, timedelta
 from app.brokers.base import Broker, Candle, OptionContract, OrderError
 from app.strategies.backtest import IST, BacktestError, Run, SimTrade, Simulation
 from app.strategies.builtin.nifty_ema200_tp28 import (
-    BAR_LENGTH, DAILY_GOAL, EMA_PERIOD, ENTRY_REASON, SESSION_EXIT, _load_seconds, _new_session,
+    BAR_LENGTH, DAILY_GOAL, EMA_PERIOD, ENTRY_REASONS, SESSION_EXIT, TRADE_START, _load_seconds, _new_session,
 )
 from app.strategies.deployment import Deployment
 from app.strategies.nifty_option_replay import archive_options, broker_schedule
-from app.strategies.opening_ema_basket import ARM_AT
+from app.strategies.nifty_spot_seconds import archived_instrument_sessions
 from app.strategies.opening_option_pairs import NIFTY_SPOT
 
 
@@ -22,7 +22,12 @@ async def replay_ema200_options(
 ) -> Run:
     now = datetime.now(IST)
     try:
-        archived, covered = await asyncio.to_thread(archive_options, start, end, expiry)
+        spot, _ = await asyncio.to_thread(archived_instrument_sessions, NIFTY_SPOT, start, end)
+        reference_prices = {day: candle.open for day, bars in spot.items() for candle in bars
+                            if candle.start.astimezone(IST).time() == TRADE_START}
+        archived, covered = await asyncio.to_thread(
+            archive_options, start, end, expiry, reference_prices=reference_prices,
+        )
     except (OSError, ValueError, KeyError) as exc:
         raise BacktestError(f"Could not read the Crossover Arm option archive: {exc}") from exc
 
@@ -32,7 +37,9 @@ async def replay_ema200_options(
     if broker is not None and recent <= end:
         try:
             async with asyncio.timeout(15):
-                scheduled, unlisted = await broker_schedule(broker, NIFTY_SPOT, recent, end, expiry, covered, None)
+                scheduled, unlisted = await broker_schedule(
+                    broker, NIFTY_SPOT, recent, end, expiry, covered, None, reference_at=TRADE_START,
+                )
         except (OrderError, OSError, TimeoutError) as exc:
             if not archived:
                 raise BacktestError(f"Could not select the nearest NIFTY option pair: {exc}") from exc
@@ -40,7 +47,7 @@ async def replay_ema200_options(
             for contract, days in scheduled.items():
                 selected.setdefault(contract, set()).update(days)
     if not selected:
-        raise BacktestError("No Crossover Arm option pairs are available for this range. Choose archived dates or connect FYERS.")
+        raise BacktestError("No option pairs verified against the 09:16 IST NIFTY open. Choose dates with matching archives or connect FYERS.")
 
     ready: dict[date, dict[str, tuple[OptionContract, list[Candle], list[Candle]]]] = defaultdict(dict)
     for contract, days in selected.items():
@@ -52,7 +59,7 @@ async def replay_ema200_options(
             prior = max((d for d in sessions if d < day), default=None)
             warmup = sessions.get(prior, [])
             bars = [c for c in sessions.get(day, []) if c.start + BAR_LENGTH <= now]
-            if len(warmup) >= EMA_PERIOD and any(c.start.astimezone(IST).time() >= ARM_AT for c in bars):
+            if len(warmup) >= EMA_PERIOD and any(c.start.astimezone(IST).time() >= TRADE_START for c in bars):
                 ready[day][contract.kind] = contract, warmup, bars
 
     return await asyncio.to_thread(
@@ -83,10 +90,11 @@ def _replay_pairs(
         dep.key, symbol, "5s", capital, size_pct, start, end, len(chart_times),
         min(chart_times), max(chart_times), blocked, trades, [],
         assumptions=(
-            "Select the CE 200 points below and PE 200 points above rounded ATM using the 09:20 IST NIFTY open.",
+            "Select the CE 200 points below and PE 200 points above rounded ATM using the 09:16 IST NIFTY open.",
+            "Archived pairs are used when their strikes match the 09:16 selection.",
             "Use the upcoming expiry each session." if expiry is None else f"Use the selected {expiry} expiry.",
-            "Each contract uses its own five-second EMA 200. Buy only after a completed premium crossover and fill at the next observed open.",
-            "Hold one long at a time. If both legs signal together, choose CE.",
+            "Each contract uses its own five-second EMA 200. Go long after a cross above or short after a cross below, filled at the following open.",
+            "Hold one position at a time. Reverse the held contract on its opposite crossover. If both legs signal while flat, choose CE.",
             "The +100-point running-profit exit is shared across both legs. TP 28 and daily P&L use premium points per unit.",
             "Prices use recorded candles. Closing the position when observations end uses the last observed close; fees and slippage are excluded.",
             f"Replayed {days} paired sessions. Skipped {selected_days - days} without usable premium history or warmup "
@@ -100,7 +108,7 @@ def _replay_pair_day(
     dep: Deployment, day: date, capital: float, size_pct: float, lots: int,
     legs: dict[str, tuple[OptionContract, list[Candle], list[Candle]]],
 ) -> tuple[list[SimTrade], list[datetime], int]:
-    arm = datetime.combine(day, ARM_AT, IST)
+    arm = datetime.combine(day, TRADE_START, IST)
     charts = {kind: _new_session(day, leg[1]) for kind, leg in legs.items()}
     sims = {
         kind: Simulation(dep, contract.symbol, "5s", [], capital, size_pct,
@@ -122,15 +130,15 @@ def _replay_pair_day(
     def exit_trade(kind: str, price: float, at: datetime, reason: str) -> float:
         sim, chart = sims[kind], charts[kind]
         sim.request_at(-sim.position, price, at, reason)
-        chart.fill(-1, price)
+        chart.fill(-chart.position, price)
         return chart.realized
 
-    active = pending = exit_reason = None
+    active = exit_reason = None
     realized = 0.0
     halted = False
     for at in sorted(closes.keys() | opens.keys()):
-        candidates = set()
-        flat_at_close = active is None and pending is None
+        candidates: dict[str, int] = {}
+        flat_at_close = active is None
         for kind, bar in closes.get(at, ()):
             chart = charts[kind]
             crossed = chart.observe_close(bar.close)
@@ -140,32 +148,35 @@ def _replay_pair_day(
             final = bar.start == last_open[kind]
             if kind == active:
                 sims[kind].mark(bar.close, at)
-                exit_reason, _ = chart.decision(bar.close, crossed, final_bar=final)
+                if exit_reason is None:
+                    exit_reason, side = chart.decision(bar.close, crossed, final_bar=final)
+                    if side:
+                        candidates[kind] = side
                 halted = chart.halted
                 if final:
                     realized = exit_trade(kind, bar.close, at, exit_reason or SESSION_EXIT)
                     halted = halted or realized >= DAILY_GOAL
                     active = exit_reason = None
             elif flat_at_close:
-                _, buy = chart.decision(bar.close, crossed, final_bar=final)
-                if buy:
-                    candidates.add(kind)
+                _, side = chart.decision(bar.close, crossed, final_bar=final)
+                if side:
+                    candidates[kind] = side
 
-        if active is None and pending is None and candidates and not halted:
-            pending = "CE" if "CE" in candidates else "PE"
         opening = opens.get(at, {})
         if active in opening and exit_reason:
             realized = exit_trade(active, opening[active].open, at, exit_reason)
             halted = halted or realized >= DAILY_GOAL
             active = exit_reason = None
-        if pending in opening and not halted:
-            chart, sim = charts[pending], sims[pending]
-            chart.realized = realized
-            sim.request_at(sim.quantity, opening[pending].open, at, ENTRY_REASON)
-            if sim.position:
-                chart.fill(1, opening[pending].open)
-                active = pending
-            pending = None
+        if active is None and candidates and not halted:
+            kind = min(candidates)
+            if kind in opening:
+                chart, sim = charts[kind], sims[kind]
+                chart.realized = realized
+                side, price = candidates[kind], opening[kind].open
+                sim.request_at(side * sim.quantity, price, at, ENTRY_REASONS[side])
+                if sim.position:
+                    chart.fill(side, price)
+                    active = kind
 
     trades = [
         replace(trade, option=legs[kind][0])

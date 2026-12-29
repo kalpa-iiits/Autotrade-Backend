@@ -176,7 +176,7 @@ DEPLOYMENTS: list[Deployment] = [
     ),
     Deployment(
         key="nifty-ema200-tp28-options",
-        label="NIFTY EMA 200 · 200 ITM CE + PE · Paper",
+        label="NIFTY EMA 200 · 200 ITM CE + PE · Long & Short · Paper",
         strategy=NiftyEma200OptionPaper,
         symbol=NIFTY_SPOT,
         quantity=65,
@@ -187,11 +187,11 @@ DEPLOYMENTS: list[Deployment] = [
     ),
     Deployment(
         key="nifty-ema200-tp28",
-        label="NIFTY EMA 200 · Long Only · 5s Close · TP 28",
+        label="NIFTY EMA 200 · Long & Short · 5s Close · TP 28",
         strategy=NiftyEma200Tp28,
         symbol=NIFTY_SPOT,
         quantity=1,
-        max_orders_per_day=100,
+        max_orders_per_day=9_000,
         backtest_fixed_quantity=65,
     ),
     Deployment(

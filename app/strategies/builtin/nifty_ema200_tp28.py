@@ -1,4 +1,4 @@
-"""Close-confirmed NIFTY 50 long-only EMA strategy with paper execution."""
+"""Close-confirmed NIFTY 50 EMA strategy with long and short paper execution."""
 
 import asyncio
 from collections import Counter
@@ -7,6 +7,7 @@ from datetime import date, datetime, time, timedelta
 from math import isfinite
 
 from app.brokers.base import Broker, Candle, OrderError
+from app.core.db import utcnow
 from app.orders.schemas import Order, Side
 from app.strategies.backtest import IST, BacktestError, Run, Simulation
 from app.strategies.base import MARKET_OPEN, Bar, Strategy, Tick
@@ -16,17 +17,17 @@ from app.strategies.nifty_spot_seconds import archived_instrument_sessions, fyer
 from app.strategies.opening_option_pairs import NIFTY_SPOT
 
 BAR_LENGTH = timedelta(seconds=5)
+TRADE_START = time(9, 16)
 SESSION_END = time(15, 30)
 WARMUP_DAYS = timedelta(days=10)
 EMA_PERIOD = 200
 TAKE_PROFIT = 28
 DAILY_GOAL = 100
-PAPER_MAX_TRADES = 50
-ENTRY_REASON = "Five-second close crossed above EMA 200"
+ENTRY_REASONS = {1: "Five-second close crossed above EMA 200", -1: "Five-second close crossed below EMA 200"}
 GOAL_EXIT = "Daily running profit reached +100 points at the five-second close"
 TARGET_EXIT = "Position reached +28 points at the five-second close"
 EMA_EXIT = "Five-second close below EMA 200"
-RECOVERY_EXIT = "Flatten a short left by the previous strategy version"
+SHORT_EMA_EXIT = "Five-second close above EMA 200"
 SESSION_EXIT = "Regular session close"
 HALT_DAY = "ema200_tp28_halt_day"
 
@@ -39,39 +40,51 @@ class Session:
     position: int = 0
     entry: float | None = None
     realized: float = 0.0
-    entries: int = 0
     halted: bool = False
 
-    def observe_close(self, close: float) -> bool:
+    def observe_close(self, close: float) -> int:
         previous_ema = self.ema
         self.ema += 2 / (EMA_PERIOD + 1) * (close - self.ema)
         previous_close, self.previous_close = self.previous_close, close
-        return previous_close <= previous_ema and close > self.ema
+        if previous_close <= previous_ema and close > self.ema:
+            return 1
+        if previous_close >= previous_ema and close < self.ema:
+            return -1
+        return 0
 
     def fill(self, side: int, price: float) -> None:
         if not self.position:
             self.position, self.entry = side, price
-            self.entries += 1
         elif self.position == -side and self.entry is not None:
             self.realized = round(self.realized + self.position * (price - self.entry), 8)
             self.position, self.entry = 0, None
         else:
             raise ValueError("Expected one NIFTY paper position at a time")
 
-    def decision(self, close: float, crossed_above: bool, *, final_bar: bool) -> tuple[str | None, bool]:
-        if self.position < 0:
-            return RECOVERY_EXIT, False
+    def decision(self, close: float, crossover: int, *, final_bar: bool) -> tuple[str | None, int]:
         move = round(self.position * (close - self.entry), 8) if self.entry is not None else 0.0
         if self.halted or self.realized + move >= DAILY_GOAL:
             self.halted = True
-            return (GOAL_EXIT if self.position else None), False
+            return (GOAL_EXIT if self.position else None), 0
         if final_bar:
-            return (SESSION_EXIT if self.position else None), False
+            return (SESSION_EXIT if self.position else None), 0
         if self.position:
             if move >= TAKE_PROFIT:
-                return TARGET_EXIT, False
-            return (EMA_EXIT if close < self.ema else None), False
-        return None, crossed_above
+                return TARGET_EXIT, 0
+            if self.position * (close - self.ema) < 0:
+                return (EMA_EXIT if self.position > 0 else SHORT_EMA_EXIT), crossover
+            return None, 0
+        return None, crossover
+
+
+@dataclass(frozen=True)
+class EntrySignal:
+    side: int
+    closed_at: datetime
+
+    @property
+    def deadline(self) -> datetime:
+        return self.closed_at + BAR_LENGTH
 
 
 def _regular(at: datetime) -> bool:
@@ -97,25 +110,23 @@ def _new_session(day: date, previous: list[Candle]) -> Session:
 
 class NiftyEma200Tp28(Strategy):
     name = "nifty_ema200_tp28"
-    description = "Buy NIFTY 50 on confirmed five-second crosses above EMA 200."
+    description = "Trade both directions on confirmed NIFTY 50 five-second EMA 200 crossovers."
     tags = ("Intraday", "Crossover", "Paper")
     timeframes = ("5s",)
     default_timeframe = "5s"
     clock_interval = 0.25
     paper_only = True
+    advance_after_terminal_order = True
     primary_symbol_only = True
     capital_sizing = False
     backtest_option_symbol = NIFTY_SPOT
     backtest_option_note = (
-        "Selects the nearest-expiry CE and PE 200 points ITM at 09:20 IST. "
+        "Selects the nearest-expiry CE and PE 200 points ITM at 09:16 IST. "
         "Each option uses its own completed five-second premium candles."
     )
     backtest_without_broker = True
     backtest_fixed_size_only = True
-    backtest_note = (
-        "This long-only version checks entries and exits only at five-second closes. "
-        "The earlier intrabar results use different exit timing."
-    )
+    backtest_note = "Signals use five-second closes. The backtest fills at recorded opens and paper execution uses the available quote."
 
     @classmethod
     def check_symbol(cls, symbol: str) -> None:
@@ -138,18 +149,20 @@ class NiftyEma200Tp28(Strategy):
     def rules(cls, params: Strategy.Params) -> list[dict]:
         return [
             {"kind": "entry_long", "title": "Cross above EMA 200",
-             "conditions": ["A completed five-second candle closes above EMA 200 after closing at or below it."]},
+             "conditions": ["Starting at 09:16 IST, a completed five-second candle closes above EMA 200 after closing at or below it."]},
+            {"kind": "entry_short", "title": "Cross below EMA 200",
+             "conditions": ["Starting at 09:16 IST, a completed five-second candle closes below EMA 200 after closing at or above it."]},
             {"kind": "exit", "title": "Close-confirmed exit",
-             "conditions": ["At a five-second close, exit at +28 points on the trade or on a close below EMA 200.",
+             "conditions": ["At a five-second close, take profit at +28 points or close when price moves to the other side of EMA 200.",
+                            "On an opposite crossover, close the current position first, then enter in the new direction.",
                             "After a take-profit, wait for a fresh crossover. Flatten at the final session close."]},
             {"kind": "risk", "title": "Daily limits",
-             "conditions": ["Paper execution stops opening trades after 50 entries.",
-                            "Stop for the session and flatten when a five-second close puts realized plus open P&L at +100 points.",
+             "conditions": ["Stop for the session and flatten when a five-second close puts realized plus open P&L at +100 points.",
                             "Use the previous regular session's five-second candles to warm up EMA 200."]},
         ]
 
     async def on_start(self) -> None:
-        now = datetime.now(IST)
+        now = utcnow().astimezone(IST)
         self._session: Session | None = None
         self._last_tick: datetime | None = None
         self._processed: datetime | None = None
@@ -159,11 +172,14 @@ class NiftyEma200Tp28(Strategy):
         self._seen_fills: set[str] = set()
         self._carry = False
         self._exit_pending: str | None = None
+        self._entry_pending: EntrySignal | None = None
+        self._last_exit_at: datetime | None = None
         self._square_off_at: datetime | None = None
         await self._load_session(now)
 
     async def _load_session(self, before: datetime) -> None:
         day = before.astimezone(IST).date()
+        self._entry_pending = self._exit_pending = None
         history = _candles_by_day(await self.ctx.five_second_history(day - WARMUP_DAYS, day))
         previous = max((d for d in history if d < day), default=None)
         session = _new_session(day, history.get(previous, []))
@@ -192,13 +208,42 @@ class NiftyEma200Tp28(Strategy):
         self._seen_fills.add(order.id)
         if not self._carry:
             session.fill(1 if order.side == Side.BUY else -1, float(order.filled_price))
+            if not session.position:
+                self._exit_pending = None
 
     async def on_tick(self, tick: Tick) -> None:
         if (tick.symbol != self.ctx.symbol or tick.at < self._capture_from or not _regular(tick.at)
+                or not isfinite(tick.price) or tick.price <= 0
                 or (self._last_tick is not None and tick.at < self._last_tick)):
             return
         self._last_tick = tick.at
         await super().on_tick(tick)
+        if self.ctx.order_pending:
+            return
+        session = self._session
+        if session.day != tick.at.astimezone(IST).date():
+            return
+        if self._carry or session.position != self.ctx.position:
+            if self.ctx.position and self._exit_pending:
+                await self._submit_exit(tick.at)
+            return
+        if self._exit_pending and self.ctx.position:
+            await self._submit_exit(tick.at)
+        if self.ctx.position or self.ctx.order_pending or session.position:
+            return
+        self._exit_pending = None
+        signal, self._entry_pending = self._entry_pending, None
+        if session.realized >= DAILY_GOAL:
+            await self._halt()
+        if signal and signal.closed_at <= tick.at < signal.deadline and not session.halted:
+            submit = self.ctx.buy if signal.side > 0 else self.ctx.sell
+            await submit(reason=ENTRY_REASONS[signal.side], submit_before=signal.deadline)
+
+    async def _submit_exit(self, at: datetime) -> None:
+        boundary = at.replace(second=at.second // 5 * 5, microsecond=0)
+        if self._last_exit_at != boundary:
+            self._last_exit_at = boundary
+            await self.ctx.exit(reason=self._exit_pending)
 
     async def on_clock(self, now: datetime) -> None:
         if bar := self._bars.close_due(now):
@@ -210,7 +255,7 @@ class NiftyEma200Tp28(Strategy):
         boundary = end + ((local - end) // BAR_LENGTH) * BAR_LENGTH
         if self._square_off_at != boundary:
             self._square_off_at = boundary
-            await self.ctx.exit(reason=SESSION_EXIT)
+            await self.ctx.exit(reason=self._exit_pending or SESSION_EXIT)
 
     async def on_bar(self, bar: Bar) -> None:
         if not _regular(bar.start) or (self._processed is not None and bar.start <= self._processed):
@@ -220,37 +265,35 @@ class NiftyEma200Tp28(Strategy):
             await self._load_session(bar.start)
         session = self._session
         self._processed = bar.start
-        crossed_above = session.observe_close(bar.close)
+        crossover = session.observe_close(bar.close)
+        closed_at = bar.start + BAR_LENGTH
+        if closed_at.astimezone(IST).time() < TRADE_START:
+            return
         if self.ctx.order_pending:
             return
         if self._carry or session.position != self.ctx.position:
             if self.ctx.position:
                 self._carry = True
+                self._exit_pending = "Flatten unmatched NIFTY paper position at the five-second close"
                 await self._halt()
-                await self.ctx.exit(reason="Flatten unmatched NIFTY paper position at the five-second close")
             return
-        closed_at = bar.start + BAR_LENGTH
+        if self._exit_pending:
+            return
         final = closed_at.astimezone(IST).time() >= SESSION_END
         if final:
             self._square_off_at = closed_at
-        reason, buy = session.decision(bar.close, crossed_above, final_bar=final)
+        reason, side = session.decision(bar.close, crossover, final_bar=final)
         if session.halted:
             await self._halt()
-        if not self.ctx.position:
-            self._exit_pending = None
-        elif reason or self._exit_pending:
-            self._exit_pending = reason or self._exit_pending
-            await self.ctx.exit(reason=self._exit_pending)
-            if not self.ctx.position:
-                self._exit_pending = None
-        if (buy and not self.ctx.position and not self.ctx.order_pending
-                and not session.position and session.entries < PAPER_MAX_TRADES
-                and session.realized < DAILY_GOAL and not session.halted):
-            await self.ctx.buy(reason=ENTRY_REASON, submit_before=closed_at + BAR_LENGTH)
+        self._exit_pending = reason
+        self._entry_pending = EntrySignal(side, closed_at) if side else None
+        if final and reason:
+            await self.ctx.exit(reason=reason)
 
     async def _halt(self) -> None:
         session = self._session
         session.halted = True
+        self._entry_pending = None
         day = session.day.isoformat()
         if self.ctx.strategy_state.get(HALT_DAY) != day:
             await self.ctx.save_strategy_state(self.ctx.strategy_state | {HALT_DAY: day})
@@ -323,21 +366,24 @@ def _replay(
     for day in ready:
         bars = history[day]
         session = _new_session(day, history[previous[day]])
-        reason, buy = None, False
+        reason, entry = None, None
         exit_on_close = False
         for candle in bars:
             if reason and session.position:
                 sim.request_at(-sim.position, candle.open, candle.start, reason)
                 session.fill(-session.position, candle.open)
-            if buy and not session.halted and session.realized < DAILY_GOAL:
-                sim.request_at(fixed_quantity, candle.open, candle.start, ENTRY_REASON)
+            if entry and candle.start == entry.closed_at and not session.halted and session.realized < DAILY_GOAL:
+                sim.request_at(entry.side * fixed_quantity, candle.open, candle.start, ENTRY_REASONS[entry.side])
                 if sim.position:
-                    session.fill(1, candle.open)
+                    session.fill(entry.side, candle.open)
             closed_at = candle.start + BAR_LENGTH
             sim.mark(candle.close, closed_at)
-            crossed_above = session.observe_close(candle.close)
+            crossover = session.observe_close(candle.close)
+            if closed_at.astimezone(IST).time() < TRADE_START:
+                continue
             exit_on_close = closed_at.astimezone(IST).time() >= SESSION_END
-            reason, buy = session.decision(candle.close, crossed_above, final_bar=exit_on_close)
+            reason, side = session.decision(candle.close, crossover, final_bar=exit_on_close)
+            entry = EntrySignal(side, closed_at) if side else None
         last = bars[-1]
         if sim.position:
             at = last.start + BAR_LENGTH
@@ -353,7 +399,8 @@ def _replay(
             *((f"Skipped {len(requested) - len(ready)} sessions with insufficient previous-session warmup.",)
               if len(ready) < len(requested) else ()),
             "EMA and both profit thresholds are evaluated after a completed five-second candle.",
-            "Orders use the next available five-second open within the session. Remaining positions are marked out at the last close.",
+            "Candles before 09:16 IST update EMA 200. Only crossovers confirmed at or after 09:16 can open a trade.",
+            "Entries use the following five-second open when available. Exits use the next observed open or the last close of the session.",
             f"{fixed_quantity} units per trade. The +28 trade target and +100 daily goal use the instrument’s price points per unit.",
             "Historical fills omit spreads, slippage and costs.",
         ),

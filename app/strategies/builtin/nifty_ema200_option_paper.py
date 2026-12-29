@@ -11,12 +11,11 @@ from app.core.db import utcnow
 from app.orders.schemas import Order, Product, Side
 from app.strategies.base import BarBuilder, Tick
 from app.strategies.builtin.nifty_ema200_tp28 import (
-    BAR_LENGTH, DAILY_GOAL, ENTRY_REASON, SESSION_END, SESSION_EXIT, WARMUP_DAYS,
-    NiftyEma200Tp28, Session, _candles_by_day, _new_session, _regular,
+    BAR_LENGTH, DAILY_GOAL, ENTRY_REASONS, SESSION_END, SESSION_EXIT, TRADE_START, WARMUP_DAYS,
+    EntrySignal, NiftyEma200Tp28, Session, _candles_by_day, _new_session, _regular,
 )
 from app.strategies.nifty_option_replay import unique_candles
 from app.strategies.nifty_spot_seconds import archived_instrument_sessions, fyers_history_symbol
-from app.strategies.opening_ema_basket import ARM_AT
 from app.strategies.opening_option_pairs import IST, select_pair
 
 HALT_DAY = "ema200_option_paper_halt_day"
@@ -45,10 +44,12 @@ def _basis(fills: dict[str, tuple[str, Side, int, float | None]]) -> Basis | Non
     for symbol, side, quantity, price in fills.values():
         if quantity <= 0 or price is None or not isfinite(price) or price <= 0:
             return None
-        if side == Side.BUY and basis.symbol is None:
-            basis.symbol, basis.quantity, basis.entry = symbol, quantity, price
-        elif side == Side.SELL and symbol == basis.symbol and quantity == basis.quantity:
-            basis.realized = round(basis.realized + price - basis.entry, 8)
+        signed = quantity if side == Side.BUY else -quantity
+        if basis.symbol is None:
+            basis.symbol, basis.quantity, basis.entry = symbol, signed, price
+        elif symbol == basis.symbol and signed == -basis.quantity:
+            direction = 1 if basis.quantity > 0 else -1
+            basis.realized = round(basis.realized + direction * (price - basis.entry), 8)
             basis.symbol, basis.quantity, basis.entry = None, 0, None
         else:
             return None
@@ -58,7 +59,7 @@ def _basis(fills: dict[str, tuple[str, Side, int, float | None]]) -> Basis | Non
 class NiftyEma200OptionPaper(NiftyEma200Tp28):
     name = "nifty_ema200_option_paper"
     description = "Paper-trade the daily 200-point ITM CE and PE on their own five-second EMA 200 crossovers."
-    tags = ("NIFTY Options", "Long only", "Paper")
+    tags = ("NIFTY Options", "Long and short", "Paper")
     backtest_default_market = "options"
     primary_symbol_only = False
     independent_option_legs = True
@@ -76,12 +77,16 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
     def rules(cls, params) -> list[dict]:
         return [
             {"kind": "entry_long", "title": "Buy the selected CE or PE", "conditions": [
-                "Select the nearest-expiry CE 200 points below ATM and PE 200 points above ATM using the 09:20 NIFTY open.",
-                "Buy after the option's own five-second candle crosses above EMA 200 and closes. If both cross together, choose CE.",
-                "Hold one option long at a time. Use a whole number of lots.",
+                "Select the nearest-expiry CE 200 points below ATM and PE 200 points above ATM using the 09:16 IST NIFTY open.",
+                "Go long when the option's own five-second close crosses above EMA 200.",
+            ]},
+            {"kind": "entry_short", "title": "Short the selected CE or PE", "conditions": [
+                "Go short when the option's own five-second close crosses below EMA 200.",
+                "Hold one position at a time in whole lots. If both legs signal while flat, choose CE.",
             ]},
             {"kind": "exit", "title": "Close-confirmed premium exits", "conditions": [
-                "Exit on a five-second close below EMA 200, at +28 premium points, or at the session close.",
+                "Exit on a five-second close on the other side of EMA 200, at +28 premium points, or at the session close.",
+                "On an opposite crossover, close the held contract before entering in the other direction.",
                 "Flatten and stop for the day when realized plus open profit reaches +100 points at a five-second close.",
             ]},
         ]
@@ -95,7 +100,7 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
         self.fills = {order_id: (symbol, side, quantity, price)
                       for order_id, symbol, side, quantity, price in await self.ctx.session_order_fills(day)}
         self.halted = self.ctx.strategy_state.get(HALT_DAY) == day.isoformat()
-        self.pending_entry: str | None = None
+        self.pending_entry: tuple[str, EntrySignal] | None = None
         self.exit_reason: str | None = None
         self.last_selection_attempt: datetime | None = None
         self.last_exit_at: datetime | None = None
@@ -134,7 +139,7 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
         if self.charts or minute == self.last_selection_attempt or self.halted:
             return
         self.last_selection_attempt = minute
-        reference = datetime.combine(self.day, ARM_AT, IST)
+        reference = datetime.combine(self.day, TRADE_START, IST)
         try:
             spot = next((c.open for c in await self.ctx.history("1", days=0)
                          if c.start == reference and isfinite(c.open) and c.open > 0), None)
@@ -174,14 +179,11 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
     async def _advance(self, now: datetime) -> None:
         if now.date() != self.day:
             await self._new_day(now.date())
-        if now.time() >= SESSION_END:
-            end = datetime.combine(self.day, SESSION_END, IST)
-            if self.ctx.positions and now < end + 3 * BAR_LENGTH:
-                self.exit_reason = self.exit_reason or SESSION_EXIT
-                await self._close(now)
+        end = datetime.combine(self.day, SESSION_END, IST)
+        if now.time() < TRADE_START or now >= end + 3 * BAR_LENGTH:
             return
-        if now.time() < ARM_AT:
-            return
+        if self.pending_entry and now >= self.pending_entry[1].deadline:
+            self.pending_entry = None
         if self.ctx.dropped_ticks != self.dropped_ticks:
             self.exit_reason = RECOVERY_EXIT if self.ctx.positions else None
             await self._halt()
@@ -195,29 +197,35 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
                 await self._halt()
             elif not self.ctx.positions:
                 self.exit_reason = None
-        await self._select(now)
+        if now < end:
+            await self._select(now)
 
         closed = [(symbol, chart, bar) for symbol, chart in self.charts.items()
                   if (bar := chart.bars.close_due(now)) is not None]
-        candidates: list[tuple[datetime, str, str]] = []
+        candidates: list[tuple[datetime, str, str, int]] = []
         flat = not self.ctx.positions and not self.ctx.order_pending and self.pending_entry is None
         for symbol, chart, bar in closed:
             session = chart.session
-            crossed_above = session.observe_close(bar.close)
+            crossover = session.observe_close(bar.close)
             if basis is None or self.exit_reason:
                 continue
-            session.position = int(basis.symbol == symbol)
+            session.position = (1 if basis.quantity > 0 else -1) if basis.symbol == symbol else 0
             session.entry = basis.entry if session.position else None
             session.realized, session.halted = basis.realized, self.halted
-            reason, buy = session.decision(bar.close, crossed_above, final_bar=False)
+            closed_at = bar.start + BAR_LENGTH
+            reason, side = session.decision(bar.close, crossover, final_bar=closed_at >= end)
             if session.halted:
                 await self._halt()
             if reason and session.position:
                 self.exit_reason = reason
-            if buy and flat and not self.halted:
-                candidates.append((bar.start, chart.contract.kind, symbol))
+            if side and (flat or reason) and not self.halted and now < min(end, closed_at + BAR_LENGTH):
+                candidates.append((closed_at, chart.contract.kind, symbol, side))
         if candidates:
-            self.pending_entry = min(candidates)[2]
+            closed_at, _, symbol, side = min(candidates)
+            self.pending_entry = symbol, EntrySignal(side, closed_at)
+        if now >= end and self.ctx.positions:
+            self.exit_reason = self.exit_reason or SESSION_EXIT
+            await self._close(now)
 
     async def on_clock(self, now: datetime) -> None:
         await self._advance(now.astimezone(IST))
@@ -225,7 +233,7 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
     async def on_tick(self, tick: Tick) -> None:
         now = tick.at.astimezone(IST)
         await self._advance(now)
-        if not _regular(now) or now.time() < ARM_AT:
+        if not _regular(now) or now.time() < TRADE_START:
             return
         chart = self.charts.get(tick.symbol)
         at = datetime.fromtimestamp(tick.traded_epoch, IST) if tick.traded_epoch is not None else now
@@ -239,14 +247,21 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
             return
         chart.last_tick = at
         chart.bars.add(Tick(tick.symbol, tick.price, at))
-        if self.pending_entry != tick.symbol:
+        if self.pending_entry is None or self.pending_entry[0] != tick.symbol:
             return
+        if self.ctx.positions or self.ctx.order_pending:
+            return
+        _, signal = self.pending_entry
         self.pending_entry = None
-        if self.halted or self.ctx.positions or self.ctx.order_pending or not self.ctx.entry_orders_available:
+        basis = _basis(self.fills)
+        if basis is None or basis.symbol is not None or basis.realized >= DAILY_GOAL:
+            await self._halt()
+        if self.halted or not self.ctx.entry_orders_available:
             return
         units = self.ctx.option_quantity(chart.contract.lot)
         if not units:
             self.ctx.log(f"Use a whole number of lots for {tick.symbol}")
             return
-        deadline = now.replace(second=now.second // 5 * 5, microsecond=0) + BAR_LENGTH
-        await self.ctx.buy(units, ENTRY_REASON, symbol=tick.symbol, product=Product.INTRADAY, submit_before=deadline)
+        submit = self.ctx.buy if signal.side > 0 else self.ctx.sell
+        await submit(units, ENTRY_REASONS[signal.side], symbol=tick.symbol, product=Product.INTRADAY,
+                     submit_before=signal.deadline)

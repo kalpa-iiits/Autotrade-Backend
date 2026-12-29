@@ -92,7 +92,9 @@ def archived_exact_option(symbol: str, start: date, end: date) -> dict[date, lis
     return sessions
 
 
-def archive_options(start: date, end: date, expiry: date | None) -> tuple[dict[OptionContract, list[Candle]], set[date]]:
+def archive_options(
+    start: date, end: date, expiry: date | None, *, reference_prices: dict[date, float] | None = None,
+) -> tuple[dict[OptionContract, list[Candle]], set[date]]:
     directory = _option_archive_directory()
     manifest = directory / "daily_contracts.csv"
     if not manifest.is_file():
@@ -108,6 +110,10 @@ def archive_options(start: date, end: date, expiry: date | None) -> tuple[dict[O
             if not isfinite(spot) or spot <= 0 or lot <= 0:
                 continue
             atm = round_atm_strike(spot)
+            if reference_prices is not None:
+                reference = reference_prices.get(day)
+                if reference is None or not isfinite(reference) or reference <= 0 or round_atm_strike(reference) != atm:
+                    continue
             call = OptionContract(row["ce_symbol"], "CE", atm - STRIKE_OFFSET, last, lot)
             put = OptionContract(row["pe_symbol"], "PE", atm + STRIKE_OFFSET, last, lot)
             if not all(contract.symbol.endswith(f"{contract.strike}{contract.kind}") for contract in (call, put)):
@@ -135,7 +141,7 @@ def option_minutes(seconds: list[Candle]) -> list[Candle]:
 
 async def broker_schedule(
     broker: Broker, symbol: str, start: date, end: date, expiry: date | None, covered: set[date],
-    spot: list[Candle] | None,
+    spot: list[Candle] | None, *, reference_at: time = ARM_AT,
 ) -> tuple[dict[OptionContract, set[date]], int]:
     by_expiry: dict[date, list[OptionContract]] = defaultdict(list)
     for contract in await broker.get_option_contracts(symbol):
@@ -151,7 +157,7 @@ async def broker_schedule(
     for candle in unique_candles(completed_minutes(spot, start, end)):
         stamp = candle.start.astimezone(IST)
         day = stamp.date()
-        if stamp.time() != ARM_AT or day in covered:
+        if stamp.time() != reference_at or day in covered:
             continue
         index = bisect_left(expiries, day)
         # A current listing cannot stand in for an expired contract missing from history.

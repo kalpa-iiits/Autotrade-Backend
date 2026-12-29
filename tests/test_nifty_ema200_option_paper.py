@@ -8,7 +8,7 @@ from app.orders.schemas import Order, OrderStatus, OrderType, Side
 from app.strategies.backtest import IST
 from app.strategies.base import Tick
 from app.strategies.builtin import nifty_ema200_option_paper as paper
-from app.strategies.builtin.nifty_ema200_tp28 import NIFTY_SPOT, TARGET_EXIT
+from app.strategies.builtin.nifty_ema200_tp28 import EMA_EXIT, GOAL_EXIT, NIFTY_SPOT, TARGET_EXIT
 from app.strategies.deployments import DEPLOYMENTS
 from app.strategies.nifty_ema200_options import _replay_pair_day
 from tests.test_strategies import deploy  # noqa: F401 (fixture)
@@ -18,7 +18,7 @@ DEPLOYMENT = next(item for item in DEPLOYMENTS if item.key == "nifty-ema200-tp28
 
 def test_paper_and_backtester_agree_on_option_entry_and_exit(monkeypatch):
     day = date(2026, 12, 29)
-    selection = datetime.combine(day, time(9, 20), IST)
+    selection = datetime.combine(day, time(9, 16), IST)
     clock = [selection]
     start = selection + timedelta(seconds=5)
     call = OptionContract("NFO:NIFTY26DEC25100CE", "CE", 25100, day, 65)
@@ -40,12 +40,14 @@ def test_paper_and_backtester_agree_on_option_entry_and_exit(monkeypatch):
     )
     strategy = DEPLOYMENT.strategy(DEPLOYMENT.params, ctx, 5)
     fills = []
+    quotes = {}
 
     def record(side, symbol, units, price, reason):
         event_time = clock[0]
         fills.append((side, symbol, units, price, event_time, reason))
-        if side == Side.BUY:
-            ctx.positions[symbol] = units
+        position = ctx.positions.get(symbol, 0) + (units if side == Side.BUY else -units)
+        if position:
+            ctx.positions[symbol] = position
         else:
             ctx.positions.pop(symbol)
         strategy.on_session_order_fill(Order(
@@ -55,48 +57,60 @@ def test_paper_and_backtester_agree_on_option_entry_and_exit(monkeypatch):
         ))
 
     async def buy(units, reason, *, symbol, **kwargs):
-        record(Side.BUY, symbol, units, 102.0, reason)
+        record(Side.BUY, symbol, units, quotes[symbol], reason)
+
+    async def sell(units, reason, *, symbol, **kwargs):
+        record(Side.SELL, symbol, units, quotes[symbol], reason)
 
     async def close(symbol, units, reason, **kwargs):
-        record(Side.SELL, symbol, units, 133.0, reason)
+        record(Side.SELL if units > 0 else Side.BUY, symbol, abs(units), quotes[symbol], reason)
 
-    ctx.buy, ctx.close_position = buy, close
+    ctx.buy, ctx.sell, ctx.close_position = buy, sell, close
 
     async def tick(symbol, price, offset):
         clock[0] = start + timedelta(seconds=offset)
+        quotes[symbol] = price
         await strategy.on_tick(Tick(symbol, price, clock[0], traded_epoch=int(clock[0].timestamp())))
+
+    opens_and_closes = [(101, 101), (102, 103), (103, 132), (133, 99), (98, 66),
+                        (65, 105), (106, 99), (98, 50), (49, 110), (111, 111)]
 
     async def run_paper():
         await strategy.on_start()
+        await strategy.on_clock(selection - timedelta(seconds=1))
+        ctx.history.assert_not_awaited()
         await strategy.on_clock(selection)
         assert set(strategy.charts) == {call.symbol, put.symbol}
-        await tick(call.symbol, 101, 0)
-        await tick(put.symbol, 101, 0)
-        assert not fills
-        await tick(put.symbol, 102, 5)
-        await tick(call.symbol, 102, 5)
-        await tick(call.symbol, 207, 6)
-        await tick(call.symbol, 103, 9)
-        await tick(call.symbol, 103, 10)
-        assert len(fills) == 1
-        await tick(call.symbol, 132, 14)
-        assert len(fills) == 1
-        await tick(call.symbol, 133, 15)
+        for i, (opened, closed) in enumerate(opens_and_closes):
+            await tick(put.symbol, 101, 5*i)
+            await tick(call.symbol, opened, 5*i)
+            if i == 1:
+                await tick(call.symbol, 207, 5*i+1)
+                assert len(fills) == 1
+            await tick(call.symbol, closed, 5*i+4)
+        assert not ctx.positions
+        assert strategy.halted
     asyncio.run(run_paper())
 
-    calls = [Candle(start + timedelta(seconds=5*i), *ohlc) for i, ohlc in enumerate(
-        [(101, 101, 101, 101), (102, 207, 102, 103), (103, 132, 103, 132), (133, 133, 133, 133)]
-    )]
-    puts = [Candle(start + timedelta(seconds=5*i), price, price, price, price)
-            for i, price in enumerate((101, 102, 102, 102))]
+    calls = [Candle(start + timedelta(seconds=5*i), opened, 207 if i == 1 else max(opened, closed),
+                    min(opened, closed), closed) for i, (opened, closed) in enumerate(opens_and_closes)]
+    puts = [Candle(bar.start, 101, 101, 101, 101) for bar in calls]
     trades, _, _ = _replay_pair_day(
         DEPLOYMENT, day, 500_000, 100, 1, {"CE": (call, previous, calls), "PE": (put, previous, puts)},
     )
-    trade, = trades
-    assert fills == [
-        (Side.BUY, trade.option.symbol, trade.quantity, trade.entry_price, trade.entry_at, trade.entry_reason),
-        (Side.SELL, trade.option.symbol, trade.quantity, trade.exit_price, trade.exit_at, TARGET_EXIT),
+    assert [(t.direction, t.exit_reason) for t in trades] == [
+        ("LONG", TARGET_EXIT), ("SHORT", TARGET_EXIT), ("LONG", EMA_EXIT), ("SHORT", GOAL_EXIT),
     ]
+    assert trades[2].exit_at == trades[3].entry_at
+    assert {trade.option.symbol for trade in trades} == {call.symbol}
+    expected = []
+    for trade in trades:
+        opening, closing = (Side.BUY, Side.SELL) if trade.long else (Side.SELL, Side.BUY)
+        expected.extend([
+            (opening, trade.option.symbol, trade.quantity, trade.entry_price, trade.entry_at, trade.entry_reason),
+            (closing, trade.option.symbol, trade.quantity, trade.exit_price, trade.exit_at, trade.exit_reason),
+        ])
+    assert fills == expected
 
 
 def test_paper_option_instance_can_be_added_stopped(deploy):
