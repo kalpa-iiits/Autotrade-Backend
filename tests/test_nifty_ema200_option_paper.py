@@ -18,6 +18,43 @@ from tests.test_strategies import deploy  # noqa: F401 (fixture)
 DEPLOYMENT = next(item for item in DEPLOYMENTS if item.key == "nifty-ema200-tp28-options")
 
 
+def test_five_minute_option_paper_entry_and_intrabar_take_profit(monkeypatch):
+    selection = datetime(2026, 12, 29, 9, 16, tzinfo=IST)
+    day = selection.date()
+    boundary = selection.replace(minute=20)
+    call = OptionContract("NFO:NIFTY26DEC25100CE", "CE", 25100, day, 65)
+    put = OptionContract("NFO:NIFTY26DEC25500PE", "PE", 25500, day, 65)
+    prior = selection - timedelta(days=1)
+    previous = [Candle(prior, 100, 100, 100, 100), Candle(prior.replace(minute=20), 100, 100, 100, 100)]
+    monkeypatch.setattr(paper, "utcnow", lambda: selection)
+    monkeypatch.setattr(paper, "archived_instrument_sessions", lambda *args: ({prior.date(): previous}, {}))
+    ctx = SimpleNamespace(
+        positions={}, pending_order_symbols=set(), strategy_state={}, dropped_ticks=0, order_pending=False,
+        entry_orders_available=True, session_order_fills=AsyncMock(return_value=[]),
+        preselect_option_symbols=AsyncMock(return_value=True), option_contracts=AsyncMock(return_value=[call, put]),
+        history=AsyncMock(return_value=[Candle(selection, 25332, 25332, 25332, 25332)]),
+        five_second_history=AsyncMock(return_value=[]), option_quantity=lambda lot: lot, log=lambda msg: None,
+        buy=AsyncMock(), sell=AsyncMock(), close_position=AsyncMock(), save_strategy_state=AsyncMock(),
+    )
+    strategy = DEPLOYMENT.strategy(DEPLOYMENT.params_with_overrides({"ema_length": 2}), ctx, 300)
+
+    async def run_paper():
+        await strategy.on_start()
+        await strategy.on_tick(Tick(call.symbol, 103, selection))
+        await strategy.on_tick(Tick(call.symbol, 104, boundary - timedelta(seconds=1)))
+        ctx.buy.assert_not_awaited()
+        await strategy.on_tick(Tick(call.symbol, 105, boundary))
+        ctx.buy.assert_awaited_once()
+        assert ctx.buy.call_args.args == (65, "Five-minute close crossed above EMA 2")
+        ctx.positions[call.symbol] = 65
+        strategy.fills["filled-buy"] = call.symbol, Side.BUY, 65, 105
+        await strategy.on_tick(Tick(call.symbol, 133, boundary + timedelta(seconds=1)))
+        ctx.close_position.assert_awaited_once()
+        assert ctx.close_position.call_args.args == (call.symbol, 65, TARGET_EXIT)
+
+    asyncio.run(run_paper())
+
+
 @pytest.mark.parametrize("starting_entries", [0, 49])
 def test_paper_and_backtester_agree_on_option_entry_and_exit(monkeypatch, starting_entries):
     day = date(2026, 12, 29)

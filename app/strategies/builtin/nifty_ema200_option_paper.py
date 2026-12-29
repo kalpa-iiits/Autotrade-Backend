@@ -1,7 +1,7 @@
 """Forward-test the EMA 200 automatic option pair on a paper account."""
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from math import isfinite
 
@@ -11,8 +11,9 @@ from app.core.db import utcnow
 from app.orders.schemas import Order, Product, Side
 from app.strategies.base import BarBuilder, Tick
 from app.strategies.builtin.nifty_ema200_tp28 import (
-    BAR_LENGTH, DAILY_GOAL, GOAL_EXIT, MAX_TRADES_PER_DAY, SESSION_END, SESSION_EXIT, TRADE_START, WARMUP_DAYS,
-    EntrySignal, NiftyEma200Tp28, Session, _candles_by_day, _new_session, _regular, entry_reason, profit_exit,
+    BAR_LENGTH, SESSION_END, SESSION_EXIT, TRADE_START,
+    EntrySignal, NiftyEma200Tp28, Session, _candles_by_day, _new_session, _regular, capture_start, entry_reason, profit_exit,
+    signal_bars, warmup_bars, warmup_lookback,
 )
 from app.strategies.nifty_option_replay import unique_candles
 from app.strategies.nifty_spot_seconds import archived_instrument_sessions, fyers_history_symbol
@@ -27,7 +28,7 @@ class PremiumChart:
     contract: OptionContract
     session: Session
     capture_from: datetime
-    bars: BarBuilder = field(default_factory=lambda: BarBuilder(5))
+    bars: BarBuilder
     last_tick: datetime | None = None
 
 
@@ -60,7 +61,7 @@ def _basis(fills: dict[str, tuple[str, Side, int, float | None]]) -> Basis | Non
 
 class NiftyEma200OptionPaper(NiftyEma200Tp28):
     name = "nifty_ema200_option_paper"
-    description = "Paper-trade the daily 200-point ITM CE and PE on their own five-second EMA crossovers."
+    description = "Paper-trade the daily 200-point ITM CE and PE on their own EMA crossovers."
     tags = ("NIFTY Options", "Long and short", "Paper")
     backtest_default_market = "options"
     primary_symbol_only = False
@@ -80,17 +81,17 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
         return [
             {"kind": "entry_long", "title": "Buy the selected CE or PE", "conditions": [
                 "Select the nearest-expiry CE 200 points below ATM and PE 200 points above ATM using the 09:16 IST NIFTY open.",
-                f"Go long when the option's own five-second close crosses above EMA {params.ema_length}.",
+                f"Go long when the option's candle close crosses above EMA {params.ema_length}.",
             ]},
             {"kind": "entry_short", "title": "Short the selected CE or PE", "conditions": [
-                f"Go short when the option's own five-second close crosses below EMA {params.ema_length}.",
+                f"Go short when the option's candle close crosses below EMA {params.ema_length}.",
                 "Hold one position at a time in whole lots. If both legs signal while flat, choose CE.",
             ]},
             {"kind": "exit", "title": "Premium target and EMA exits", "conditions": [
-                f"Take profit intrabar at +{params.take_profit_points:g} premium points. Exit on a five-second close on the other side of EMA {params.ema_length} or at the session close.",
+                f"Take profit intrabar at +{params.take_profit_points:g} premium points. Exit on a candle close on the other side of EMA {params.ema_length} or at the session close.",
                 "On an opposite crossover, close the held contract before entering in the other direction.",
-                "Flatten and stop for the day as soon as realized plus open profit reaches +100 points.",
-                f"Open at most {MAX_TRADES_PER_DAY} trades per day across CE and PE. A reversal counts as a new entry.",
+                params.daily_limits.goal_rule(paired=True),
+                params.daily_limits.cap_rule(paired=True),
             ]},
         ]
 
@@ -99,6 +100,7 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
 
     async def _new_day(self, day: date) -> None:
         self.day = day
+        self.limits = self.params.daily_limits
         self.charts: dict[str, PremiumChart] = {}
         self.fills = {order_id: (symbol, side, quantity, price)
                       for order_id, symbol, side, quantity, price in await self.ctx.session_order_fills(day)}
@@ -120,25 +122,25 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
 
     async def _warm_chart(self, contract: OptionContract, now: datetime) -> PremiumChart:
         day = now.date()
+        first = day - warmup_lookback(self.params.ema_length, self.bar_seconds)
         saved, _ = await asyncio.to_thread(
-            archived_instrument_sessions, fyers_history_symbol(contract.symbol), day - WARMUP_DAYS, day,
+            archived_instrument_sessions, fyers_history_symbol(contract.symbol), first, day,
         )
         try:
             async with asyncio.timeout(10):
-                rows = await self.ctx.five_second_history(day - WARMUP_DAYS, day, symbol=contract.symbol)
+                rows = await self.ctx.five_second_history(first, day, symbol=contract.symbol)
         except (OrderError, TimeoutError):
             pass
         else:
             for session_day, bars in _candles_by_day(unique_candles(rows)).items():
                 if len(bars) >= len(saved.get(session_day, ())):
                     saved[session_day] = bars
-        prior = max((d for d in saved if d < day), default=None)
-        session = _new_session(day, saved.get(prior, []), self.params.take_profit_points, self.params.ema_length)
-        for bar in sorted(saved.get(day, []), key=lambda candle: candle.start):
-            if bar.start + BAR_LENGTH <= now:
-                session.observe_close(bar.close)
-        next_boundary = datetime.fromtimestamp((int(now.timestamp()) // 5 + 1) * 5, IST)
-        return PremiumChart(contract, session, next_boundary)
+        history = signal_bars(saved, self.bar_seconds, now)
+        previous = warmup_bars(history, day, self.params.ema_length, self.bar_seconds)
+        session = _new_session(day, previous, self.params, self.bar_seconds)
+        for bar in history.get(day, []):
+            session.observe_close(bar.close)
+        return PremiumChart(contract, session, now, BarBuilder(self.bar_seconds))
 
     async def _select(self, now: datetime) -> None:
         minute = now.replace(second=0, microsecond=0)
@@ -158,7 +160,7 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
             return
         selected = {chart.contract.symbol: chart for chart in charts}
         if await self.ctx.preselect_option_symbols(set(selected) | set(self.ctx.positions)):
-            capture = datetime.fromtimestamp((int(utcnow().timestamp()) // 5 + 1) * 5, IST)
+            capture = capture_start(utcnow().astimezone(IST), self.bar_seconds)
             for chart in selected.values():
                 chart.capture_from = max(chart.capture_from, capture)
             self.charts = selected
@@ -218,7 +220,7 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
             session.position = (1 if basis.quantity > 0 else -1) if basis.symbol == symbol else 0
             session.entry = basis.entry if session.position else None
             session.realized, session.halted = basis.realized, self.halted
-            closed_at = bar.start + BAR_LENGTH
+            closed_at = bar.start + timedelta(seconds=bar.seconds)
             reason, side = session.decision(bar.close, crossover, final_bar=closed_at >= end)
             if session.halted:
                 await self._halt()
@@ -252,8 +254,8 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
                 basis = _basis(self.fills)
                 if basis and basis.symbol == tick.symbol and basis.quantity == quantity:
                     self.exit_reason = profit_exit(quantity, basis.entry, basis.realized, tick.price,
-                                                   self.params.take_profit_points)
-                    if self.exit_reason == GOAL_EXIT:
+                                                   self.params.take_profit_points, self.limits)
+                    if self.exit_reason == self.limits.goal_exit:
                         await self._halt()
             if self.exit_reason:
                 await self._close(now)
@@ -268,15 +270,15 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
         _, signal = self.pending_entry
         self.pending_entry = None
         basis = _basis(self.fills)
-        if basis is None or basis.symbol is not None or basis.realized >= DAILY_GOAL:
+        if basis is None or basis.symbol is not None or self.limits.goal_reached(basis.realized):
             await self._halt()
             return
-        if self.halted or basis.entries >= MAX_TRADES_PER_DAY or not self.ctx.entry_orders_available:
+        if self.halted or not self.limits.allows_entry(basis.entries) or not self.ctx.entry_orders_available:
             return
         units = self.ctx.option_quantity(chart.contract.lot)
         if not units:
             self.ctx.log(f"Use a whole number of lots for {tick.symbol}")
             return
         submit = self.ctx.buy if signal.side > 0 else self.ctx.sell
-        await submit(units, entry_reason(signal.side, chart.session.ema_length), symbol=tick.symbol, product=Product.INTRADAY,
+        await submit(units, entry_reason(signal.side, chart.session.ema_length, self.bar_seconds), symbol=tick.symbol, product=Product.INTRADAY,
                      submit_before=signal.deadline)

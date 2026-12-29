@@ -48,9 +48,9 @@ def before_market_open(at: datetime) -> bool:
 
 TIMEFRAMES: dict[str, int] = {
     "1m": 60, "3m": 180, "5m": 300, "10m": 600, "15m": 900, "30m": 1800, "60m": 3600,
-    "5s": 5,
+    "5s": 5, "10s": 10, "30s": 30,
 }
-DEFAULT_TIMEFRAMES = tuple(key for key in TIMEFRAMES if key != "5s")
+DEFAULT_TIMEFRAMES = tuple(key for key in TIMEFRAMES if not key.endswith("s"))
 
 
 @dataclass

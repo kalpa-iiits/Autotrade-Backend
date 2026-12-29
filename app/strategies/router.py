@@ -26,14 +26,16 @@ from app.auth.models import User
 from app.brokers import OrderError
 from app.core import db
 from app.core.http import broker_errors, broker_or_503
-from app.strategies.backtest import DEFAULT_CAPITAL, DEFAULT_SIZE_PCT, DEPLOYMENT_SIZE, Backtester, BacktestError, Run
+from app.strategies.backtest import (
+    DEFAULT_CAPITAL, DEFAULT_SIZE_PCT, DEPLOYMENT_SIZE, Backtester, BacktestCoverageError, BacktestError, Run,
+)
 from app.strategies.base import OPENING_EXECUTION_BROKERS
 from app.strategies.builtin.nifty_crossover_arm_replay import CROSSOVER_ARM_REPLAY
 from app.strategies.builtin.nifty_green_candle_option_arm import EXECUTION_BROKERS, MAX_UNITS, OPTIONS_ARM_KEY
 from app.strategies.builtin.nifty_opening_ema_auto import (
     BREAKOUT_ENTRY_CUTOFF, BREAKOUT_FROM, BREAKOUT_REFERENCE, BREAKOUT_STOP_POINTS,
 )
-from app.strategies.deployment import EDITABLE_PARAMETERS, Deployment, EmaLength, TakeProfitPoints
+from app.strategies.deployment import EDITABLE_PARAMETERS, DailyProfitPoints, DailyTradeCap, Deployment, EmaLength, TakeProfitPoints
 from app.strategies.instruments import option_side, search_future_instruments, search_instruments, search_option_instruments
 from app.strategies.nifty_option_replay import archived_option_expiries
 from app.strategies.models import StrategyInstance, StrategySignal
@@ -76,6 +78,8 @@ class Sizing(BaseModel):
 class InstanceSettings(Sizing):
     take_profit_points: TakeProfitPoints | None = None
     ema_length: EmaLength | None = None
+    daily_profit_points: DailyProfitPoints | None = None
+    daily_trade_cap: DailyTradeCap | None = None
 
     def parameter_overrides(self) -> dict:
         return self.model_dump(include=set(EDITABLE_PARAMETERS), exclude_none=True)
@@ -497,15 +501,16 @@ async def _backtest(request: Request, user: User, key: str, account_id: int, sym
                     start: date | None, end: date | None, capital: float, size_pct: float,
                     size_mode: str | None = None, quantity: int | None = None,
                     option_expiry: date | None = None, option_lots: int | None = None,
-                    take_profit_points: float | None = None, ema_length: int | None = None) -> Run:
+                    take_profit_points: float | None = None, ema_length: int | None = None,
+                    daily_profit_points: float | None = None, daily_trade_cap: int | None = None) -> Run:
     runner = _runner(request)
     dep = _backtest_deployment(runner, key)
     account = await store.get_account(account_id)
     if not owns(user, account):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")
-    overrides = {key: value for key, value in {"take_profit_points": take_profit_points, "ema_length": ema_length}.items()
-                 if value is not None}
-    dep = _with_parameters(dep, overrides)
+    settings = {"take_profit_points": take_profit_points, "ema_length": ema_length,
+                "daily_profit_points": daily_profit_points, "daily_trade_cap": daily_trade_cap}
+    dep = _with_parameters(dep, {key: value for key, value in settings.items() if value is not None})
     try:
         dep.check_timeframe(timeframe)
     except ValueError as e:
@@ -540,7 +545,7 @@ async def _backtest(request: Request, user: User, key: str, account_id: int, sym
                                                capital, size_pct, fixed,
                                                option_expiry=option_expiry, option_lots=option_lots)
         except BacktestError as e:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e))
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
 
 
 @router.get("/catalog")
@@ -655,13 +660,16 @@ async def performance(request: Request, key: str, account_id: int, symbol: str =
                       option_lots: int | None = Query(None, gt=0),
                       take_profit_points: Annotated[TakeProfitPoints | None, Query()] = None,
                       ema_length: Annotated[EmaLength | None, Query()] = None,
+                      daily_profit_points: Annotated[DailyProfitPoints | None, Query()] = None,
+                      daily_trade_cap: Annotated[DailyTradeCap | None, Query()] = None,
                       user: User = Depends(require_user)):
     """Strategy tester: backtest on one timeframe over a date range (default: the last year) of
     the account's broker history. Entries use a fixed `quantity` or `size_pct` of equity
     (`size_mode`; by default the deployment's fixed tester quantity, if it has one). Summary for all / long / short trades, every simulated trade with
     its run-up and drawdown, and buy & hold for comparison. Cached for the IST day."""
     run = await _backtest(request, user, key, account_id, symbol, timeframe, start, end, capital, size_pct,
-                          size_mode, quantity, option_expiry, option_lots, take_profit_points, ema_length)
+                          size_mode, quantity, option_expiry, option_lots, take_profit_points, ema_length,
+                          daily_profit_points, daily_trade_cap)
     return run.report(gross_only=run.show_gross)
 
 
@@ -676,16 +684,28 @@ async def performance_matrix(request: Request, key: str, account_id: int, symbol
                              option_lots: int | None = Query(None, gt=0),
                              take_profit_points: Annotated[TakeProfitPoints | None, Query()] = None,
                              ema_length: Annotated[EmaLength | None, Query()] = None,
+                             daily_profit_points: Annotated[DailyProfitPoints | None, Query()] = None,
+                             daily_trade_cap: Annotated[DailyTradeCap | None, Query()] = None,
                              user: User = Depends(require_user)):
     """The same range on every timeframe the strategy supports: summaries only."""
     dep = _backtest_deployment(_runner(request), key)
     out = {}
+    unavailable: dict[str, str] = {}
     for tf in dep.strategy.timeframes:
-        run = await _backtest(request, user, key, account_id, symbol, tf, start, end, capital, size_pct,
-                              size_mode, quantity, option_expiry, option_lots, take_profit_points, ema_length)
+        try:
+            run = await _backtest(request, user, key, account_id, symbol, tf, start, end, capital, size_pct,
+                                  size_mode, quantity, option_expiry, option_lots, take_profit_points, ema_length,
+                                  daily_profit_points, daily_trade_cap)
+        except HTTPException as exc:
+            if not isinstance(exc.__cause__, BacktestCoverageError):
+                raise
+            unavailable[tf] = exc.detail
+            continue
         symbol = run.symbol
         out[tf] = run.report(gross_only=run.show_gross)["summary"]["all"]
-    return {"symbol": symbol.strip(), "timeframes": out}
+    if not out and unavailable:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, next(iter(unavailable.values())))
+    return {"symbol": symbol.strip(), "timeframes": out, **({"unavailable": unavailable} if unavailable else {})}
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)

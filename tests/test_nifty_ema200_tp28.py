@@ -10,10 +10,10 @@ import pytest
 from app.brokers.base import Candle, OptionContract
 from app.orders.schemas import Side
 from app.strategies.backtest import IST, Backtester
-from app.strategies.base import Tick
+from app.strategies.base import TIMEFRAMES, Tick
 from app.strategies.builtin.nifty_ema200_tp28 import (
-    EMA_EXIT, ENTRY_REASONS, GOAL_EXIT, NIFTY_SPOT, SESSION_EXIT, SHORT_EMA_EXIT, TARGET_EXIT,
-    NiftyEma200Tp28, Session, _replay,
+    DailyLimits, EMA_EXIT, GOAL_EXIT, NIFTY_SPOT, SESSION_EXIT, SHORT_EMA_EXIT, TARGET_EXIT,
+    NiftyEma200Tp28, Session, _replay, entry_reason, signal_bars, warmup_bars,
 )
 from app.strategies.deployments import DEPLOYMENTS
 from app.strategies.nifty_ema200_options import _replay_pair_day
@@ -24,14 +24,16 @@ from tests.test_strategies import AUTH, deploy, start_strategy  # noqa: F401 (fi
 DEPLOYMENT = next(dep for dep in DEPLOYMENTS if dep.key == "nifty-ema200-tp28")
 
 
-def test_paper_halts_on_short_profit_tick_before_the_candle_closes():
+@pytest.mark.parametrize("goal", [100, 80])
+def test_paper_halts_on_short_profit_tick_before_the_candle_closes(goal):
     start = datetime(2026, 12, 29, 9, 16, tzinfo=IST)
     ctx = SimpleNamespace(
         symbol=NIFTY_SPOT, position=-1, order_pending=False, strategy_state={},
         exit=AsyncMock(), save_strategy_state=AsyncMock(),
     )
     strategy = NiftyEma200Tp28(DEPLOYMENT.params, ctx, 5)
-    strategy._session = Session(start.date(), 200, 199, position=-1, entry=201)
+    limits = DailyLimits(profit_points=goal)
+    strategy._session = Session(start.date(), 200, 199, position=-1, entry=201, limits=limits)
     strategy._last_tick = strategy._processed = None
     strategy._capture_from = start
     strategy._carry = False
@@ -40,8 +42,8 @@ def test_paper_halts_on_short_profit_tick_before_the_candle_closes():
     async def run():
         await strategy.on_tick(Tick(NIFTY_SPOT, 198, start))
         ctx.exit.assert_not_awaited()
-        await strategy.on_tick(Tick(NIFTY_SPOT, 101, start + timedelta(seconds=1)))
-        ctx.exit.assert_awaited_once_with(reason=GOAL_EXIT)
+        await strategy.on_tick(Tick(NIFTY_SPOT, 201 - goal, start + timedelta(seconds=1)))
+        ctx.exit.assert_awaited_once_with(reason=f"Daily running profit reached +{goal} points intrabar")
         await strategy.on_tick(Tick(NIFTY_SPOT, 198, start + timedelta(seconds=4)))
         ctx.exit.assert_awaited_once()
         ctx.save_strategy_state.assert_awaited_once()
@@ -118,6 +120,37 @@ def test_ema_length_changes_the_crossover_and_required_warmup():
     assert fast.trades[1].entry_reason == "Five-second close crossed below EMA 2"
 
 
+@pytest.mark.parametrize("timeframe", ["10s", "30s", "1m", "5m"])
+def test_longer_ema_timeframes_keep_intrabar_spot_and_option_exits(timeframe):
+    seconds = TIMEFRAMES[timeframe]
+    start = datetime(2026, 12, 29, 9, 20, tzinfo=IST)
+    day = start.date()
+    prior = start - timedelta(days=1)
+    boundary = start + timedelta(seconds=seconds)
+    now = boundary + timedelta(seconds=10)
+    dep = replace(DEPLOYMENT, params=DEPLOYMENT.params_with_overrides({"ema_length": 2, "daily_trade_cap": 1}))
+    warmup = {d.date(): [Candle(d + timedelta(seconds=i), 100, 100, 100, 100) for i in range(0, seconds, 5)]
+              for d in (prior - timedelta(days=1), prior)}
+    bars = [Candle(start + timedelta(seconds=i), 101, 101, 101, 101) for i in range(0, seconds, 5)]
+    bars += [Candle(boundary, 102, 132, 101, 105), Candle(boundary + timedelta(seconds=5), 104, 104, 104, 104)]
+
+    candles = [bar for session in warmup.values() for bar in session] + bars
+    spot = _replay(dep, NIFTY_SPOT, day, day, 500_000, 100, 65, candles, now, {day: "test"}, timeframe=timeframe)
+    assert spot.timeframe == timeframe
+    prior_bars = warmup_bars(signal_bars(warmup, seconds, start), day, 2, seconds)
+    call = OptionContract("NSE:NIFTY26DEC25100CE", "CE", 25100, day, 65)
+    put = OptionContract("NSE:NIFTY26DEC25500PE", "PE", 25500, day, 65)
+    flat = [Candle(bar.start, 100, 100, 100, 100) for bar in bars]
+    options, _, _ = _replay_pair_day(dep, day, 500_000, 100, 1,
+                                     {"CE": (call, prior_bars, bars), "PE": (put, prior_bars, flat)}, timeframe=timeframe)
+    for portfolio in (spot.trades, options):
+        trade, = portfolio
+        assert trade.entry_at == boundary
+        assert trade.entry_reason == entry_reason(1, 2, seconds)
+        assert trade.exit_at == boundary + timedelta(seconds=5)
+        assert trade.exit_price == 130 and trade.exit_reason == TARGET_EXIT
+
+
 def test_performance_uses_saved_spot_on_disconnected_zerodha_account(deploy, monkeypatch, tmp_path):
     monkeypatch.setenv("AUTOTRADE_NIFTY_FYERS_SPOT_ARCHIVE", str(tmp_path))
     monkeypatch.setenv("AUTOTRADE_NIFTY_SPOT_ARCHIVE", str(tmp_path))
@@ -148,6 +181,12 @@ def test_performance_uses_saved_spot_on_disconnected_zerodha_account(deploy, mon
             return account.id
 
     zerodha_id = run(client, create_disconnected_account)
+    matrix = client.get(f"/api/strategies/catalog/{DEPLOYMENT.key}/performance/matrix", headers=AUTH,
+                        params={"account_id": zerodha_id, "symbol": "NSE:NIFTY 50", "start": day, "end": day})
+    assert matrix.status_code == 200, matrix.text
+    assert set(matrix.json()["timeframes"]) == {"5s"}
+    assert set(matrix.json()["unavailable"]) == {"10s", "30s", "1m", "5m"}
+
     for account_id, symbol in ((zerodha_id, "NSE:NIFTY 50"), (ACCOUNT, NIFTY_SPOT)):
         response = client.get(
             f"/api/strategies/catalog/{DEPLOYMENT.key}/performance",
@@ -220,6 +259,14 @@ def test_replays_cap_filled_entries_per_day_and_share_the_options_limit():
     assert trades[-1].option.kind == "PE"
     assert trades[-1].exit_reason in (EMA_EXIT, SHORT_EMA_EXIT)
 
+    uncapped = replace(DEPLOYMENT, params=DEPLOYMENT.params_with_overrides({"daily_trade_cap": 0, "daily_profit_points": 0}))
+    manual = _replay(uncapped, NIFTY_SPOT, day, day, 500_000, 100, 65,
+                     warmup + bars, start + timedelta(hours=6), {day: "test"})
+    assert len(manual.trades) == 120
+    assert manual.report()["daily_trade_cap"] == manual.report()["daily_profit_points"] == 0
+    trades, _, _ = _replay_pair_day(uncapped, day, 500_000, 100, 1, legs)
+    assert len(trades) > 50 and {trade.option.kind for trade in trades} == {"CE", "PE"}
+
 
 def test_automatic_options_replay_buys_selected_contract_after_close(deploy, monkeypatch, tmp_path):
     monkeypatch.setenv("AUTOTRADE_NIFTY_CROSSOVER_ARCHIVE", str(tmp_path))
@@ -282,6 +329,30 @@ def test_automatic_options_replay_buys_selected_contract_after_close(deploy, mon
     assert custom.json()["trades"][0]["exit_price"] == 106
     assert custom.json()["trades"][0]["entry_reason"] == "Five-second close crossed above EMA 30"
 
+    limited = client.get(
+        f"/api/strategies/catalog/{DEPLOYMENT.key}/performance",
+        headers=AUTH,
+        params={"account_id": ACCOUNT, "symbol": NIFTY_SPOT, "timeframe": "5s", "start": day, "end": day,
+                "option_lots": 2, "take_profit_points": 10, "daily_profit_points": 6, "daily_trade_cap": 1},
+    )
+    assert limited.status_code == 200, limited.text
+    assert limited.json()["daily_profit_points"] == 6 and limited.json()["daily_trade_cap"] == 1
+    trade, = limited.json()["trades"]
+    assert trade["exit_price"] == 108
+    assert trade["exit_reason"] == "Daily running profit reached +6 points intrabar"
+
+    without_goal = client.get(
+        f"/api/strategies/catalog/{DEPLOYMENT.key}/performance",
+        headers=AUTH,
+        params={"account_id": ACCOUNT, "symbol": NIFTY_SPOT, "timeframe": "5s", "start": day, "end": day,
+                "option_lots": 2, "take_profit_points": 10, "daily_profit_points": 0, "daily_trade_cap": 1},
+    )
+    assert without_goal.status_code == 200, without_goal.text
+    assert without_goal.json()["daily_profit_points"] == 0
+    trade, = without_goal.json()["trades"]
+    assert trade["exit_price"] == 205
+    assert trade["exit_reason"] == "Position reached +10 points intrabar"
+
     write_spot(25150)
     wrong_pair = client.get(
         f"/api/strategies/catalog/{DEPLOYMENT.key}/performance",
@@ -293,11 +364,13 @@ def test_automatic_options_replay_buys_selected_contract_after_close(deploy, mon
     assert "09:16 IST" in wrong_pair.json()["detail"]
 
 
-def test_paper_entries_wait_for_confirmed_crosses_in_both_directions():
-    start = datetime(2026, 12, 29, 9, 16, tzinfo=IST)
+@pytest.mark.parametrize("seconds", [5, 10, 30, 60, 300])
+def test_paper_entries_wait_for_confirmed_crosses_in_both_directions(seconds):
+    start = datetime(2026, 12, 29, 9, 20, tzinfo=IST)
+    length = timedelta(seconds=seconds)
     ctx = SimpleNamespace(symbol=NIFTY_SPOT, position=0, order_pending=False, buy=AsyncMock(), sell=AsyncMock())
-    strategy = NiftyEma200Tp28(DEPLOYMENT.params, ctx, 5)
-    strategy._session = Session(start.date(), 100, 99)
+    strategy = NiftyEma200Tp28(DEPLOYMENT.params, ctx, seconds)
+    strategy._session = Session(start.date(), 100, 99, bar_seconds=seconds)
     strategy._last_tick = strategy._processed = None
     strategy._capture_from = start
     strategy._carry = False
@@ -305,21 +378,21 @@ def test_paper_entries_wait_for_confirmed_crosses_in_both_directions():
 
     async def run():
         await strategy.on_tick(Tick(NIFTY_SPOT, 105, start))
-        await strategy.on_tick(Tick(NIFTY_SPOT, 99, start + timedelta(seconds=4)))
-        await strategy.on_clock(start + timedelta(seconds=5))
+        await strategy.on_tick(Tick(NIFTY_SPOT, 99, start + length - timedelta(seconds=1)))
+        await strategy.on_clock(start + length)
         ctx.buy.assert_not_awaited()
-        await strategy.on_tick(Tick(NIFTY_SPOT, 105, start + timedelta(seconds=5)))
-        await strategy.on_clock(start + timedelta(seconds=9))
+        await strategy.on_tick(Tick(NIFTY_SPOT, 105, start + length))
+        await strategy.on_clock(start + 2 * length - timedelta(seconds=1))
         ctx.buy.assert_not_awaited()
-        await strategy.on_clock(start + timedelta(seconds=10))
+        await strategy.on_clock(start + 2 * length)
         ctx.buy.assert_not_awaited()
-        await strategy.on_tick(Tick(NIFTY_SPOT, 99, start + timedelta(seconds=10)))
-        ctx.buy.assert_awaited_once_with(reason=ENTRY_REASONS[1], submit_before=start + timedelta(seconds=15))
+        await strategy.on_tick(Tick(NIFTY_SPOT, 99, start + 2 * length))
+        ctx.buy.assert_awaited_once_with(reason=entry_reason(1, 200, seconds), submit_before=start + 2 * length + timedelta(seconds=5))
         ctx.sell.assert_not_awaited()
-        await strategy.on_clock(start + timedelta(seconds=15))
+        await strategy.on_clock(start + 3 * length)
         ctx.sell.assert_not_awaited()
-        await strategy.on_tick(Tick(NIFTY_SPOT, 105, start + timedelta(seconds=15)))
-        ctx.sell.assert_awaited_once_with(reason=ENTRY_REASONS[-1], submit_before=start + timedelta(seconds=20))
+        await strategy.on_tick(Tick(NIFTY_SPOT, 105, start + 3 * length))
+        ctx.sell.assert_awaited_once_with(reason=entry_reason(-1, 200, seconds), submit_before=start + 3 * length + timedelta(seconds=5))
 
     asyncio.run(run())
 
@@ -416,15 +489,17 @@ def test_paper_parameters_are_persisted_and_locked_while_running(deploy, monkeyp
     run(client, restore_legacy_params)
     run(client, runner.sync, [DEPLOYMENT])
     rows = client.get("/api/strategies", headers=AUTH, params={"account_id": ACCOUNT}).json()["strategies"]
-    assert rows[0]["params"] == {"take_profit_points": 37, "ema_length": 200}
+    assert rows[0]["params"] == {"take_profit_points": 37, "ema_length": 200, "daily_profit_points": 100, "daily_trade_cap": 50}
 
     assert client.patch(instance, headers=AUTH, json={"ema_length": 4501}).status_code == 422
-    updated = client.patch(instance, headers=AUTH, json={"ema_length": 50})
-    assert updated.status_code == 200 and updated.json()["params"] == {"take_profit_points": 37, "ema_length": 50}
+    updated = client.patch(instance, headers=AUTH, json={"ema_length": 50, "daily_profit_points": 125, "daily_trade_cap": 0})
+    assert updated.status_code == 200
+    assert updated.json()["params"] == {"take_profit_points": 37, "ema_length": 50, "daily_profit_points": 125, "daily_trade_cap": 0}
 
     run(client, runner.sync, [DEPLOYMENT])
     active = start_strategy(client, DEPLOYMENT.key)
     assert runner.running[active["id"]].strategy.params.take_profit_points == 37
     assert runner.running[active["id"]].strategy.params.ema_length == 50
-    locked = client.patch(instance, headers=AUTH, json={"ema_length": 20})
+    assert runner.running[active["id"]].strategy.params.daily_limits == DailyLimits(125, 0)
+    locked = client.patch(instance, headers=AUTH, json={"daily_trade_cap": 20})
     assert locked.status_code == 409

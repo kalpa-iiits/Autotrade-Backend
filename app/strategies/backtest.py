@@ -48,6 +48,10 @@ class BacktestError(ValueError):
     """The backtest could not run (no history, bad range, the strategy raised, ...)."""
 
 
+class BacktestCoverageError(BacktestError):
+    """The selected timeframe lacks enough recorded candles to run."""
+
+
 def effective_fixed_quantity(dep: Deployment, timeframe: str, quantity: int | None) -> int | None:
     locked = dep.strategy.fixed_backtest_quantity_for_timeframe(timeframe)
     if locked is not None:
@@ -428,9 +432,9 @@ def _ticks(c: Candle, seconds: int = 60) -> list[tuple[datetime, float]]:
             (s + timedelta(seconds=seconds - 1), c.close)]
 
 
-def _aggregate(candles: list[Candle], seconds: int, offset_seconds: int = 0) -> list[Candle]:
-    """Aggregate chronological 1-minute candles into strategy candles aligned to the given offset."""
-    if seconds == 60:
+def _aggregate(candles: list[Candle], seconds: int, offset_seconds: int = 0, *, source_seconds: int = 60) -> list[Candle]:
+    """Aggregate chronological source candles into strategy candles aligned to the given offset."""
+    if seconds == source_seconds:
         return candles
     out: list[Candle] = []
     bucket: int | None = None
@@ -565,6 +569,8 @@ class Run:
     show_gross: bool = False
     take_profit_points: float | None = None
     ema_length: int | None = None
+    daily_profit_points: float | None = None
+    daily_trade_cap: int | None = None
 
     def report(self, *, gross_only: bool = False) -> dict:
         capital = self.capital
@@ -578,6 +584,8 @@ class Run:
             "fixed_quantity": self.fixed_quantity,
             **({"take_profit_points": self.take_profit_points} if self.take_profit_points is not None else {}),
             **({"ema_length": self.ema_length} if self.ema_length is not None else {}),
+            **({"daily_profit_points": self.daily_profit_points} if self.daily_profit_points is not None else {}),
+            **({"daily_trade_cap": self.daily_trade_cap} if self.daily_trade_cap is not None else {}),
             "option_expiry": self.option_expiry.isoformat() if self.option_expiry else None,
             "option_lots": self.option_lots,
             "commission_per_unit": self.commission_per_unit,

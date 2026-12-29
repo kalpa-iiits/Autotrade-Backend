@@ -9,7 +9,9 @@ from app.strategies.base import TIMEFRAMES, Strategy
 KEY_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 TakeProfitPoints = Annotated[float, Field(ge=0.01, allow_inf_nan=False)]
 EmaLength = Annotated[int, Field(ge=2, le=4500)]
-EDITABLE_PARAMETERS = ("take_profit_points", "ema_length")
+DailyProfitPoints = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+DailyTradeCap = Annotated[int, Field(ge=0)]
+EDITABLE_PARAMETERS = ("take_profit_points", "ema_length", "daily_profit_points", "daily_trade_cap")
 
 
 @dataclass(frozen=True)
