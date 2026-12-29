@@ -72,8 +72,9 @@ def test_paper_and_backtester_agree_on_option_entry_and_exit(monkeypatch):
         quotes[symbol] = price
         await strategy.on_tick(Tick(symbol, price, clock[0], traded_epoch=int(clock[0].timestamp())))
 
-    opens_and_closes = [(101, 101), (102, 103), (103, 132), (133, 99), (98, 66),
-                        (65, 105), (106, 99), (98, 50), (49, 110), (111, 111)]
+    opens_and_closes = [(101, 101), (102, 103), (103, 103), (133, 99), (98, 96),
+                        (96, 105), (106, 99), (98, 96), (96, 110), (111, 111), (111, 111)]
+    profit_ticks = {1: 130, 4: 70, 7: 70, 9: 135}
 
     async def run_paper():
         await strategy.on_start()
@@ -84,31 +85,34 @@ def test_paper_and_backtester_agree_on_option_entry_and_exit(monkeypatch):
         for i, (opened, closed) in enumerate(opens_and_closes):
             await tick(put.symbol, 101, 5*i)
             await tick(call.symbol, opened, 5*i)
-            if i == 1:
-                await tick(call.symbol, 207, 5*i+1)
-                assert len(fills) == 1
+            if i in profit_ticks:
+                assert ctx.positions
+                await tick(call.symbol, profit_ticks[i], 5*i+1)
+                assert not ctx.positions
             await tick(call.symbol, closed, 5*i+4)
         assert not ctx.positions
         assert strategy.halted
     asyncio.run(run_paper())
 
-    calls = [Candle(start + timedelta(seconds=5*i), opened, 207 if i == 1 else max(opened, closed),
-                    min(opened, closed), closed) for i, (opened, closed) in enumerate(opens_and_closes)]
+    calls = [Candle(start + timedelta(seconds=5*i), opened, max(opened, closed, profit_ticks.get(i, opened)),
+                    min(opened, closed, profit_ticks.get(i, opened)), closed)
+             for i, (opened, closed) in enumerate(opens_and_closes)]
     puts = [Candle(bar.start, 101, 101, 101, 101) for bar in calls]
     trades, _, _ = _replay_pair_day(
         DEPLOYMENT, day, 500_000, 100, 1, {"CE": (call, previous, calls), "PE": (put, previous, puts)},
     )
     assert [(t.direction, t.exit_reason) for t in trades] == [
-        ("LONG", TARGET_EXIT), ("SHORT", TARGET_EXIT), ("LONG", EMA_EXIT), ("SHORT", GOAL_EXIT),
+        ("LONG", TARGET_EXIT), ("SHORT", TARGET_EXIT), ("LONG", EMA_EXIT), ("SHORT", TARGET_EXIT), ("LONG", GOAL_EXIT),
     ]
     assert trades[2].exit_at == trades[3].entry_at
     assert {trade.option.symbol for trade in trades} == {call.symbol}
     expected = []
     for trade in trades:
         opening, closing = (Side.BUY, Side.SELL) if trade.long else (Side.SELL, Side.BUY)
+        exit_at = trade.exit_at - timedelta(seconds=4) if trade.exit_reason in (TARGET_EXIT, GOAL_EXIT) else trade.exit_at
         expected.extend([
             (opening, trade.option.symbol, trade.quantity, trade.entry_price, trade.entry_at, trade.entry_reason),
-            (closing, trade.option.symbol, trade.quantity, trade.exit_price, trade.exit_at, trade.exit_reason),
+            (closing, trade.option.symbol, trade.quantity, trade.exit_price, exit_at, trade.exit_reason),
         ])
     assert fills == expected
 

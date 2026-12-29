@@ -21,7 +21,7 @@ from tests.test_strategies import AUTH, deploy, start_strategy  # noqa: F401 (fi
 DEPLOYMENT = next(dep for dep in DEPLOYMENTS if dep.key == "nifty-ema200-tp28")
 
 
-def test_paper_exits_only_after_the_five_second_close():
+def test_paper_halts_on_short_profit_tick_before_the_candle_closes():
     start = datetime(2026, 12, 29, 9, 16, tzinfo=IST)
     ctx = SimpleNamespace(
         symbol=NIFTY_SPOT, position=-1, order_pending=False, strategy_state={},
@@ -35,23 +35,18 @@ def test_paper_exits_only_after_the_five_second_close():
     strategy._entry_pending = strategy._exit_pending = strategy._last_exit_at = None
 
     async def run():
-        await strategy.on_tick(Tick(NIFTY_SPOT, 95, start))
-        await strategy.on_tick(Tick(NIFTY_SPOT, 198, start + timedelta(seconds=4)))
-        await strategy.on_clock(start + timedelta(seconds=5))
+        await strategy.on_tick(Tick(NIFTY_SPOT, 198, start))
         ctx.exit.assert_not_awaited()
-        await strategy.on_tick(Tick(NIFTY_SPOT, 101, start + timedelta(seconds=5)))
-        await strategy.on_clock(start + timedelta(seconds=9))
-        ctx.exit.assert_not_awaited()
-        await strategy.on_clock(start + timedelta(seconds=10))
-        ctx.exit.assert_not_awaited()
-        await strategy.on_tick(Tick(NIFTY_SPOT, 99, start + timedelta(seconds=10)))
+        await strategy.on_tick(Tick(NIFTY_SPOT, 101, start + timedelta(seconds=1)))
         ctx.exit.assert_awaited_once_with(reason=GOAL_EXIT)
+        await strategy.on_tick(Tick(NIFTY_SPOT, 198, start + timedelta(seconds=4)))
+        ctx.exit.assert_awaited_once()
         ctx.save_strategy_state.assert_awaited_once()
 
     asyncio.run(run())
 
 
-def test_tester_uses_five_second_closes_and_next_opens(monkeypatch, tmp_path):
+def test_tester_uses_wicks_for_profit_and_five_second_closes_for_ema(monkeypatch, tmp_path):
     monkeypatch.setenv("AUTOTRADE_NIFTY_FYERS_SPOT_ARCHIVE", str(tmp_path))
     monkeypatch.setenv("AUTOTRADE_NIFTY_SPOT_ARCHIVE", str(tmp_path))
     day = datetime.now(IST).date() - timedelta(days=2)
@@ -80,9 +75,9 @@ def test_tester_uses_five_second_closes_and_next_opens(monkeypatch, tmp_path):
     assert run.candles == 10
     trade, short, second, last = run.trades
     assert trade.long and not short.long and second.long and not last.long
-    assert (trade.entry_price, trade.exit_price, trade.exit_reason) == (103, 133, TARGET_EXIT)
+    assert (trade.entry_price, trade.exit_price, trade.exit_reason) == (103, 131, TARGET_EXIT)
     assert trade.entry_at == start + timedelta(seconds=5)
-    assert trade.exit_at == start + timedelta(seconds=15)
+    assert trade.exit_at == start + timedelta(seconds=10)
     assert short.entry_at == start + timedelta(seconds=30)
     assert (short.entry_price, short.exit_price, short.exit_reason) == (99, 106, SHORT_EMA_EXIT)
     assert short.exit_at == second.entry_at
@@ -216,8 +211,7 @@ def test_automatic_options_replay_buys_selected_contract_after_close(deploy, mon
                 writer = csv.writer(file)
                 writer.writerow(("timestamp", "open", "high", "low", "close", "volume"))
                 for i, price in enumerate(closes):
-                    high = 220 if i == 1 and at == start else price
-                    writer.writerow((int(at.timestamp()) + i * 5, price, high, price, price, 100))
+                    writer.writerow((int(at.timestamp()) + i * 5, price, price, price, price, 100))
     client = deploy(DEPLOYMENT)
     response = client.get(
         f"/api/strategies/catalog/{DEPLOYMENT.key}/performance",
@@ -232,7 +226,8 @@ def test_automatic_options_replay_buys_selected_contract_after_close(deploy, mon
     assert trade["direction"] == "LONG" and trade["quantity"] == 130
     assert trade["option"]["symbol"] == call
     assert datetime.fromisoformat(trade["entry_at"]) == start + timedelta(seconds=5)
-    assert datetime.fromisoformat(trade["exit_at"]) == start + timedelta(seconds=15)
+    assert datetime.fromisoformat(trade["exit_at"]) == start + timedelta(seconds=10)
+    assert trade["exit_price"] == 205
     assert trade["exit_reason"] == GOAL_EXIT
 
     write_spot(25150)
@@ -323,6 +318,6 @@ def test_spot_paper_runner_reverses_then_covers_a_profitable_short(deploy, monke
         run(client, send, price, second)
 
     assert [(order.side, order.filled_price) for order in broker.orders.values()] == [
-        (Side.BUY, 202), (Side.SELL, 198), (Side.SELL, 198), (Side.BUY, 92),
+        (Side.BUY, 202), (Side.SELL, 198), (Side.SELL, 198), (Side.BUY, 93),
     ]
     assert runner.running[instance["id"]].position == 0

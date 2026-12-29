@@ -8,7 +8,8 @@ from datetime import date, datetime, timedelta
 from app.brokers.base import Broker, Candle, OptionContract, OrderError
 from app.strategies.backtest import IST, BacktestError, Run, SimTrade, Simulation
 from app.strategies.builtin.nifty_ema200_tp28 import (
-    BAR_LENGTH, DAILY_GOAL, EMA_PERIOD, ENTRY_REASONS, SESSION_EXIT, TRADE_START, _load_seconds, _new_session,
+    BAR_LENGTH, DAILY_GOAL, EMA_PERIOD, ENTRY_REASONS, GOAL_EXIT, PROFIT_EXIT_ASSUMPTION, SESSION_EXIT, TRADE_START,
+    _load_seconds, _new_session,
 )
 from app.strategies.deployment import Deployment
 from app.strategies.nifty_option_replay import archive_options, broker_schedule
@@ -96,6 +97,7 @@ def _replay_pairs(
             "Each contract uses its own five-second EMA 200. Go long after a cross above or short after a cross below, filled at the following open.",
             "Hold one position at a time. Reverse the held contract on its opposite crossover. If both legs signal while flat, choose CE.",
             "The +100-point running-profit exit is shared across both legs. TP 28 and daily P&L use premium points per unit.",
+            PROFIT_EXIT_ASSUMPTION,
             "Prices use recorded candles. Closing the position when observations end uses the last observed close; fees and slippage are excluded.",
             f"Replayed {days} paired sessions. Skipped {selected_days - days} without usable premium history or warmup "
             f"and {unlisted} broker sessions without both strikes.",
@@ -115,14 +117,14 @@ def _replay_pair_day(
                          fixed_quantity=lots * contract.lot, enforce_order_cap=False)
         for kind, (contract, _, _) in legs.items()
     }
-    closes: dict[datetime, list[tuple[str, Candle]]] = defaultdict(list)
+    closes: dict[datetime, dict[str, Candle]] = defaultdict(dict)
     opens: dict[datetime, dict[str, Candle]] = defaultdict(dict)
     last_open = {}
     times = []
     for kind, (_, _, bars) in legs.items():
         last_open[kind] = bars[-1].start
         for bar in bars:
-            closes[bar.start + BAR_LENGTH].append((kind, bar))
+            closes[bar.start + BAR_LENGTH][kind] = bar
             opens[bar.start][kind] = bar
             if bar.start >= arm:
                 times.append(bar.start)
@@ -137,9 +139,17 @@ def _replay_pair_day(
     realized = 0.0
     halted = False
     for at in sorted(closes.keys() | opens.keys()):
+        completed = closes.get(at, {})
+        if active in completed and exit_reason is None:
+            if profit := charts[active].replay_profit_exit(completed[active]):
+                reason, price, filled_at = profit
+                sims[active].mark(price, filled_at)
+                realized = exit_trade(active, price, filled_at, reason)
+                halted = reason == GOAL_EXIT or realized >= DAILY_GOAL
+                active = None
         candidates: dict[str, int] = {}
         flat_at_close = active is None
-        for kind, bar in closes.get(at, ()):
+        for kind, bar in completed.items():
             chart = charts[kind]
             crossed = chart.observe_close(bar.close)
             if at <= arm:

@@ -11,8 +11,8 @@ from app.core.db import utcnow
 from app.orders.schemas import Order, Product, Side
 from app.strategies.base import BarBuilder, Tick
 from app.strategies.builtin.nifty_ema200_tp28 import (
-    BAR_LENGTH, DAILY_GOAL, ENTRY_REASONS, SESSION_END, SESSION_EXIT, TRADE_START, WARMUP_DAYS,
-    EntrySignal, NiftyEma200Tp28, Session, _candles_by_day, _new_session, _regular,
+    BAR_LENGTH, DAILY_GOAL, ENTRY_REASONS, GOAL_EXIT, SESSION_END, SESSION_EXIT, TRADE_START, WARMUP_DAYS,
+    EntrySignal, NiftyEma200Tp28, Session, _candles_by_day, _new_session, _regular, profit_exit,
 )
 from app.strategies.nifty_option_replay import unique_candles
 from app.strategies.nifty_spot_seconds import archived_instrument_sessions, fyers_history_symbol
@@ -84,10 +84,10 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
                 "Go short when the option's own five-second close crosses below EMA 200.",
                 "Hold one position at a time in whole lots. If both legs signal while flat, choose CE.",
             ]},
-            {"kind": "exit", "title": "Close-confirmed premium exits", "conditions": [
-                "Exit on a five-second close on the other side of EMA 200, at +28 premium points, or at the session close.",
+            {"kind": "exit", "title": "Premium target and EMA exits", "conditions": [
+                "Take profit intrabar at +28 premium points. Exit on a five-second close on the other side of EMA 200 or at the session close.",
                 "On an opposite crossover, close the held contract before entering in the other direction.",
-                "Flatten and stop for the day when realized plus open profit reaches +100 points at a five-second close.",
+                "Flatten and stop for the day as soon as realized plus open profit reaches +100 points.",
             ]},
         ]
 
@@ -110,6 +110,9 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
     def on_session_order_fill(self, order: Order) -> None:
         if order.created_at.astimezone(IST).date() != self.day or not order.filled_quantity:
             return
+        signed = order.filled_quantity if order.side == Side.BUY else -order.filled_quantity
+        if order.id not in self.fills and self.ctx.positions.get(order.symbol) == signed:
+            self.last_exit_at = None
         self.fills[order.id] = order.symbol, order.side, order.filled_quantity, order.filled_price
 
     async def _warm_chart(self, contract: OptionContract, now: datetime) -> PremiumChart:
@@ -241,8 +244,15 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
                 or int(at.timestamp()) // 5 != int(now.timestamp()) // 5
                 or (chart and chart.last_tick is not None and at < chart.last_tick)):
             return
-        if self.exit_reason and tick.symbol in self.ctx.positions:
-            await self._close(now)
+        if quantity := self.ctx.positions.get(tick.symbol):
+            if self.exit_reason is None and not self.ctx.order_pending:
+                basis = _basis(self.fills)
+                if basis and basis.symbol == tick.symbol and basis.quantity == quantity:
+                    self.exit_reason = profit_exit(quantity, basis.entry, basis.realized, tick.price)
+                    if self.exit_reason == GOAL_EXIT:
+                        await self._halt()
+            if self.exit_reason:
+                await self._close(now)
         if chart is None or at < chart.capture_from:
             return
         chart.last_tick = at

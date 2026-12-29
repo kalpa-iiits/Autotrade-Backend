@@ -24,12 +24,29 @@ EMA_PERIOD = 200
 TAKE_PROFIT = 28
 DAILY_GOAL = 100
 ENTRY_REASONS = {1: "Five-second close crossed above EMA 200", -1: "Five-second close crossed below EMA 200"}
-GOAL_EXIT = "Daily running profit reached +100 points at the five-second close"
-TARGET_EXIT = "Position reached +28 points at the five-second close"
+GOAL_EXIT = "Daily running profit reached +100 points intrabar"
+TARGET_EXIT = "Position reached +28 points intrabar"
 EMA_EXIT = "Five-second close below EMA 200"
 SHORT_EMA_EXIT = "Five-second close above EMA 200"
 SESSION_EXIT = "Regular session close"
 HALT_DAY = "ema200_tp28_halt_day"
+PROFIT_EXIT_ASSUMPTION = (
+    "Intrabar profit exits use the five-second high for longs and low for shorts. "
+    "Fills use the first applicable target level, or the recorded open if it gaps past a target. "
+    "Touches after the open are timestamped at the candle close because the exact tick time is unavailable."
+)
+
+
+def profit_exit(position: int, entry: float | None, realized: float, price: float) -> str | None:
+    if not position or entry is None:
+        return None
+    direction = 1 if position > 0 else -1
+    move = round(direction * (price - entry), 8)
+    if round(realized + move, 8) >= DAILY_GOAL:
+        return GOAL_EXIT
+    if move >= TAKE_PROFIT:
+        return TARGET_EXIT
+    return None
 
 
 @dataclass
@@ -62,19 +79,28 @@ class Session:
             raise ValueError("Expected one NIFTY paper position at a time")
 
     def decision(self, close: float, crossover: int, *, final_bar: bool) -> tuple[str | None, int]:
-        move = round(self.position * (close - self.entry), 8) if self.entry is not None else 0.0
-        if self.halted or self.realized + move >= DAILY_GOAL:
+        if self.halted or (not self.position and self.realized >= DAILY_GOAL):
             self.halted = True
             return (GOAL_EXIT if self.position else None), 0
         if final_bar:
             return (SESSION_EXIT if self.position else None), 0
         if self.position:
-            if move >= TAKE_PROFIT:
-                return TARGET_EXIT, 0
             if self.position * (close - self.ema) < 0:
                 return (EMA_EXIT if self.position > 0 else SHORT_EMA_EXIT), crossover
             return None, 0
         return None, crossover
+
+    def replay_profit_exit(self, candle: Candle) -> tuple[str, float, datetime] | None:
+        if not self.position or self.entry is None:
+            return None
+        if reason := profit_exit(self.position, self.entry, self.realized, candle.open):
+            return reason, candle.open, candle.start
+        remaining = round(DAILY_GOAL - self.realized, 8)
+        target = round(self.entry + self.position * min(TAKE_PROFIT, remaining), 8)
+        favorable = candle.high if self.position > 0 else candle.low
+        if self.position * (favorable - target) >= 0:
+            return (GOAL_EXIT if remaining <= TAKE_PROFIT else TARGET_EXIT), target, candle.start + BAR_LENGTH
+        return None
 
 
 @dataclass(frozen=True)
@@ -126,7 +152,7 @@ class NiftyEma200Tp28(Strategy):
     )
     backtest_without_broker = True
     backtest_fixed_size_only = True
-    backtest_note = "Signals use five-second closes. The backtest fills at recorded opens and paper execution uses the available quote."
+    backtest_note = "EMA signals use five-second closes. Profit exits use intrabar price touches."
 
     @classmethod
     def check_symbol(cls, symbol: str) -> None:
@@ -152,12 +178,12 @@ class NiftyEma200Tp28(Strategy):
              "conditions": ["Starting at 09:16 IST, a completed five-second candle closes above EMA 200 after closing at or below it."]},
             {"kind": "entry_short", "title": "Cross below EMA 200",
              "conditions": ["Starting at 09:16 IST, a completed five-second candle closes below EMA 200 after closing at or above it."]},
-            {"kind": "exit", "title": "Close-confirmed exit",
-             "conditions": ["At a five-second close, take profit at +28 points or close when price moves to the other side of EMA 200.",
+            {"kind": "exit", "title": "Profit and EMA exits",
+             "conditions": ["Take profit intrabar at +28 points. Close on an EMA signal only after a five-second close.",
                             "On an opposite crossover, close the current position first, then enter in the new direction.",
                             "After a take-profit, wait for a fresh crossover. Flatten at the final session close."]},
             {"kind": "risk", "title": "Daily limits",
-             "conditions": ["Stop for the session and flatten when a five-second close puts realized plus open P&L at +100 points.",
+             "conditions": ["Stop for the session and flatten as soon as realized plus open P&L reaches +100 points.",
                             "Use the previous regular session's five-second candles to warm up EMA 200."]},
         ]
 
@@ -207,6 +233,8 @@ class NiftyEma200Tp28(Strategy):
             return
         self._seen_fills.add(order.id)
         if not self._carry:
+            if not session.position:
+                self._last_exit_at = None
             session.fill(1 if order.side == Side.BUY else -1, float(order.filled_price))
             if not session.position:
                 self._exit_pending = None
@@ -227,8 +255,13 @@ class NiftyEma200Tp28(Strategy):
             if self.ctx.position and self._exit_pending:
                 await self._submit_exit(tick.at)
             return
-        if self._exit_pending and self.ctx.position:
-            await self._submit_exit(tick.at)
+        if self.ctx.position:
+            if self._exit_pending is None and tick.at.astimezone(IST).time() >= TRADE_START:
+                self._exit_pending = profit_exit(session.position, session.entry, session.realized, tick.price)
+                if self._exit_pending == GOAL_EXIT:
+                    await self._halt()
+            if self._exit_pending:
+                await self._submit_exit(tick.at)
         if self.ctx.position or self.ctx.order_pending or session.position:
             return
         self._exit_pending = None
@@ -376,6 +409,12 @@ def _replay(
                 sim.request_at(entry.side * fixed_quantity, candle.open, candle.start, ENTRY_REASONS[entry.side])
                 if sim.position:
                     session.fill(entry.side, candle.open)
+            if profit := session.replay_profit_exit(candle):
+                profit_reason, price, at = profit
+                sim.mark(price, at)
+                sim.request_at(-sim.position, price, at, profit_reason)
+                session.fill(-session.position, price)
+                session.halted = profit_reason == GOAL_EXIT or session.realized >= DAILY_GOAL
             closed_at = candle.start + BAR_LENGTH
             sim.mark(candle.close, closed_at)
             crossover = session.observe_close(candle.close)
@@ -398,9 +437,10 @@ def _replay(
             f"sessions from {ready[0]} to {ready[-1]}. Dates without candles are skipped.",
             *((f"Skipped {len(requested) - len(ready)} sessions with insufficient previous-session warmup.",)
               if len(ready) < len(requested) else ()),
-            "EMA and both profit thresholds are evaluated after a completed five-second candle.",
+            "EMA entries, EMA exits and reversals are evaluated after a completed five-second candle.",
+            PROFIT_EXIT_ASSUMPTION,
             "Candles before 09:16 IST update EMA 200. Only crossovers confirmed at or after 09:16 can open a trade.",
-            "Entries use the following five-second open when available. Exits use the next observed open or the last close of the session.",
+            "Entries use the following five-second open when available. EMA exits use the next observed open or the last close of the session.",
             f"{fixed_quantity} units per trade. The +28 trade target and +100 daily goal use the instrument’s price points per unit.",
             "Historical fills omit spreads, slippage and costs.",
         ),
