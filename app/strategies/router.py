@@ -35,7 +35,9 @@ from app.strategies.builtin.nifty_green_candle_option_arm import EXECUTION_BROKE
 from app.strategies.builtin.nifty_opening_ema_auto import (
     BREAKOUT_ENTRY_CUTOFF, BREAKOUT_FROM, BREAKOUT_STOP_POINTS, BREAKOUT_WINDOW,
 )
-from app.strategies.deployment import EDITABLE_PARAMETERS, DailyProfitPoints, DailyTradeCap, Deployment, EmaLength, TakeProfitPoints
+from app.strategies.deployment import (
+    EDITABLE_PARAMETERS, DailyProfitPoints, DailyTradeCap, Deployment, EmaLength, ReferencePrice, TakeProfitPoints,
+)
 from app.strategies.instruments import option_side, search_future_instruments, search_instruments, search_option_instruments
 from app.strategies.nifty_option_replay import archived_option_expiries
 from app.strategies.models import StrategyInstance, StrategySignal
@@ -80,6 +82,7 @@ class InstanceSettings(Sizing):
     ema_length: EmaLength | None = None
     daily_profit_points: DailyProfitPoints | None = None
     daily_trade_cap: DailyTradeCap | None = None
+    reference_price: ReferencePrice | None = None
 
     def parameter_overrides(self) -> dict:
         return self.model_dump(include=set(EDITABLE_PARAMETERS), exclude_none=True)
@@ -437,6 +440,7 @@ def _catalog_dict(dep: Deployment) -> dict:
         "backtest_option_pair": hasattr(strategy, "replay_backtest_option_pair"),
         "backtest_weekly_options": hasattr(strategy, "replay_backtest_weekly_options"),
         "backtest_spot_five_second": hasattr(strategy, "replay_backtest_spot"),
+        "backtest_native_five_second": strategy.backtest_native_five_second,
         "backtest_default_market": getattr(strategy, "backtest_default_market", "spot"),
         "backtest_option_note": getattr(strategy, "backtest_option_note", None),
         "backtest_commission_per_unit": strategy.backtest_commission_per_unit,
@@ -490,11 +494,15 @@ def _backtest_deployment(runner: StrategyRunner, key: str) -> Deployment:
 
 
 def _with_parameters(dep: Deployment, overrides: dict, saved: dict | None = None) -> Deployment:
+    editable = dep.editable_parameters
+    values = (saved or {}) | overrides
+    if "reference_price" in editable and values.get("reference_price", editable["reference_price"]) is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Set a reference price for the selected instrument")
     if not overrides:
         return dep
-    if overrides.keys() - dep.editable_parameters.keys():
+    if overrides.keys() - editable.keys():
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This strategy does not support the requested parameter changes")
-    return replace(dep, params=dep.params_with_overrides((saved or {}) | overrides))
+    return replace(dep, params=dep.params_with_overrides(values))
 
 
 async def _backtest(request: Request, user: User, key: str, account_id: int, symbol: str, timeframe: str,
@@ -502,14 +510,16 @@ async def _backtest(request: Request, user: User, key: str, account_id: int, sym
                     size_mode: str | None = None, quantity: int | None = None,
                     option_expiry: date | None = None, option_lots: int | None = None,
                     take_profit_points: float | None = None, ema_length: int | None = None,
-                    daily_profit_points: float | None = None, daily_trade_cap: int | None = None) -> Run:
+                    daily_profit_points: float | None = None, daily_trade_cap: int | None = None,
+                    reference_price: float | None = None) -> Run:
     runner = _runner(request)
     dep = _backtest_deployment(runner, key)
     account = await store.get_account(account_id)
     if not owns(user, account):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")
     settings = {"take_profit_points": take_profit_points, "ema_length": ema_length,
-                "daily_profit_points": daily_profit_points, "daily_trade_cap": daily_trade_cap}
+                "daily_profit_points": daily_profit_points, "daily_trade_cap": daily_trade_cap,
+                "reference_price": reference_price}
     dep = _with_parameters(dep, {key: value for key, value in settings.items() if value is not None})
     try:
         dep.check_timeframe(timeframe)
@@ -531,7 +541,7 @@ async def _backtest(request: Request, user: User, key: str, account_id: int, sym
     async with broker_errors():
         try:
             start, end = Backtester.check_range(start, end)
-            if dep.strategy.backtest_without_broker:
+            if dep.strategy.backtest_without_broker or (dep.strategy.backtest_native_five_second and timeframe == "5s"):
                 try:
                     broker = runner.accounts.five_second_history_broker(account_id)
                 except OrderError:
@@ -662,6 +672,7 @@ async def performance(request: Request, key: str, account_id: int, symbol: str =
                       ema_length: Annotated[EmaLength | None, Query()] = None,
                       daily_profit_points: Annotated[DailyProfitPoints | None, Query()] = None,
                       daily_trade_cap: Annotated[DailyTradeCap | None, Query()] = None,
+                      reference_price: Annotated[ReferencePrice | None, Query()] = None,
                       user: User = Depends(require_user)):
     """Strategy tester: backtest on one timeframe over a date range (default: the last year) of
     the account's broker history. Entries use a fixed `quantity` or `size_pct` of equity
@@ -669,7 +680,7 @@ async def performance(request: Request, key: str, account_id: int, symbol: str =
     its run-up and drawdown, and buy & hold for comparison. Cached for the IST day."""
     run = await _backtest(request, user, key, account_id, symbol, timeframe, start, end, capital, size_pct,
                           size_mode, quantity, option_expiry, option_lots, take_profit_points, ema_length,
-                          daily_profit_points, daily_trade_cap)
+                          daily_profit_points, daily_trade_cap, reference_price=reference_price)
     return run.report(gross_only=run.show_gross)
 
 
@@ -686,6 +697,7 @@ async def performance_matrix(request: Request, key: str, account_id: int, symbol
                              ema_length: Annotated[EmaLength | None, Query()] = None,
                              daily_profit_points: Annotated[DailyProfitPoints | None, Query()] = None,
                              daily_trade_cap: Annotated[DailyTradeCap | None, Query()] = None,
+                             reference_price: Annotated[ReferencePrice | None, Query()] = None,
                              user: User = Depends(require_user)):
     """The same range on every timeframe the strategy supports: summaries only."""
     dep = _backtest_deployment(_runner(request), key)
@@ -695,7 +707,7 @@ async def performance_matrix(request: Request, key: str, account_id: int, symbol
         try:
             run = await _backtest(request, user, key, account_id, symbol, tf, start, end, capital, size_pct,
                                   size_mode, quantity, option_expiry, option_lots, take_profit_points, ema_length,
-                                  daily_profit_points, daily_trade_cap)
+                                  daily_profit_points, daily_trade_cap, reference_price=reference_price)
         except HTTPException as exc:
             if not isinstance(exc.__cause__, BacktestCoverageError):
                 raise

@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from threading import current_thread
 from time import monotonic_ns
@@ -17,7 +18,7 @@ from app.orders.models import OrderRecord
 from app.orders.schemas import OrderStatus, Product, Side
 from app.strategies import runner as strategy_runner
 from app.strategies.base import Tick
-from app.strategies.deployments import NIFTY_GREEN_OPTION_ARM
+from app.strategies.deployments import DEPLOYMENTS, NIFTY_GREEN_OPTION_ARM
 from app.strategies.builtin.nifty_opening_ema_auto import NiftyAutoOpeningEmaLegTP50
 from tests.conftest import AUTH, run, runtime
 from tests.test_arrow_broker import CREDENTIALS, FakeArrow
@@ -321,6 +322,49 @@ def test_strategy_queues_arrow_inline_from_the_order_action(deploy, monkeypatch)
     assert str(order["order_type"]) == "LMT"
     assert str(order["transaction_type"]) == "B"
     assert order["price"] == 803.05
+
+
+@pytest.mark.parametrize("exit_price", [99, 181], ids=["stop-loss", "take-profit"])
+def test_reference_line_breakout_queues_arrow_entry_and_exit_inline(deploy, monkeypatch, exit_price):
+    configured = next(d for d in DEPLOYMENTS if d.key == "reference-line-breakout")
+    deployment = replace(configured, symbol=CALL, quantity=65, params={"reference_price": 100})
+    client = deploy(deployment)
+    account_id, sdk, _ = connect_arrow(client, monkeypatch)
+    run(client, ensure_instance, deployment, account_id)
+    rows = client.get("/api/strategies", headers=AUTH).json()["strategies"]
+    instance_id = next(row["id"] for row in rows if row["account_id"] == account_id)
+    response = client.post(f"/api/strategies/{instance_id}/start", headers=AUTH)
+    assert response.status_code == 200, response.text
+
+    runner = client.app.state.strategy_runner
+    service = runner.service(account_id)
+    queued = []
+    queue = service._queue_arrow_placement
+
+    async def observe_queue(broker, request, **kwargs):
+        queued.append(request.side)
+        return await queue(broker, request, **kwargs)
+
+    monkeypatch.setattr(service, "_queue_arrow_placement", observe_queue)
+
+    async def scenario():
+        start = datetime(2030, 1, 2, 10, tzinfo=IST)
+        for second, price in enumerate((99, 101)):
+            await runner.on_tick(account_id, CALL, price, at=start + timedelta(seconds=second))
+            await runner.drain()
+
+        assert queued == [Side.BUY]
+        entry, = sdk.orders
+        entry.update(orderStatus="COMPLETE", cumulativeFillQty="65", averagePrice="101")
+        await service.resync()
+        assert runner.running[instance_id].position == 65
+
+        await runner.on_tick(account_id, CALL, exit_price, at=start + timedelta(seconds=2))
+        await runner.drain()
+        assert queued == [Side.BUY, Side.SELL]
+        assert [call["quantity"] for call in sdk.calls] == [65, 65]
+
+    run(client, scenario)
 
 
 def test_green_candle_arm_dispatches_arrow_entry_and_exit_before_database_write(deploy, monkeypatch):

@@ -12,8 +12,7 @@ from app.orders.schemas import Order, Side
 from app.strategies.backtest import IST, BacktestCoverageError, BacktestError, Run, Simulation, _aggregate
 from app.strategies.base import MARKET_OPEN, TIMEFRAMES, Bar, Strategy, Tick
 from app.strategies.deployment import DailyProfitPoints, DailyTradeCap, Deployment, EmaLength, TakeProfitPoints
-from app.strategies.nifty_option_replay import unique_candles
-from app.strategies.nifty_spot_seconds import archived_instrument_sessions, fyers_history_symbol
+from app.strategies.nifty_spot_seconds import fyers_history_symbol, load_instrument_seconds
 from app.strategies.opening_option_pairs import NIFTY_SPOT
 
 BAR_LENGTH = timedelta(seconds=5)
@@ -475,26 +474,7 @@ async def _load_seconds(
     broker: Broker | None, symbol: str, start: date, end: date, now: datetime,
     *, lookback: timedelta = WARMUP_DAYS,
 ) -> tuple[dict[date, list[Candle]], dict[date, str]]:
-    history_symbol = fyers_history_symbol(symbol)
-    first = start - lookback
-    try:
-        sessions, sources = await asyncio.to_thread(archived_instrument_sessions, history_symbol, first, end)
-    except (OSError, ValueError, KeyError) as exc:
-        raise BacktestError(f"Could not read saved history for {symbol}: {exc}") from exc
-    recent = max(first, now.date() - timedelta(days=29))
-    if broker is not None and recent <= end:
-        try:
-            async with asyncio.timeout(15):
-                seconds = await broker.get_backtest_execution_history(history_symbol, recent, end)
-        except (OrderError, OSError, TimeoutError) as exc:
-            if not any(start <= day <= end for day in sessions):
-                raise BacktestError(f"Could not load five-second FYERS history for {symbol}: {exc}") from exc
-            seconds = []
-        for day, bars in _candles_by_day(unique_candles(seconds)).items():
-            saved_count = len(sessions.get(day, ()))
-            if len(bars) > saved_count or (len(bars) == saved_count and sources.get(day) == "saved Breeze"):
-                sessions[day], sources[day] = bars, "connected FYERS"
-    return sessions, sources
+    return await load_instrument_seconds(broker, symbol, start, end, now, lookback=lookback)
 
 
 def _replay(

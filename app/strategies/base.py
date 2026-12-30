@@ -144,6 +144,7 @@ class Strategy(ABC):
     backtest_unavailable: ClassVar[str | None] = None
     backtest_realized_drawdown: ClassVar[bool] = False
     backtest_uses_execution_candles: ClassVar[bool] = True
+    backtest_native_five_second: ClassVar[bool] = False
     backtest_commission_per_unit: ClassVar[float] = 0.0  # per side
     backtest_fixed_size_only: ClassVar[bool] = False
     backtest_show_gross: ClassVar[bool] = False

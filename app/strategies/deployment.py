@@ -11,7 +11,8 @@ TakeProfitPoints = Annotated[float, Field(ge=0.01, allow_inf_nan=False)]
 EmaLength = Annotated[int, Field(ge=2, le=4500)]
 DailyProfitPoints = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 DailyTradeCap = Annotated[int, Field(ge=0)]
-EDITABLE_PARAMETERS = ("take_profit_points", "ema_length", "daily_profit_points", "daily_trade_cap")
+ReferencePrice = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+EDITABLE_PARAMETERS = ("take_profit_points", "ema_length", "daily_profit_points", "daily_trade_cap", "reference_price")
 
 
 @dataclass(frozen=True)
@@ -74,7 +75,7 @@ class Deployment:
             )
 
     @property
-    def editable_parameters(self) -> dict[str, int | float]:
+    def editable_parameters(self) -> dict[str, int | float | None]:
         return self.params.model_dump(include=set(EDITABLE_PARAMETERS))
 
     def params_with_overrides(self, values: dict) -> BaseModel:

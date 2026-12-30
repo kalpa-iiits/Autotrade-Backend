@@ -146,6 +146,10 @@ class BacktestContext:
         return self._sim._open.entry_price if self._sim._open else None
 
     @property
+    def order_pending(self) -> bool:
+        return self._sim._pending_at is not None
+
+    @property
     def tick_size(self) -> float | None:
         """The instrument's minimum price step, or None if the broker doesn't say."""
         return self._sim.tick_size
@@ -377,9 +381,10 @@ class Simulation:
 
     async def run(
         self, candles: list[Candle], execution_candles: tuple[Candle, ...] = (),
-        *, warmup: tuple[Candle, ...] = (), end_reason: str = "end of backtest",
+        *, warmup: tuple[Candle, ...] = (), end_reason: str = "end of backtest", source_seconds: int = 60,
     ) -> None:
-        self.execution = BacktestExecution(candles, execution_candles)
+        minutes = _aggregate(candles, 60, source_seconds=source_seconds)
+        self.execution = BacktestExecution(minutes, execution_candles)
         dep = self.deployment
         strategy = dep.strategy(dep.params, BacktestContext(self), TIMEFRAMES[self.timeframe])
         try:
@@ -393,7 +398,8 @@ class Simulation:
             if candle_replay is not None:
                 prepare_candles = getattr(strategy, "backtest_candles", None)
                 bars = (prepare_candles(candles) if prepare_candles is not None
-                        else _aggregate(candles, TIMEFRAMES[self.timeframe], strategy.bar_offset_seconds))
+                        else _aggregate(candles, TIMEFRAMES[self.timeframe], strategy.bar_offset_seconds,
+                                        source_seconds=source_seconds))
                 for c, next_candle in pairwise(chain(bars, (None,))):
                     end = c.start + timedelta(seconds=TIMEFRAMES[self.timeframe])
                     if next_candle is not None:
@@ -405,7 +411,7 @@ class Simulation:
                 self._replay_window = None
             else:
                 for c in candles:
-                    for at, price in _ticks(c):
+                    for at, price in _ticks(c, source_seconds):
                         self._apply_pending_market(at)
                         self.mark(price, at)
                         await strategy.on_tick(Tick(self.symbol, price, at))
@@ -414,7 +420,7 @@ class Simulation:
             raise BacktestError(f"{dep.strategy.name} raised {type(e).__name__}: {e}") from e
         if self.position:
             last_candle = candles[-1]
-            close_at = last_candle.start + timedelta(seconds=59)
+            close_at = last_candle.start + timedelta(seconds=source_seconds - 1)
             if self.now < close_at:
                 self.mark(last_candle.close, close_at)
             at = max(self.now, self._last_execution_at or self.now)
@@ -571,6 +577,7 @@ class Run:
     ema_length: int | None = None
     daily_profit_points: float | None = None
     daily_trade_cap: int | None = None
+    reference_price: float | None = None
 
     def report(self, *, gross_only: bool = False) -> dict:
         capital = self.capital
@@ -586,6 +593,7 @@ class Run:
             **({"ema_length": self.ema_length} if self.ema_length is not None else {}),
             **({"daily_profit_points": self.daily_profit_points} if self.daily_profit_points is not None else {}),
             **({"daily_trade_cap": self.daily_trade_cap} if self.daily_trade_cap is not None else {}),
+            **({"reference_price": self.reference_price} if self.reference_price is not None else {}),
             "option_expiry": self.option_expiry.isoformat() if self.option_expiry else None,
             "option_lots": self.option_lots,
             "commission_per_unit": self.commission_per_unit,
@@ -773,11 +781,12 @@ class Backtester:
                           or getattr(dep.strategy, "replay_backtest_option_pair", None))
         weekly_replay = getattr(dep.strategy, "replay_backtest_weekly_options", None)
         spot_replay = getattr(dep.strategy, "replay_backtest_spot", None)
+        five_second = dep.strategy.backtest_native_five_second and timeframe == "5s"
         use_weekly = weekly_replay is not None and (option_lots is not None or option_expiry is not None)
         archived_replay = dep.strategy.backtest_without_broker and (
             use_weekly or (spot_replay is not None and option_expiry is None)
         )
-        if broker is None and not archived_replay:
+        if broker is None and not (archived_replay or five_second):
             raise BacktestError("A connected broker is required for this backtest.")
         lots = option_lots or 1
         if option_expiry is not None:
@@ -807,6 +816,8 @@ class Backtester:
                     result = await spot_replay(
                         broker, dep, symbol, timeframe, start, end, capital, size_pct, fixed_quantity,
                     )
+                elif five_second:
+                    result = await _run_five_second(broker, dep, symbol, start, end, capital, size_pct, fixed_quantity)
                 else:
                     history = await self._history(account_id, broker, symbol, today, start)
                     if option_expiry is not None and replay_options is not None:
@@ -874,6 +885,41 @@ def completed_minutes(candles: list[Candle], start: date, end: date) -> list[Can
     return [c for c in candles if start <= c.start.astimezone(IST).date() <= end and c.start < current_minute]
 
 
+async def _run_five_second(
+    broker: Broker | None, dep: Deployment, symbol: str, start: date, end: date,
+    capital: float, size_pct: float, fixed_quantity: int | None,
+) -> Run:
+    from app.strategies.nifty_spot_seconds import load_instrument_seconds
+
+    now = datetime.now(IST)
+    sessions, sources = await load_instrument_seconds(broker, symbol, start, end, now)
+    candles = [
+        candle for day in sorted(sessions) if start <= day <= end
+        for candle in sessions[day] if candle.start + timedelta(seconds=5) <= now
+    ]
+    if not candles:
+        raise BacktestCoverageError(
+            f"No five-second history for {symbol} in this range. Choose dates in the archive or connect FYERS."
+        )
+    sim = Simulation(dep, symbol, "5s", [], capital, size_pct, fixed_quantity=fixed_quantity)
+    await asyncio.to_thread(asyncio.run, sim.run(candles, tuple(candles), source_seconds=5))
+    closes = {c.start.astimezone(IST).date(): (c.start, c.close) for c in candles}
+    used_sources = ", ".join(sorted({sources[day] for day in closes}))
+    return Run(
+        dep.key, symbol, "5s", capital, size_pct, start, end, len(candles), candles[0].start,
+        candles[-1].start, sim.blocked, sim.trades, list(closes.values()), sim.fixed_quantity,
+        assumptions=(
+            f"Replayed five-second prices from {used_sources} across {len(closes)} recorded sessions. "
+            "Dates without candles are skipped.",
+            "Each candle's open, high, low and close approximate the sequence of prices within five seconds.",
+            "Market orders use the next usable five-second open when available, or the observed signal price.",
+            "Market fills omit spread and trading costs.",
+            *ASSUMPTIONS[1:],
+        ),
+        reference_price=dep.editable_parameters.get("reference_price"),
+    )
+
+
 def _run_sync(dep: Deployment, symbol: str, timeframe: str, history: History, start: date, end: date,
               capital: float, size_pct: float, fixed_quantity: int | None = DEPLOYMENT_SIZE,
               execution_candles: tuple[Candle, ...] = ()) -> Run:
@@ -896,4 +942,5 @@ def _run_sync(dep: Deployment, symbol: str, timeframe: str, history: History, st
                sim.fixed_quantity,
                assumptions, dep.strategy.backtest_realized_drawdown,
                commission_per_unit=dep.strategy.backtest_commission_per_unit,
-               show_gross=dep.strategy.backtest_show_gross)
+               show_gross=dep.strategy.backtest_show_gross,
+               reference_price=dep.editable_parameters.get("reference_price"))

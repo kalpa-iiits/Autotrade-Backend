@@ -1,12 +1,13 @@
 """Load recorded five-second sessions for an exact instrument."""
 
+import asyncio
 import csv
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from re import fullmatch
 
-from app.brokers.base import Candle
-from app.strategies.backtest import IST
+from app.brokers.base import Broker, Candle, OrderError
+from app.strategies.backtest import IST, BacktestError
 from app.strategies.base import MARKET_OPEN
 from app.strategies.builtin.nifty_premium_trailing_replay import WORKSPACE, _archive_directory, _spot_archive
 from app.strategies.nifty_option_replay import archived_exact_option, unique_candles
@@ -93,4 +94,38 @@ def archived_instrument_sessions(
             if len(candles) > len(sessions.get(day, ())):
                 sessions[day] = candles
                 sources[day] = "saved options"
+    return sessions, sources
+
+
+async def load_instrument_seconds(
+    broker: Broker | None, symbol: str, start: date, end: date, now: datetime,
+    *, lookback: timedelta = timedelta(0),
+) -> tuple[dict[date, list[Candle]], dict[date, str]]:
+    first = start - lookback
+    try:
+        history_symbol = fyers_history_symbol(symbol)
+        sessions, sources = await asyncio.to_thread(archived_instrument_sessions, history_symbol, first, end)
+    except (OSError, ValueError, KeyError) as exc:
+        raise BacktestError(f"Could not read saved history for {symbol}: {exc}") from exc
+    recent = max(first, now.date() - timedelta(days=29))
+    if broker is None or recent > end:
+        return sessions, sources
+
+    try:
+        async with asyncio.timeout(15):
+            seconds = await broker.get_backtest_execution_history(history_symbol, recent, end)
+    except (OrderError, OSError, TimeoutError) as exc:
+        if not any(start <= day <= end for day in sessions):
+            raise BacktestError(f"Could not load five-second FYERS history for {symbol}: {exc}") from exc
+        return sessions, sources
+
+    connected: dict[date, list[Candle]] = {}
+    for candle in unique_candles(seconds):
+        at = candle.start.astimezone(IST)
+        if recent <= at.date() <= end and MARKET_OPEN <= at.time() < time(15, 30):
+            connected.setdefault(at.date(), []).append(candle)
+    for day, bars in connected.items():
+        saved_count = len(sessions.get(day, ()))
+        if len(bars) > saved_count or (len(bars) == saved_count and sources.get(day) == "saved Breeze"):
+            sessions[day], sources[day] = bars, "connected FYERS"
     return sessions, sources

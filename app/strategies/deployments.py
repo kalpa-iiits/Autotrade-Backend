@@ -46,6 +46,7 @@ from app.strategies.builtin.nifty_second_candle_itm_options import (
 from app.strategies.builtin.nifty_trailing_reversal_itm_option_seller import (
     NiftyTrailingReversalOptimizedITMOptionSeller,
 )
+from app.strategies.builtin.reference_line_breakout import ReferenceLineBreakout
 from app.strategies.deployment import Deployment
 
 NIFTY_SECOND_CANDLE_BREAKOUT = Deployment(
@@ -202,5 +203,13 @@ DEPLOYMENTS: list[Deployment] = [
         max_order_qty=1_800,
         max_position=1_800,
         max_orders_per_day=100_000,
+    ),
+    Deployment(
+        key="reference-line-breakout",
+        label="Reference Line Breakout",
+        strategy=ReferenceLineBreakout,
+        quantity=1,
+        max_order_qty=1_800,
+        max_position=1_800,
     ),
 ]
