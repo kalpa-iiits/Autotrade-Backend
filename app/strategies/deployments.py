@@ -46,7 +46,10 @@ from app.strategies.builtin.nifty_second_candle_itm_options import (
 from app.strategies.builtin.nifty_trailing_reversal_itm_option_seller import (
     NiftyTrailingReversalOptimizedITMOptionSeller,
 )
-from app.strategies.builtin.reference_line_breakout import ReferenceLineBreakout
+from app.strategies.builtin.nifty_reference_breakout_launcher import (
+    NIFTY_REFERENCE_BREAKOUT_LAUNCHER_KEY, NiftyReferenceBreakoutLauncher,
+)
+from app.strategies.builtin.reference_line_breakout import REFERENCE_LINE_BREAKOUT_KEY, ReferenceLineBreakout
 from app.strategies.deployment import Deployment
 
 NIFTY_SECOND_CANDLE_BREAKOUT = Deployment(
@@ -205,12 +208,21 @@ DEPLOYMENTS: list[Deployment] = [
         max_orders_per_day=100_000,
     ),
     Deployment(
-        key="reference-line-breakout",
+        key=REFERENCE_LINE_BREAKOUT_KEY,
         label="Reference Line Breakout",
         strategy=ReferenceLineBreakout,
         quantity=1,
         max_order_qty=1_800,
         max_position=1_800,
         max_orders_per_day=100,
+    ),
+    Deployment(
+        key=NIFTY_REFERENCE_BREAKOUT_LAUNCHER_KEY,
+        label="NIFTY Reference Breakout Launcher",
+        strategy=NiftyReferenceBreakoutLauncher,
+        symbol=NIFTY_SPOT,
+        quantity=1,
+        max_order_qty=1_800,
+        max_position=1_800,
     ),
 ]

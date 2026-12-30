@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import case, func, literal, or_, select, update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.brokers import OrderError
 from app.brokers.base import Depth, OptionContract, OptionGreeks
@@ -54,6 +54,8 @@ from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Produc
 from app.strategies.backtest import Backtester
 from app.strategies.base import ENTRY_LEDGER_PAUSED, TIMEFRAMES, OptionEntryLimits, Strategy, Tick
 from app.strategies.broker_exit_reconciliation import EXIT_RECONCILIATION_SOURCE, attribute_broker_exits
+from app.strategies.builtin.nifty_reference_breakout_launcher import NIFTY_REFERENCE_BREAKOUT_LAUNCHER_KEY
+from app.strategies.builtin.reference_line_breakout import REFERENCE_LINE_BREAKOUT_KEY
 from app.strategies.deployment import Deployment
 from app.strategies.instruments import ARROW_FUTURE, NIFTY_OPTION_SYMBOL, OPTION_SYMBOL
 from app.strategies.models import StrategyInstance, StrategySignal
@@ -1190,6 +1192,9 @@ class StrategyContext:
         if service is None:
             raise OrderError("Broker account not available")
         return await service.require().get_option_contracts(self.symbol)
+
+    async def launch_reference_breakouts(self, pairs: dict[int, tuple[OptionContract, OptionContract]]) -> None:
+        await self._runner.launch_reference_breakouts(self._inst, pairs)
 
     async def listed_nifty_option(self, symbol: str) -> OptionContract | None:
         service = self._runner.service(self._inst.account_id)
@@ -3615,6 +3620,61 @@ class StrategyRunner:
                 return
             self._clear_retry(instance_id)
 
+    async def launch_reference_breakouts(
+        self, launcher: RunningInstance, pairs: dict[int, tuple[OptionContract, OptionContract]],
+    ) -> None:
+        """Create and start a same-account breakout once per selected contract."""
+        dep = self.deployments.get(REFERENCE_LINE_BREAKOUT_KEY)
+        service = self.service(launcher.account_id)
+        if dep is None or service is None:
+            raise OrderError("Reference Line Breakout or the broker account is unavailable")
+        symbols = {contract.symbol for pair in pairs.values() for contract in pair}
+        existing = select(StrategyInstance.symbol).where(
+            StrategyInstance.account_id == launcher.account_id,
+            StrategyInstance.deployment_key == dep.key,
+            StrategyInstance.symbol.in_(symbols),
+        )
+        async with db.session() as session:
+            missing = symbols - set(await session.scalars(existing))
+        if not missing:
+            return
+        prices = {symbol: price for symbol, price in (await service.require().get_quotes(sorted(missing))).items()
+                  if isfinite(price) and price > 0}
+
+        async with self.instance_start_lock(launcher.id):
+            if self.running.get(launcher.id) is not launcher or self._shutting_down:
+                return
+            children: list[StrategyInstance] = []
+            async with db.session() as session, session.begin():
+                missing = symbols - set(await session.scalars(existing))
+                for level, pair in pairs.items():
+                    new_symbols = [contract.symbol for contract in pair if contract.symbol in missing]
+                    if any(symbol not in prices for symbol in new_symbols):
+                        log.warning("Strategy %s: missing option CMP for NIFTY level %s", launcher.id, level)
+                        continue
+                    for symbol in new_symbols:
+                        params = dep.params_with_overrides({"reference_price": prices[symbol]})
+                        child = StrategyInstance(
+                            account_id=launcher.account_id, deployment_key=dep.key, symbol=symbol,
+                            timeframe=dep.timeframe, **(dep.settings() | {"params": params.model_dump(mode="json")}),
+                        )
+                        try:
+                            async with session.begin_nested():
+                                session.add(child)
+                                await session.flush()
+                        except IntegrityError:
+                            # A user may add the same contract while quotes are being fetched.
+                            if symbol not in (await session.scalars(existing)).all():
+                                raise
+                        else:
+                            children.append(child)
+                        missing.discard(symbol)
+            for child in children:
+                try:
+                    await self.start(child.id)
+                except (OrderError, StrategyError, ValueError) as exc:
+                    await self._set_status(child.id, "error", str(exc)[:1024])
+
     async def _recover_durable_unknown_submissions(
         self, config: StrategyInstance, service: BrokerService,
     ) -> None:
@@ -3933,6 +3993,11 @@ class StrategyRunner:
 
     async def stop_all(self, account_ids: set[int] | None = None) -> list[int]:
         """Kill switch: stop every running instance (of these accounts only, if given)."""
+        launchers = [i for i, inst in self.running.items()
+                     if inst.config.deployment_key == NIFTY_REFERENCE_BREAKOUT_LAUNCHER_KEY
+                     and (account_ids is None or inst.account_id in account_ids)]
+        for instance_id in launchers:
+            await self.stop(instance_id)
         ids = [i for i, inst in self.running.items() if account_ids is None or inst.account_id in account_ids]
         if self._retries:
             async with db.session() as s:
@@ -3947,7 +4012,7 @@ class StrategyRunner:
             ids.extend(i for i in waiting if i not in ids and (i in self.running or i in self._retries))
         for instance_id in ids:
             await self.stop(instance_id)
-        return ids
+        return launchers + ids
 
     @property
     def reconciliation_active_keys(self) -> set[str]:

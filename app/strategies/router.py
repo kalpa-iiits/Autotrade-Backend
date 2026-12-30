@@ -32,6 +32,7 @@ from app.strategies.backtest import (
 from app.strategies.base import OPENING_EXECUTION_BROKERS
 from app.strategies.builtin.nifty_crossover_arm_replay import CROSSOVER_ARM_REPLAY
 from app.strategies.builtin.nifty_green_candle_option_arm import EXECUTION_BROKERS, MAX_UNITS, OPTIONS_ARM_KEY
+from app.strategies.builtin.nifty_reference_breakout_launcher import NIFTY_REFERENCE_BREAKOUT_LAUNCHER_KEY
 from app.strategies.builtin.nifty_opening_ema_auto import (
     BREAKOUT_ENTRY_CUTOFF, BREAKOUT_FROM, BREAKOUT_STOP_POINTS, BREAKOUT_WINDOW,
 )
@@ -424,8 +425,10 @@ def _catalog_dict(dep: Deployment) -> dict:
         "default_symbol": dep.symbol, "default_timeframe": dep.timeframe,
         "timeframes": list(strategy.timeframes),
         "backtest_note": strategy.backtest_note,
+        "backtest_unavailable": strategy.backtest_unavailable,
         "backtest_only": False,
         "paper_only": strategy.paper_only,
+        "required_execution_brokers": list(strategy.required_execution_brokers),
         "capital_sizing": strategy.capital_sizing,
         "backtest_symbol": strategy.backtest_symbol,
         "backtest_option_symbol": strategy.backtest_option_symbol,
@@ -517,6 +520,8 @@ async def _backtest(request: Request, user: User, key: str, account_id: int, sym
     account = await store.get_account(account_id)
     if not owns(user, account):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")
+    if dep.strategy.backtest_unavailable:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, dep.strategy.backtest_unavailable)
     settings = {"take_profit_points": take_profit_points, "ema_length": ema_length,
                 "daily_profit_points": daily_profit_points, "daily_trade_cap": daily_trade_cap,
                 "reference_price": reference_price}
@@ -737,6 +742,8 @@ async def add_instance(request: Request, body: InstanceCreate, user: User = Depe
     dep = runner.deployments[body.deployment_key]
     if dep.strategy.paper_only and account.broker != "paper":
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This strategy requires a paper account")
+    if dep.key == NIFTY_REFERENCE_BREAKOUT_LAUNCHER_KEY and account.broker not in dep.strategy.required_execution_brokers:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This strategy requires an Arrow or FYERS account")
     warning = await _check_symbol(runner, body.account_id, symbol, body.deployment_key)
 
     existing = await _conflict(body.account_id, body.deployment_key, symbol, body.timeframe)

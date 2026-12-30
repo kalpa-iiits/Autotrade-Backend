@@ -8,6 +8,7 @@ from app.strategies.base import Strategy, Tick, before_market_open
 from app.strategies.deployment import ReferencePrice
 from app.strategies.instruments import ARROW_FUTURE, OPTION_SYMBOL
 
+REFERENCE_LINE_BREAKOUT_KEY = "reference-line-breakout"
 STOP_POINTS = 0.5
 STOP_REASON = f"{STOP_POINTS}-point stop-loss"
 TARGET_POINTS = 80
