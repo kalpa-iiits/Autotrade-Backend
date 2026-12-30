@@ -11,11 +11,20 @@ from app.strategies.backtest import IST
 from app.strategies.base import Tick
 from app.strategies.builtin import nifty_ema200_option_paper as paper
 from app.strategies.builtin.nifty_ema200_tp28 import EMA_EXIT, GOAL_EXIT, NIFTY_SPOT, TARGET_EXIT
-from app.strategies.deployments import DEPLOYMENTS
+from app.strategies.deployment import Deployment
 from app.strategies.nifty_ema200_options import _replay_pair_day
 from tests.test_strategies import deploy  # noqa: F401 (fixture)
 
-DEPLOYMENT = next(item for item in DEPLOYMENTS if item.key == "nifty-ema200-tp28-options")
+DEPLOYMENT = Deployment(
+    key="nifty-ema200-tp28-options",
+    strategy=paper.NiftyEma200OptionPaper,
+    symbol=NIFTY_SPOT,
+    quantity=65,
+    max_order_qty=1_800,
+    max_position=1_800,
+    max_orders_per_day=9_000,
+    backtest_fixed_quantity=65,
+)
 
 
 def test_five_minute_option_paper_entry_and_intrabar_take_profit(monkeypatch):
