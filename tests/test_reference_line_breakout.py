@@ -19,6 +19,7 @@ def test_reference_price_is_required_and_editable(client, monkeypatch):
     catalog = client.get(f"/api/strategies/catalog/{key}", headers=AUTH)
     assert catalog.status_code == 200
     assert catalog.json()["reference_price"] is None
+    assert catalog.json()["max_orders_per_day"] == 100
 
     body = {"deployment_key": key, "account_id": ACCOUNT, "symbol": "NSE:SBIN-EQ", "timeframe": "1m"}
     assert client.post("/api/strategies", json=body, headers=AUTH).status_code == 422
@@ -50,7 +51,7 @@ def test_reference_price_is_required_and_editable(client, monkeypatch):
     symbol = body["symbol"]
 
     async def replay():
-        prices = [(101, 101), (102, 103), (101.01, 101.01), (101, 101)]
+        prices = [(101, 101), (102, 103), (102.51, 102.51), (102.5, 102.5)]
         for second, (tick_price, fill_price) in enumerate(prices):
             broker.prices[symbol] = fill_price
             await runner.on_tick(ACCOUNT, symbol, tick_price, at=start + timedelta(seconds=second))
@@ -79,7 +80,7 @@ def test_five_second_tester_replays_saved_candles_and_fills(client, monkeypatch,
         writer.writerow(["timestamp", "open", "high", "low", "close"])
         bars = [
             (99, 102, 99, 102), (103, 183, 103, 183), (181, 181, 99, 99),
-            (101, 101, 101, 101), (102, 102, 100, 100), (97, 97, 97, 97),
+            (101, 101, 101, 101), (102, 102, 101.5, 101.5), (97, 97, 97, 97),
         ]
         for index, bar in enumerate(bars):
             writer.writerow([int(start.timestamp()) + 5 * index, *bar])
@@ -102,7 +103,7 @@ def test_five_second_tester_replays_saved_candles_and_fills(client, monkeypatch,
     assert client.get(path, params=query | {"symbol": "NSE:TEST-EQ"}, headers=AUTH).status_code == 422
 
 
-@pytest.mark.parametrize(("boundary", "reason"), [(101.0, STOP_REASON), (183.0, TARGET_REASON)])
+@pytest.mark.parametrize(("boundary", "reason"), [(102.5, STOP_REASON), (183.0, TARGET_REASON)])
 def test_entry_requires_crossing_and_exit_uses_average_fill(boundary, reason):
     async def replay():
         ctx = SimpleNamespace(

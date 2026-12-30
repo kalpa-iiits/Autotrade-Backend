@@ -211,5 +211,6 @@ DEPLOYMENTS: list[Deployment] = [
         quantity=1,
         max_order_qty=1_800,
         max_position=1_800,
+        max_orders_per_day=100,
     ),
 ]

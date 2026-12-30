@@ -8,7 +8,7 @@ from app.strategies.base import Strategy, Tick, before_market_open
 from app.strategies.deployment import ReferencePrice
 from app.strategies.instruments import ARROW_FUTURE, OPTION_SYMBOL
 
-STOP_POINTS = 2
+STOP_POINTS = 0.5
 STOP_REASON = f"{STOP_POINTS}-point stop-loss"
 TARGET_POINTS = 80
 TARGET_REASON = f"{TARGET_POINTS}-point take-profit"
