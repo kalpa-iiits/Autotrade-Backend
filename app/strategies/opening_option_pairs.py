@@ -14,9 +14,8 @@ from app.brokers import OrderError
 from app.brokers.base import Broker, OptionContract
 from app.core import db
 from app.core.market import IST
-from app.strategies.base import OPENING_EXECUTION_BROKERS, MARKET_OPEN
+from app.strategies.base import OPENING_EXECUTION_BROKERS
 from app.strategies.models import StrategyInstance
-from app.strategies.opening_ema_basket import ARM_AT
 from app.strategies.opening_reference_hedges import HEDGE_AT, HEDGE_BUY_CUTOFF, HEDGE_KEY
 
 if TYPE_CHECKING:
@@ -35,9 +34,9 @@ PAIR_KEYS = {OPEN_REFERENCE_KEY: LEG_KEYS, OPEN_REFERENCE_TP50_KEY: TP50_LEG_KEY
 SIDES = {key: side for legs in PAIR_KEYS.values() for side, key in legs.items()}
 PAIR_BY_LEG = {leg: parent for parent, legs in PAIR_KEYS.items() for leg in legs.values()}
 NIFTY_SPOT = "NSE:NIFTY50-INDEX"
-WARM_UP = time(9, 19)
-SELECT_AT = ARM_AT
-SELECTION_END = time(9, 21)
+WARM_UP = time(9, 14, 30)
+SELECT_AT = time(9, 15, 30)
+SELECTION_END = time(9, 16)
 RELEASE_AT = time(15, 30)
 STRIKE_STEP = 100
 STRIKE_OFFSET = 200
@@ -107,6 +106,8 @@ class OpeningOptionPairs:
         self._prepared: dict[int, Broker] = {}
         self._warm_options: dict[int, set[str]] = {}
         self._selection_snapshots: dict[int, tuple[float, int]] = {}
+        self._reference_window: tuple[int, int] = (0, 0)
+        self._reference_trades: dict[tuple[int, str], tuple[float, float, int] | None] = {}
         self._started_accounts: set[int] = set()
         self.ema_baskets: dict[tuple[int, str, date], "LiveEmaBasket"] = {}
         self.hedge_armed_units: dict[int, dict[str, int]] = {}
@@ -239,8 +240,10 @@ class OpeningOptionPairs:
                 try:
                     await self.prepare(now)
                 except Exception:
-                    log.exception("09:20 option selector failed")
-                await asyncio.sleep(0.5)
+                    log.exception("Opening option selector failed")
+                boundary = self.select_at if clock < self.select_at else self.selection_end
+                remaining = (datetime.combine(now.date(), boundary, IST) - db.utcnow()).total_seconds()
+                await asyncio.sleep(min(0.5, max(0, remaining)))
                 continue
             if self._prepared:
                 await self._release_spot_watches()
@@ -248,14 +251,10 @@ class OpeningOptionPairs:
                 await self.prepare_hedges()
                 await asyncio.sleep(2)
                 continue
-            if now.weekday() < 5 and MARKET_OPEN <= clock < RELEASE_AT:
-                next_clock = next(boundary for boundary in (HEDGE_AT, WARM_UP, RELEASE_AT) if boundary > clock)
+            if now.weekday() < 5 and clock < RELEASE_AT:
+                next_clock = next(boundary for boundary in (WARM_UP, HEDGE_AT, RELEASE_AT) if boundary > clock)
                 wake_at = datetime.combine(now.date(), next_clock, IST)
             else:
-                if now.weekday() < 5 and clock < MARKET_OPEN:
-                    wake_at = datetime.combine(now.date(), HEDGE_AT, IST)
-                    await asyncio.sleep(max(0, (wake_at - db.utcnow().astimezone(IST)).total_seconds()))
-                    continue
                 if await self.release_flat_legs(now):
                     await asyncio.sleep(2)
                     continue
@@ -393,6 +392,11 @@ class OpeningOptionPairs:
             await self._release_spot_watches()
             self._chains.clear()
             self._selection_snapshots.clear()
+            self._reference_trades.clear()
+            self._reference_window = (
+                int(datetime.combine(now.date(), SELECT_AT, IST).timestamp()),
+                int(datetime.combine(now.date(), SELECTION_END, IST).timestamp()),
+            )
             self._started_accounts.clear()
             self.ema_baskets = {key: value for key, value in self.ema_baskets.items() if key[-1] == now.date()}
             self._day = now.date()
@@ -446,7 +450,7 @@ class OpeningOptionPairs:
                 else:
                     log.debug("Prewarming NIFTY options for %s: %s", account_id, exc)
             finally:
-                if not armed or account_id in self._selection_snapshots or not pending:
+                if all(row.strategy_state.get("selection_day") == day for row in armed):
                     if prepared := self._prepared.pop(account_id, None):
                         await self._release_prepared(account_id, prepared)
 
@@ -454,7 +458,7 @@ class OpeningOptionPairs:
         now = db.utcnow().astimezone(IST)
         remaining = (datetime.combine(now.date(), self.selection_end, IST) - now).total_seconds()
         if remaining <= 0:
-            raise OrderError(f"The {self.select_at:%H:%M} selection window closed")
+            raise OrderError(f"The {self.select_at:%H:%M:%S} selection window closed")
         return remaining
 
     async def _warm_spot(self, account_id: int, broker: Broker) -> None:
@@ -483,6 +487,14 @@ class OpeningOptionPairs:
             return
         pair = select_pair(chain, snapshot[0], day, legacy=legacy)
         wanted = {contract.symbol for contract in pair.values()}
+        if not legacy:
+            # Cover a change in rounded ATM while the selection clock is approaching.
+            for offset in (-STRIKE_STEP, STRIKE_STEP):
+                try:
+                    adjacent = select_pair(chain, snapshot[0] + offset, day)
+                except OrderError:
+                    continue
+                wanted.update(contract.symbol for contract in adjacent.values())
         previous = self._warm_options.get(account_id, set())
         unconfirmed = getattr(broker, "unconfirmed_subscriptions", None)
         missing = unconfirmed(wanted) if unconfirmed else wanted - previous
@@ -495,7 +507,28 @@ class OpeningOptionPairs:
             await self._release(account_id, broker, wanted - previous)
             raise
         self._warm_options[account_id] = wanted
+        if db.utcnow().timestamp() < self._reference_window[0]:
+            for symbol in wanted:
+                self._reference_trades.setdefault((account_id, symbol), None)
+        for symbol in previous - wanted:
+            self._reference_trades.pop((account_id, symbol), None)
         await self._release(account_id, broker, previous - wanted)
+
+    def observe_reference_trade(self, account_id: int, symbol: str, price: float, epoch: int) -> None:
+        if not self._reference_window[0] <= epoch < self._reference_window[1]:
+            return
+        key = (account_id, symbol)
+        if key not in self._reference_trades or not isfinite(price) or price <= 0:
+            return
+        previous = self._reference_trades[key]
+        if previous is None or epoch >= previous[2]:
+            self._reference_trades[key] = (previous[0] if previous else price, price, epoch)
+
+    def reference_body(self, account_id: int, symbol: str, day: date) -> tuple[float, float] | None:
+        if day == self._day and (trades := self._reference_trades.get((account_id, symbol))):
+            opened, closed, _ = trades
+            return max(opened, closed), min(opened, closed)
+        return None
 
     async def _release_prepared(self, account_id: int, broker: Broker) -> None:
         await self._release(account_id, broker, {NIFTY_SPOT} | self._warm_options.pop(account_id, set()))
@@ -521,6 +554,7 @@ class OpeningOptionPairs:
                 else:
                     await self._warm_spot(account_id, broker)
                     snapshot = await self._snapshot(broker, day)
+                self._selection_snapshots[account_id] = snapshot
             contracts = await self._chain(account_id, broker)
         except Exception as exc:
             await self._selection_failed(rows, str(exc) or type(exc).__name__)
@@ -537,7 +571,6 @@ class OpeningOptionPairs:
                 self._chains.pop(account_id, None)
                 await self._selection_failed(legs, str(exc))
                 continue
-            self._selection_snapshots[account_id] = snapshot
             for row in legs:
                 try:
                     await self._bind(row, pair[self.sides[row.deployment_key]], day.isoformat(), snapshot)
@@ -568,7 +601,7 @@ class OpeningOptionPairs:
                     await asyncio.sleep(0.05)
         except TimeoutError:
             pass
-        raise OrderError("No fresh NIFTY snapshot for the 09:20 selection")
+        raise OrderError(f"No fresh NIFTY snapshot for the {self.select_at:%H:%M:%S} selection")
 
     async def _bind(self, row: StrategyInstance, contract: OptionContract,
                     day: str, snapshot: tuple[float, int]) -> None:
@@ -626,6 +659,10 @@ class OpeningOptionPairs:
 
     async def _release(self, account_id: int, broker: Broker, symbols: set[str]) -> None:
         self.watches[account_id].difference_update(symbols)
+        if db.utcnow().timestamp() < self._reference_window[1]:
+            running_symbols = {inst.symbol for inst in self.runner.running.values() if inst.account_id == account_id}
+            for symbol in symbols - running_symbols:
+                self._reference_trades.pop((account_id, symbol), None)
         service = self.runner.service(account_id)
         if service is not None and service.broker is broker:
             unwatched = symbols - service.watched_symbols()
@@ -638,7 +675,7 @@ class OpeningOptionPairs:
 
     async def _selection_failed(self, rows: list[StrategyInstance], error: str) -> None:
         for row in rows:
-            note = f"{self.select_at:%H:%M} selection unavailable: {error}"[:1024]
+            note = f"{self.select_at:%H:%M:%S} selection unavailable: {error}"[:1024]
             async with db.session() as session, session.begin():
                 current = await session.get(StrategyInstance, row.id)
                 if current.last_error == note or (current.last_error and self.runner.strategy_active(current)):

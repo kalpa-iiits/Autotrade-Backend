@@ -33,15 +33,15 @@ from app.strategies.base import OPENING_EXECUTION_BROKERS
 from app.strategies.builtin.nifty_crossover_arm_replay import CROSSOVER_ARM_REPLAY
 from app.strategies.builtin.nifty_green_candle_option_arm import EXECUTION_BROKERS, MAX_UNITS, OPTIONS_ARM_KEY
 from app.strategies.builtin.nifty_opening_ema_auto import (
-    BREAKOUT_ENTRY_CUTOFF, BREAKOUT_FROM, BREAKOUT_REFERENCE, BREAKOUT_STOP_POINTS,
+    BREAKOUT_ENTRY_CUTOFF, BREAKOUT_FROM, BREAKOUT_STOP_POINTS, BREAKOUT_WINDOW,
 )
 from app.strategies.deployment import EDITABLE_PARAMETERS, DailyProfitPoints, DailyTradeCap, Deployment, EmaLength, TakeProfitPoints
 from app.strategies.instruments import option_side, search_future_instruments, search_instruments, search_option_instruments
 from app.strategies.nifty_option_replay import archived_option_expiries
 from app.strategies.models import StrategyInstance, StrategySignal
-from app.strategies.opening_ema_basket import ARM_AT, EXIT_AT
+from app.strategies.opening_ema_basket import EXIT_AT
 from app.strategies.opening_option_pairs import (
-    AUTO_OPTION_PAIR_KEY, OPEN_REFERENCE_KEY, PAIR_BY_LEG, PAIR_KEYS, RETIRED_AUTO_LEGS, SIDES,
+    AUTO_OPTION_PAIR_KEY, OPEN_REFERENCE_KEY, PAIR_BY_LEG, PAIR_KEYS, RETIRED_AUTO_LEGS, SELECT_AT, SIDES,
     opening_lot_settings, opening_lot_size, opening_quantity_settings,
 )
 from app.strategies.opening_reference_hedges import HEDGE_KEY
@@ -463,11 +463,11 @@ def _catalog_entry(runner: StrategyRunner, dep: Deployment) -> dict:
     if dep.key != AUTO_OPTION_PAIR_KEY or (leg := runner.deployments.get(PAIR_KEYS[dep.key]["CE"])) is None:
         return catalog
     parameters = (
-        ("selection_time", "Option selection (IST)", ARM_AT.isoformat(timespec="minutes")),
-        ("reference_candle", "Reference candle (IST)", f"{BREAKOUT_REFERENCE:%H:%M}"),
+        ("selection_time", "Option selection (IST)", SELECT_AT.isoformat(timespec="seconds")),
+        ("reference_candle", "Reference candle (IST)", BREAKOUT_WINDOW),
         ("evaluation_start", "First evaluation", f"{BREAKOUT_FROM:%H:%M:%S} IST"),
         ("entry_cutoff", "Entry cutoff (IST)", f"{BREAKOUT_ENTRY_CUTOFF:%H:%M}"),
-        ("stop_offset", "Initial stop below 09:22 high (points)", BREAKOUT_STOP_POINTS),
+        ("stop_offset", "Initial stop below body high (points)", BREAKOUT_STOP_POINTS),
         ("trade_target", "Trade target from entry (points)", leg.strategy.target_points),
         ("session_exit", "Session exit (IST)", EXIT_AT.isoformat(timespec="minutes")),
     )

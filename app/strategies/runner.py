@@ -1340,6 +1340,9 @@ class StrategyContext:
     def opening_reference_hedge_targets(self) -> dict[str, int]:
         return self._runner.opening_reference_hedge_targets(self._inst.account_id)
 
+    def opening_option_reference_body(self, day: date) -> tuple[float, float] | None:
+        return self._runner.opening_options.reference_body(self._inst.account_id, self.symbol, day)
+
     def live_ema_basket(self, day: date):
         from app.strategies.builtin.nifty_opening_ema_auto import LiveEmaBasket
 
@@ -4747,6 +4750,8 @@ class StrategyRunner:
         if received_ns is None:
             received_ns = monotonic_ns()
         self._stream_prices[(account_id, symbol)] = (received_ns / 1_000_000_000, float(price))
+        if traded_epoch is not None:
+            self.opening_options.observe_reference_trade(account_id, symbol, price, traded_epoch)
         tick = None
         for inst in list(self.running.values()):
             if inst.account_id != account_id or (

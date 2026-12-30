@@ -17,19 +17,21 @@ from app.strategies.builtin.nifty_open_reference_futures import (
 from app.strategies.opening_ema_basket import (
     ARM_AT, BASKET_TARGET, EMA_LENGTH, EXIT_AT, MINUTE, SECOND, SIGNALS_FROM, TRADE_TARGET, SecondConfirmation,
 )
-from app.strategies.opening_option_pairs import STRIKE_OFFSET, STRIKE_STEP
+from app.strategies.opening_option_pairs import SELECT_AT, SELECTION_END, STRIKE_OFFSET, STRIKE_STEP
 
 TP_REASON = "50-point EMA leg target"
 BASKET_REASON = "100-point EMA basket target"
 SESSION_REASON = "15:00 IST EMA basket square-off"
 REVERSAL_REASON = "Opposite one-second EMA confirmation"
-BREAKOUT_REFERENCE = time(9, 22)
-BREAKOUT_FROM = time(9, 23)
+BREAKOUT_REFERENCE = SELECT_AT
+BREAKOUT_FROM = SELECTION_END
+BREAKOUT_WINDOW = f"{BREAKOUT_REFERENCE:%H:%M:%S}–{BREAKOUT_FROM:%H:%M:%S}"
 BREAKOUT_ENTRY_CUTOFF = time(13, 0)
 BREAKOUT_STOP_POINTS = 5
 BREAKOUT_TARGET_POINTS = 80
-BREAKOUT_ENTRY_REASON = "09:22 option high breakout"
-BREAKOUT_STOP_REASON = "09:22 option high minus 5-point stop"
+BREAKOUT_ENTRY_REASON = "Opening option body high breakout"
+BREAKOUT_STOP_REASON = "Opening option body high minus 5-point stop"
+LEGACY_BREAKOUT_STOP_REASON = "09:22 option high minus 5-point stop"
 LEGACY_BREAKOUT_LOCK_REASON = "09:22 profit-lock stop"
 BREAKOUT_TARGET_REASON = f"{BREAKOUT_TARGET_POINTS}-point breakout target"
 LEGACY_BREAKOUT_TARGET_REASONS = ("120-point breakout target", "200-point breakout target", "440-point breakout target")
@@ -478,8 +480,9 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
     low_latency_order_submission = True
     inline_arrow_dispatch = True
     description = (
-        "Buy each selected NIFTY option when its premium breaks the high of its own 09:22 IST one-minute candle. "
-        "After a stop, wait for a trade strictly inside that range before buying a fresh break above the high. "
+        f"Select NIFTY options at {SELECT_AT:%H:%M:%S} IST. Buy on the first trade above each option’s "
+        f"{BREAKOUT_WINDOW} IST candle body from {BREAKOUT_FROM:%H:%M:%S} IST. "
+        "After a stop, wait for a trade strictly inside the body before buying a fresh break above it. "
         f"The stop is {BREAKOUT_STOP_POINTS} points below that high. "
         f"Take profit at +{BREAKOUT_TARGET_POINTS} premium points from the actual entry fill. "
         f"New entries close at {BREAKOUT_ENTRY_CUTOFF:%H:%M} IST."
@@ -491,22 +494,22 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
     @classmethod
     def rules(cls, params) -> list[dict]:
         return [
-            {"kind": "filter", "title": "09:20 IST option selection", "conditions": [
+            {"kind": "filter", "title": f"{SELECT_AT:%H:%M:%S} IST option selection", "conditions": [
                 f"Round NIFTY spot to the nearest {STRIKE_STEP} points to set ATM, rounding halfway values up.",
                 f"Select the nearest-expiry CE at ATM minus {STRIKE_OFFSET} and PE at ATM plus {STRIKE_OFFSET}.",
-                "Use each selected option’s completed 09:22 IST one-minute candle.",
+                f"Use the open and close of each option’s {BREAKOUT_WINDOW} IST candle as the body boundaries.",
             ]},
-            {"kind": "entry_long", "title": "09:22 high breakout", "conditions": [
-                "From 09:23 IST, submit a buy on the first trade tick strictly above this option’s reference high.",
+            {"kind": "entry_long", "title": "Opening body high breakout", "conditions": [
+                f"From {BREAKOUT_FROM:%H:%M:%S} IST, buy on the first trade tick strictly above this option’s body high.",
                 "Price the order using this option’s own fresh streaming quote.",
                 "After a stop-loss exit, wait until this option is flat and its orders are settled.",
-                "A trade strictly between the 09:22 low and high then re-arms a fresh break above the high.",
+                "A trade strictly between the body low and high then re-arms a fresh break above the high.",
                 "A take-profit exit ends entries for that option for the session.",
                 f"Stop new entries and re-entries at {BREAKOUT_ENTRY_CUTOFF:%H:%M} IST.",
             ]},
             {"kind": "exit", "title": "Stop, target and square-off", "conditions": [
                 f"Exit when the option premium reaches or falls below the stop, "
-                f"{BREAKOUT_STOP_POINTS} points below the 09:22 candle high.",
+                f"{BREAKOUT_STOP_POINTS} points below the body high.",
                 f"Take profit at +{cls.target_points} premium points from the actual entry fill.",
                 f"Exit remaining positions at or after {EXIT_AT:%H:%M} IST.",
             ]},
@@ -516,10 +519,10 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
         await super().on_start()
         self._entry_deadline = datetime.combine(self._selection_day, BREAKOUT_ENTRY_CUTOFF, IST)
         self._breakout_start = datetime.combine(self._selection_day, BREAKOUT_REFERENCE, IST)
-        self._breakout_from = self._breakout_start + MINUTE
+        self._breakout_from = datetime.combine(self._selection_day, BREAKOUT_FROM, IST)
         self._capture_breakout = utcnow() <= self._breakout_start
-        self._capture_high: float | None = None
-        self._capture_low: float | None = None
+        self._capture_open_price: float | None = None
+        self._capture_close_price: float | None = None
         self._range_task: asyncio.Task[tuple[float, float] | None] | None = None
         self._range_retry_at = self._breakout_from
         high = self.ctx.strategy_state.get("breakout_high")
@@ -527,11 +530,18 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
         low = self.ctx.strategy_state.get("breakout_low")
         self.reference_low = low if (type(low) in (float, int) and isfinite(low)
                                      and self.reference_high is not None and 0 < low <= self.reference_high) else None
+        # Older same-session bindings may still need their saved stop to manage exposure.
+        spot_epoch = self.ctx.strategy_state.get("spot_epoch")
+        self._legacy_range = not self.ctx.strategy_state.get("breakout_body") and (
+            self.reference_high is not None
+            or (type(spot_epoch) is int and spot_epoch >= int(self._breakout_from.timestamp()))
+        )
         reentry_after = self.ctx.strategy_state.get("breakout_reentry_after")
         self._reentry_after = reentry_after if isinstance(reentry_after, str) else None
         reason = self.ctx.strategy_state.get("breakout_exit_reason")
         self._risk_exit_reason = reason if reason in (
-            BREAKOUT_STOP_REASON, LEGACY_BREAKOUT_LOCK_REASON, BREAKOUT_TARGET_REASON, *LEGACY_BREAKOUT_TARGET_REASONS,
+            BREAKOUT_STOP_REASON, LEGACY_BREAKOUT_STOP_REASON, LEGACY_BREAKOUT_LOCK_REASON,
+            BREAKOUT_TARGET_REASON, *LEGACY_BREAKOUT_TARGET_REASONS,
         ) else None
         if self._risk_exit_reason is None and self.ctx.strategy_state.get("breakout_stop_hit") is True:
             self._risk_exit_reason = BREAKOUT_STOP_REASON
@@ -541,45 +551,49 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
     async def _load_breakout_range(self) -> tuple[float, float] | None:
         try:
             async with asyncio.timeout(5):
-                candles = await self.ctx.history("1", days=0)
+                candles = await self.ctx.five_second_history(self._selection_day, self._selection_day)
         except Exception as error:
-            self.ctx.log(f"09:22 reference candle unavailable: {error}", level=logging.WARNING)
+            self.ctx.log(f"Opening reference candle unavailable: {error}", level=logging.WARNING)
             return None
-        rows = {(candle.open, candle.high, candle.low, candle.close)
-                for candle in candles if candle.start == self._breakout_start}
-        if len(rows) != 1:
+        rows = sorted({(c.start, c.open, c.close) for c in candles
+                       if self._breakout_start <= c.start < self._breakout_from})
+        if not rows or len(rows) != len({row[0] for row in rows}):
             return None
-        _, high, low, _ = rows.pop()
-        if isfinite(high) and isfinite(low) and 0 < low <= high:
-            return high, low
+        opened, closed = rows[0][1], rows[-1][2]
+        if all(isfinite(price) and price > 0 for price in (opened, closed)):
+            return max(opened, closed), min(opened, closed)
         return None
 
     def _refresh_breakout_range(self, now: datetime, *, trade: bool = False) -> None:
-        if self.reference_low is not None or now < self._breakout_from:
+        if self._legacy_range or self.reference_low is not None or now < self._breakout_from:
             return
-        if self.reference_high is None and self._capture_breakout and self._capture_high is not None:
-            # Let the first post-reference trade seal the live candle.
-            if not trade:
+        observed = None
+        if self.reference_high is None:
+            observed = self.ctx.opening_option_reference_body(self._selection_day)
+            if (observed is None and self._capture_breakout and self._capture_open_price is not None
+                    and self._capture_close_price is not None):
+                observed = (max(self._capture_open_price, self._capture_close_price),
+                            min(self._capture_open_price, self._capture_close_price))
+            # Process queued reference ticks before sealing a streamed body.
+            if observed is not None and not trade:
                 return
-            assert self._capture_low is not None
-            observed = self._capture_high, self._capture_low
-        else:
-            observed = None
-            if self._range_task is not None:
-                if not self._range_task.done():
-                    return
-                observed = self._range_task.result()
-                self._range_task = None
-            if observed is None or (self.reference_high is not None and observed[1] > self.reference_high):
-                if now >= self._range_retry_at and (now < self._entry_deadline or self.ctx.position):
-                    self._range_retry_at = now + 5 * SECOND
-                    self._range_task = asyncio.create_task(self._load_breakout_range())
+        if observed is None and self._range_task is not None:
+            if not self._range_task.done():
                 return
+            observed = self._range_task.result()
+            self._range_task = None
+        if observed is None or (self.reference_high is not None and observed[1] > self.reference_high):
+            if now >= self._range_retry_at and (now < self._entry_deadline or self.ctx.position):
+                self._range_retry_at = now + 5 * SECOND
+                self._range_task = asyncio.create_task(self._load_breakout_range())
+            return
         high, self.reference_low = observed
-        # A same-session upgrade may already have sealed the live high. Recover only the missing low.
         if self.reference_high is None:
             self.reference_high = high
-        self.ctx.checkpoint_in_background({"breakout_high": self.reference_high, "breakout_low": self.reference_low})
+        self.ctx.checkpoint_in_background({
+            "breakout_high": self.reference_high, "breakout_low": self.reference_low,
+            "breakout_body": True,
+        })
 
     def _entry_tick_fresh(self, second: datetime, tick: Tick, now: datetime) -> bool:
         return (now < min(second + SECOND, self._entry_deadline)
@@ -591,8 +605,8 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
         await super()._execute(desired, reason, second, tick)
 
     def _basket_can_enter(self) -> bool:
-        return (self.basket.halt_reason is None and self.ctx.auto_option_entry_enabled and self.priced
-                and self._risk_exit_reason is None
+        return (not self._legacy_range and self.basket.halt_reason is None
+                and self.ctx.auto_option_entry_enabled and self.priced and self._risk_exit_reason is None
                 and (not self.points.has_entered or (
                     self._reentry_after is not None and self._reentry_after == self._last_filled_buy()
                 )))
@@ -602,7 +616,8 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
                      if self.points.fills[key].side == Side.BUY and self.points.fills[key].units), None)
 
     def _rearm_after_stop(self, price: float) -> None:
-        if (self._risk_exit_reason not in (BREAKOUT_STOP_REASON, LEGACY_BREAKOUT_LOCK_REASON)
+        if (self._legacy_range
+                or self._risk_exit_reason not in (BREAKOUT_STOP_REASON, LEGACY_BREAKOUT_STOP_REASON, LEGACY_BREAKOUT_LOCK_REASON)
                 or self.ctx.position or not self.priced or self.ctx.order_pending
                 or self.ctx.opening_ema_entry_pending or self.ctx.opening_exit_action_pending
                 or self.reference_low is None or self.reference_high is None
@@ -664,7 +679,7 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
             if not await self._waiting_on_legacy_stops(second):
                 self._route(0, SESSION_REASON, second)
             return
-        if second.date() != self._selection_day or second.time() < ARM_AT or tick.traded_epoch < self._last_trade_epoch:
+        if second.date() != self._selection_day or second < self._breakout_start or tick.traded_epoch < self._last_trade_epoch:
             return
         self._last_trade_epoch = tick.traded_epoch
         if self.ctx.dropped_ticks != self._dropped_ticks:
@@ -672,8 +687,9 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
             if self.reference_high is None:
                 self._capture_breakout = False
         if self._breakout_start <= second < self._breakout_from and self._capture_breakout:
-            self._capture_high = max(self._capture_high or 0, tick.price)
-            self._capture_low = min(self._capture_low if self._capture_low is not None else tick.price, tick.price)
+            if self._capture_open_price is None:
+                self._capture_open_price = tick.price
+            self._capture_close_price = tick.price
         self._refresh_breakout_range(second, trade=True)
         if await self._waiting_on_legacy_stops(second):
             return
@@ -722,9 +738,11 @@ class NiftyAutoOpeningEmaLegTP50(NiftyAutoOpeningEmaLeg):
         if now >= self._entry_deadline and not self.ctx.position:
             return f"Entry window closed at {BREAKOUT_ENTRY_CUTOFF:%H:%M} IST"
         if self._risk_exit_reason:
-            if self._risk_exit_reason in (BREAKOUT_STOP_REASON, LEGACY_BREAKOUT_LOCK_REASON) and not self.ctx.position:
-                return "Waiting for a trade inside the 09:22 range after the stop"
+            if self._risk_exit_reason in (BREAKOUT_STOP_REASON, LEGACY_BREAKOUT_STOP_REASON, LEGACY_BREAKOUT_LOCK_REASON) and not self.ctx.position:
+                return "Waiting for a trade inside the reference body after the stop"
             return self._risk_exit_reason
+        if self._legacy_range and not self.ctx.position:
+            return "Waiting for the next 09:15:30 IST option selection"
         if self.reference_high is None:
-            return "Waiting for the completed 09:22 IST option candle"
-        return f"09:22 high {self.reference_high:.2f} · Stop {self._active_stop():.2f}"
+            return f"Waiting for the {BREAKOUT_WINDOW} IST option body"
+        return f"Reference high {self.reference_high:.2f} · Stop {self._active_stop():.2f}"

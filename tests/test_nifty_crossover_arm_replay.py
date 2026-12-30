@@ -13,7 +13,7 @@ DEP = CROSSOVER_ARM_REPLAY
 DEC_1 = date(2026, 12, 1)
 DEC_2 = date(2026, 12, 2)
 DEC_8 = date(2026, 12, 8)
-HISTORY = ((time(9, 22), 100), (time(9, 23), 101), (time(9, 24), 182), (time(15), 103))
+HISTORY = ((time(9, 15, 30), 100), (time(9, 16), 101), (time(9, 17), 182), (time(15), 103))
 
 
 def test_options_use_archived_contracts_and_roll_to_the_next_broker_expiry(monkeypatch, tmp_path):
@@ -40,16 +40,16 @@ def test_options_use_archived_contracts_and_roll_to_the_next_broker_expiry(monke
 
     async def get_contract_history(symbol, resolution, start, end):
         assert resolution == "1"
-        if symbol == DEP.symbol:
-            return [Candle(datetime.combine(day, time(9, 20), IST), price, price, price, price)
-                    for day, price in ((DEC_1, 25340), (DEC_2, 25360))]
         assert (start, end) == (DEC_2, DEC_2)
         assert symbol in {c.symbol for c in chain}
         return [Candle(datetime.combine(DEC_2, clock, IST), price, price, price, price)
-                for clock, price in HISTORY]
+                for clock, price in HISTORY[1:]]
 
-    async def get_backtest_execution_history(*args):
-        return []
+    async def get_backtest_execution_history(symbol, start, end):
+        if symbol == DEP.symbol:
+            return [Candle(datetime.combine(day, time(9, 15, 30), IST), price, price, price, price)
+                    for day, price in ((DEC_1, 25340), (DEC_2, 25360))]
+        return [Candle(datetime.combine(DEC_2, time(9, 15, 30), IST), 100, 150, 90, 99)]
 
     async def get_tick_size(symbol):
         return 0.05
@@ -67,5 +67,6 @@ def test_options_use_archived_contracts_and_roll_to_the_next_broker_expiry(monke
         ("BROKER25200CE", DEC_8, 120), ("BROKER25600PE", DEC_8, 120),
     }
     for trade in run.trades:
+        assert trade.entry_at.astimezone(IST).time() == time(9, 16)
         assert trade.exit_price - trade.entry_price == pytest.approx(80)
         assert trade.exit_reason == "80-point breakout target"

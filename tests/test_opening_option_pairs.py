@@ -1,6 +1,7 @@
 import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta
+from functools import partial
 from time import monotonic_ns
 from unittest.mock import AsyncMock, Mock, call as mock_call
 
@@ -23,7 +24,7 @@ from tests.test_arrow_broker import CREDENTIALS
 from tests.test_nifty_open_reference_futures import flat_minute_history, prime_ema
 
 
-SELECTION = datetime(2026, 12, 10, 9, 20, tzinfo=opening.IST)
+SELECTION = datetime(2026, 12, 10, 9, 15, 30, tzinfo=opening.IST)
 EXPIRY = SELECTION.date() + timedelta(days=5)
 
 
@@ -87,7 +88,7 @@ def test_retired_auto_legs_disarm_and_archive_only_when_settled(client, monkeypa
     for row in retained:
         instance = client.get(f"/api/strategies/{row.id}", headers=AUTH).json()
         side = SIDES[row.deployment_key]
-        assert instance["label"] == f"NIFTY 09:22 Crossover Arm · {side}"
+        assert instance["label"] == f"NIFTY 09:16 Crossover Arm · {side}"
         assert instance["opening_option"]["armed"]
         assert instance["fixed_quantity"] == (130 if side == "CE" else None)
 
@@ -116,10 +117,11 @@ def test_catalog_has_one_opening_reference_entry_and_keeps_direct_manual_access(
     assert client.get(f"{url}/{OPEN_REFERENCE_KEY}", headers=AUTH).json()["key"] == OPEN_REFERENCE_KEY
     detail = client.get(f"{url}/{OPEN_REFERENCE_TP50_KEY}", headers=AUTH).json()
     auto = detail["opening_option_details"]
-    assert "09:22 IST" in auto["description"]
+    assert "09:15:30–09:16:00 IST" in auto["description"]
     assert {rule["kind"] for rule in auto["rules"]} == {"filter", "entry_long", "exit"}
     assert {param["name"]: param["value"] for param in auto["params"]} == {
-        "selection_time": "09:20", "reference_candle": "09:22", "evaluation_start": "09:23:00 IST", "stop_offset": 5,
+        "selection_time": "09:15:30", "reference_candle": "09:15:30–09:16:00",
+        "evaluation_start": "09:16:00 IST", "stop_offset": 5,
         "trade_target": 80, "entry_cutoff": "13:00", "session_exit": "15:00",
     }
     assert all(rule["kind"] != "entry_short" for rule in detail["rules"])
@@ -336,7 +338,7 @@ def test_selector_retries_unconfirmed_subscription_even_with_another_watcher(cli
     assert runner.start.await_count == 2
 
 
-def test_selector_warms_provisional_option_books_before_0920_without_binding_strikes(client, monkeypatch):
+def test_selector_warms_provisional_option_books_before_selection_without_binding_strikes(client, monkeypatch):
     runner = client.app.state.strategy_runner
     service = runtime(client).service
     broker = service.broker
@@ -354,15 +356,16 @@ def test_selector_warms_provisional_option_books_before_0920_without_binding_str
 
     rows = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 65, "PE": 65})
     run(client, runner.opening_options.prepare, now[0])
-    assert broker.subscribe.await_args_list == [mock_call([NIFTY_SPOT]), mock_call(sorted([call.symbol, put.symbol]))]
+    assert broker.subscribe.await_args_list == [
+        mock_call([NIFTY_SPOT]), mock_call(sorted([call.symbol, put.symbol, selected_call.symbol, selected_put.symbol])),
+    ]
     runner.start.assert_not_awaited()
     assert all(row.symbol == NIFTY_SPOT for row in rows)
 
     now[0] = SELECTION
     spot[0] = 24_420
     run(client, runner.opening_options.prepare, now[0])
-    assert mock_call([selected_call.symbol]) in broker.subscribe.await_args_list
-    assert mock_call([selected_put.symbol]) in broker.subscribe.await_args_list
+    assert broker.subscribe.await_count == 2
     warmed_symbols = set().union(*(call.args[0] for call in broker.unsubscribe.await_args_list))
     assert {call.symbol, put.symbol} <= warmed_symbols
     instances = [client.get(f"/api/strategies/{row.id}", headers=AUTH).json() for row in rows]
@@ -375,7 +378,7 @@ def test_selector_warms_provisional_option_books_before_0920_without_binding_str
     ("target", 80),
 ])
 @pytest.mark.parametrize("broker_name", ["fyers", "arrow"])
-def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
+def test_active_pair_buys_each_opening_body_breakout_and_exits_each_leg_independently(
     client, monkeypatch, exit_kind, expected_gain, broker_name,
 ):
     runner = client.app.state.strategy_runner
@@ -396,7 +399,6 @@ def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
     monkeypatch.setattr(broker, "get_option_contracts", AsyncMock(return_value=[call, put]))
     monkeypatch.setattr(broker, "get_lot_size", AsyncMock(return_value=65))
     monkeypatch.setattr(broker, "get_tick_size", AsyncMock(return_value=0.05))
-    monkeypatch.setattr(broker, "stream_index_snapshot", Mock(return_value=(24_342, int(SELECTION.timestamp()))))
 
     unavailable_books = set()
 
@@ -409,7 +411,14 @@ def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
     monkeypatch.setattr(broker, "stream_depth_snapshot", book)
     broker.prices.update({call.symbol: 100, put.symbol: 200})
     rows = run(client, runner.opening_options.arm_pair, ACCOUNT, {}, {"CE": 65, "PE": 130})
-    run(client, runner.opening_options.prepare, SELECTION)
+    now[0] = SELECTION - timedelta(seconds=10)
+    monkeypatch.setattr(broker, "stream_index_snapshot", lambda _: (24_342, int(now[0].timestamp())))
+    run(client, runner.opening_options.prepare, now[0])
+    for offset, symbol, price in ((-1, call.symbol, 150), (0, call.symbol, 100), (1, put.symbol, 200)):
+        now[0] = SELECTION + timedelta(seconds=offset)
+        run(client, partial(runner.on_tick, at=now[0], traded_epoch=int(now[0].timestamp())), ACCOUNT, symbol, price)
+    now[0] = SELECTION + timedelta(seconds=2)
+    run(client, runner.opening_options.prepare, now[0])
     ce, pe = (runner.running[row.id] for row in rows)
 
     async def trade(inst, offset, price):
@@ -426,34 +435,32 @@ def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
         await broker._drain_order_updates()
         await runner.drain()
 
-    run(client, trade, ce, 119, 150)
-    run(client, trade, ce, 120, 100)
-    run(client, trade, pe, 121, 200)
-    run(client, trade, ce, 170, 90)
-    run(client, trade, pe, 170, 190)
-    run(client, trade, ce, 179, 99)
+    run(client, trade, ce, 15, 150)
+    run(client, trade, pe, 15, 300)
+    run(client, trade, ce, 17, 80)
+    run(client, trade, ce, 29, 90)
+    run(client, trade, pe, 29, 190)
     assert not broker.orders
 
-    run(client, trade, ce, 180, 100)
-    run(client, trade, pe, 180, 180)
+    run(client, trade, pe, 30, 180)
     assert not broker.orders
     unavailable_books.add(put.symbol)
-    run(client, trade, ce, 180, 102)
+    run(client, trade, ce, 30, 102)
     assert (ce.position, pe.position) == (65, 0)
     unavailable_books.clear()
     unavailable_books.add(call.symbol)
-    run(client, trade, pe, 180, 205)
+    run(client, trade, pe, 30, 205)
     assert (ce.position, pe.position) == (65, 130)
     assert [order.side for order in broker.orders.values()] == [Side.BUY, Side.BUY]
     unavailable_books.clear()
 
-    run(client, trade, pe, 181, 195.05)
+    run(client, trade, pe, 31, 195.05)
     if exit_kind == "initial_stop":
-        run(client, trade, ce, 181, 95.05)
+        run(client, trade, ce, 31, 95.05)
         assert (ce.position, pe.position) == (65, 130)
-        run(client, trade, ce, 181, 95)
+        run(client, trade, ce, 31, 95)
     elif exit_kind == "stop_after_75_points":
-        run(client, trade, ce, 181, 177)
+        run(client, trade, ce, 31, 177)
         assert ce.strategy._active_stop() == 95
         legacy = ce.strategy_state | {"breakout_profit_stop": 152}
         run(client, runner.save_strategy_state, ce, legacy)
@@ -461,45 +468,47 @@ def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
         run(client, runner.start, ce.id)
         ce = runner.running[ce.id]
         assert ce.strategy._active_stop() == 95
-        run(client, trade, ce, 183, 152)
+        run(client, trade, ce, 33, 152)
         assert ce.position == 65
-        run(client, trade, ce, 184, 95)
+        run(client, trade, ce, 34, 95)
     else:
-        run(client, trade, ce, 181, 181.95)
+        run(client, trade, ce, 31, 181.95)
         assert ce.position == 65
-        run(client, trade, ce, 182, 182)
+        run(client, trade, ce, 32, 182)
     assert ce.strategy.points.realized == pytest.approx(expected_gain)
     assert (ce.position, pe.position) == (0, 130)
     assert ce.strategy.basket.halt_reason is None
-    run(client, trade, pe, 185, 195)
+    run(client, trade, pe, 35, 195)
     assert (ce.position, pe.position) == (0, 0)
     if exit_kind == "initial_stop":
         legacy = {key: value for key, value in ce.strategy_state.items() if key != "breakout_low"}
         run(client, runner.save_strategy_state, ce, legacy)
-        bar = Candle(SELECTION + timedelta(minutes=2), 98, 101, 90, 99)
-        monkeypatch.setattr(broker, "get_history", AsyncMock(return_value=[bar, bar]))
+        bar = Candle(SELECTION, 100, 150, 80, 90)
+        monkeypatch.setattr(runner_module.StrategyContext, "five_second_history",
+                            AsyncMock(return_value=[bar, bar]))
         run(client, runner.stop, ce.id)
         run(client, runner.start, ce.id)
         ce = runner.running[ce.id]
 
         async def recover_range():
             ce.strategy._refresh_breakout_range(now[0])
-            await ce.strategy._range_task
-            ce.strategy._refresh_breakout_range(now[0])
+            if task := ce.strategy._range_task:
+                await task
+                ce.strategy._refresh_breakout_range(now[0])
 
         run(client, recover_range)
         assert (ce.strategy.reference_high, ce.strategy.reference_low) == (100, 90)
-    run(client, trade, ce, 186, 102)
-    run(client, trade, pe, 186, 205)
+    run(client, trade, ce, 36, 102)
+    run(client, trade, pe, 36, 205)
     assert len(broker.orders) == 4
 
     # Neither boundary nor trading below the low qualifies as a return inside.
-    for offset, price in enumerate((89, 90, 100, 102), start=187):
+    for offset, price in enumerate((89, 90, 100, 102), start=37):
         run(client, trade, ce, offset, price)
     assert len(broker.orders) == 4
 
-    run(client, trade, ce, 191, 97)
-    run(client, trade, ce, 192, 100)
+    run(client, trade, ce, 41, 97)
+    run(client, trade, ce, 42, 100)
     assert len(broker.orders) == 4
     if exit_kind == "stop_after_75_points":
         run(client, runner.stop, ce.id)
@@ -514,25 +523,25 @@ def test_active_pair_buys_each_0922_breakout_and_exits_each_leg_independently(
             run(client, runner.start, ce.id)
             ce = runner.running[ce.id]
             assert ce.strategy._risk_exit_reason == legacy_reason
-            run(client, trade, ce, 193, 103)
+            run(client, trade, ce, 43, 103)
             assert len(broker.orders) == 4
             assert ce.position == 0
         return
 
-    run(client, trade, ce, 193, 103)
+    run(client, trade, ce, 43, 103)
     assert (ce.position, pe.position) == (65, 0)
     assert list(broker.orders.values())[-1].side == Side.BUY
     assert ce.strategy._active_stop() == 95
-    run(client, trade, ce, 194, 95)
-    run(client, trade, ce, 195, 103)
+    run(client, trade, ce, 44, 95)
+    run(client, trade, ce, 45, 103)
     assert ce.position == 0
     assert len(broker.orders) == 6
-    run(client, trade, ce, 196, 97)
-    run(client, trade, ce, 197, 103)
+    run(client, trade, ce, 46, 97)
+    run(client, trade, ce, 47, 103)
     assert ce.position == 65
     assert list(broker.orders.values())[-1].side == Side.BUY
 
-    cutoff = int(timedelta(hours=3, minutes=40).total_seconds())
+    cutoff = int((SELECTION.replace(hour=13, minute=0, second=0) - SELECTION).total_seconds())
     run(client, trade, pe, cutoff - 2, 199)
     run(client, trade, pe, cutoff - 1, 205)
     assert pe.position == 130
@@ -590,7 +599,7 @@ def test_auto_basket_reverses_and_halts_at_combined_target(client, monkeypatch, 
     assert ce.strategy.basket is pe.strategy.basket
 
     async def tick(offset, ce_price, pe_price):
-        now[0] = SELECTION + timedelta(seconds=offset)
+        now[0] = SELECTION.replace(minute=20, second=0) + timedelta(seconds=offset)
         for inst, price in ((ce, ce_price), (pe, pe_price)):
             price = 100 + direction * (price - 100)
             await prime_ema(inst.strategy, now[0])

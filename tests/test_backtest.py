@@ -484,10 +484,10 @@ def test_crossover_arm_tester_replays_spot_or_the_two_option_charts(deploy, monk
     day, expiry = date(2026, 10, 26), date(2026, 10, 29)
     other_expiry = expiry + timedelta(days=7)
     prices = {
-        spot: [(9, 20, 25_000), (9, 22, 25_010), (9, 23, 25_011), (13, 1, 25_200), (15, 0, 25_015)],
-        call: [(9, 22, 100), (9, 23, 101), (9, 24, 94), (9, 25, 98),
+        spot: [(9, 15, 25_010), (9, 16, 25_011), (13, 1, 25_200), (15, 0, 25_015)],
+        call: [(9, 15, 100), (9, 16, 101), (9, 17, 94), (9, 18, 98),
                (*reentry_time, 101), (13, 1, 302), (13, 2, 98), (13, 3, 102), (15, 0, 103)],
-        put: [(9, 22, 200), (9, 23, 201), (9, 24, 280), (9, 25, 250), (9, 26, 211), (15, 0, 210)],
+        put: [(9, 15, 200), (9, 16, 201), (9, 17, 280), (9, 18, 250), (9, 19, 211), (15, 0, 210)],
     }
 
     async def history(instrument, resolution, start, end):
@@ -495,9 +495,16 @@ def test_crossover_arm_tester_replays_spot_or_the_two_option_charts(deploy, monk
             return []
         return [
             Candle(datetime.combine(day, time(hour, minute), IST), price, price,
-                   price - 10 if minute == 22 else price, price)
+                   price - 10 if minute == 15 else price, price)
             for hour, minute, price in prices[instrument]
         ]
+
+    async def execution_history(instrument, start, end):
+        opened = prices[instrument][0][2]
+        at = datetime.combine(day, time(9, 15, 30), IST)
+        if instrument == spot:
+            return [Candle(at, 25_000, opened, 25_000, opened)]
+        return [Candle(at, opened, opened, opened - 10, opened - 10)]
 
     async def contracts(underlying):
         assert underlying == spot
@@ -510,6 +517,7 @@ def test_crossover_arm_tester_replays_spot_or_the_two_option_charts(deploy, monk
 
     monkeypatch.setattr(broker, "get_history", history)
     monkeypatch.setattr(broker, "get_option_contracts", contracts)
+    monkeypatch.setattr(broker, "get_backtest_execution_history", execution_history)
     detail = client.get(f"/api/strategies/catalog/{parent}", headers=AUTH).json()
     assert detail["strategy"] == "nifty_open_reference_futures_tp50"
     tester = detail["opening_option_details"]["tester"]
@@ -536,7 +544,7 @@ def test_crossover_arm_tester_replays_spot_or_the_two_option_charts(deploy, monk
     report = response.json()
     assert report["option_expiry"] == expiry.isoformat() and report["option_lots"] == 2
     assert not report["buy_hold"]
-    expected = [(call, "LONG", 130, "09:22 option high minus 5-point stop")]
+    expected = [(call, "LONG", 130, "Opening option body high minus 5-point stop")]
     if reenters:
         expected.append((call, "LONG", 130, "80-point breakout target"))
     expected.append((put, "LONG", 130, "Session square-off"))
