@@ -370,8 +370,9 @@ DEPLOYMENTS = [
   (`1m, 3m, 5m, 10m, 15m, 30m, 60m`). Code creates none: users **add** instances on their
   accounts (Strategies section, or the API), **change** an instance's symbol/timeframe while it's
   stopped, and **remove** it (archived: its signal history is kept, and adding the same
-  account + symbol + timeframe again brings it back). A deployment can't run twice on the same
-  account + symbol + timeframe. When the account's broker is connected, a new symbol is checked
+  account + symbol + timeframe again brings it back). Manual instances are unique per
+  deployment + account + symbol + timeframe. Each NIFTY Reference Breakout launch creates its own
+  option instances with a fresh reference price. When the account's broker is connected, a new symbol is checked
   with it first. Its orders go to that account's broker only. Each instance has its own position and its
   own copy of the limits, so two instances can each hold `max_position`.
 

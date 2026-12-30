@@ -117,3 +117,32 @@ def test_instances_migration_keeps_existing_rows(tmp_path):
     account = sqlite3.connect(path).execute("select user_id, broker, label from broker_accounts").fetchone()
     assert account[1:] == ("paper", "Imported (paper)")  # owned by a disabled "legacy" user (no users)
     assert diffs_against_models(path) == []
+
+
+def test_launch_key_migration_preserves_strategy_signals_with_foreign_keys_enabled(tmp_path):
+    path = tmp_path / "existing.db"
+    with create_engine(f"sqlite:///{path}").begin() as conn:
+        command.upgrade(alembic_config(conn), "d5b6278a987a")
+        conn.exec_driver_sql(
+            "INSERT INTO users (id, username, password_hash, is_active, created_at) VALUES (1, 'owner', '!', 1, '2026-12-01')"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO broker_accounts (id, user_id, broker, label, options, status, created_at, updated_at) "
+            "VALUES (1, 1, 'paper', 'Paper', '{}', 'active', '2026-12-01', '2026-12-01')"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO strategy_instances (id, account_id, deployment_key, strategy, label, symbol, timeframe, "
+            "params, status, quantity, max_order_qty, max_position, max_orders_per_day, created_at, updated_at) "
+            "VALUES (1, 1, 'breakout', 'breakout', 'Breakout', 'NSE:SBIN-EQ', '1m', '{}', 'stopped', 1, 1, 1, 1, "
+            "'2026-12-01', '2026-12-01')"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO strategy_signals (id, instance_id, at, symbol, side, quantity, outcome) "
+            "VALUES (1, 1, '2026-12-01', 'NSE:SBIN-EQ', 'BUY', 1, 'placed')"
+        )
+
+    init(path)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT id, launch_key FROM strategy_instances").fetchall() == [(1, "")]
+        assert conn.execute("SELECT id, instance_id FROM strategy_signals").fetchall() == [(1, 1)]
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()

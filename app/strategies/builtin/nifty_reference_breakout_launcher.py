@@ -5,13 +5,15 @@ from math import ceil, floor, isfinite
 from app.brokers import OrderError
 from app.brokers.base import OptionContract
 from app.core.market import IST
-from app.strategies.base import MARKET_OPEN, OPENING_EXECUTION_BROKERS, Strategy, Tick
-from app.strategies.opening_option_pairs import NIFTY_SPOT
+from app.strategies.base import OPENING_EXECUTION_BROKERS, Strategy, Tick
+from app.strategies.opening_option_pairs import NIFTY_SPOT, round_atm_strike
 
 NIFTY_REFERENCE_BREAKOUT_LAUNCHER_KEY = "nifty-reference-breakout-launcher"
 LEVEL_STEP = 50
 ITM_POINTS = 200
+LAUNCH_START = time(13, 30)
 MARKET_CLOSE = time(15, 30)
+OPENING_LAUNCH_DAY = "opening_launch_day"
 
 
 def crossed_levels(previous: float, current: float) -> tuple[int, ...]:
@@ -44,7 +46,7 @@ def matching_pairs(
 
 class NiftyReferenceBreakoutLauncher(Strategy):
     name = "nifty_reference_breakout_launcher"
-    description = "Starts a Reference Line Breakout on the 200-point ITM NIFTY call and put at each 50-point index crossing."
+    description = "Starts 200-point ITM NIFTY option breakouts from 1:30 p.m. IST, then follows 50-point index crossings."
     tags = ("NIFTY Options", "Live ticks")
     timeframes = ("1m",)
     default_timeframe = "1m"
@@ -61,13 +63,14 @@ class NiftyReferenceBreakoutLauncher(Strategy):
     def rules(cls, params: Strategy.Params) -> list[dict]:
         return [
             {"kind": "filter", "title": "Watch NIFTY 50", "conditions": [
-                "Use live index ticks during the regular session. Observe the first price before looking for a crossing.",
-                "Handle every multiple of 50 reached from either direction.",
+                "Use the first live NIFTY price at or after 1:30 p.m. IST for the first pair.",
+                "From the next tick through the regular session close, use every multiple of 50 crossed in either direction.",
             ]},
             {"kind": "entry_long", "title": "Start the option strategies", "conditions": [
-                "On the nearest expiry, select the call 200 points below the crossed level and the put 200 points above it.",
+                "Round the initial price or crossed level to the nearest 100, rounding halfway levels up.",
+                "On the nearest expiry, select the call 200 points below that rounded level and the put 200 points above it.",
                 "Use each option’s last traded price as its reference. Start each new Reference Line Breakout instance with one lot.",
-                "Skip contracts that already have a Reference Line Breakout instance on the account.",
+                "Each launch creates separate instances with fresh option prices, including repeated selections of the same contract.",
             ]},
             {"kind": "risk", "title": "Manage the option instances", "conditions": [
                 "Each option trades independently under its own Reference Line Breakout rules.",
@@ -77,28 +80,38 @@ class NiftyReferenceBreakoutLauncher(Strategy):
 
     async def on_start(self) -> None:
         self._previous: Tick | None = None
+        self._opening_day = self.ctx.strategy_state.get(OPENING_LAUNCH_DAY)
 
     async def on_tick(self, tick: Tick) -> None:
         at = tick.at.astimezone(IST)
         if (
             tick.symbol != self.ctx.symbol or not isfinite(tick.price) or tick.price <= 0
-            or not MARKET_OPEN <= at.time() < MARKET_CLOSE
+            or not LAUNCH_START <= at.time() < MARKET_CLOSE
         ):
             return
         previous = self._previous
         if previous is not None and tick.at < previous.at:
             return
         self._previous = tick
-        if previous is None or previous.at.astimezone(IST).date() != at.date():
+        day = at.date()
+        opening = self._opening_day != day.isoformat()
+        if opening:
+            levels = (tick.price,)
+        elif previous is not None and previous.at.astimezone(IST).date() == day:
+            levels = crossed_levels(previous.price, tick.price)
+        else:
             return
-        levels = crossed_levels(previous.price, tick.price)
-        if not levels:
+        rounded_levels = tuple(dict.fromkeys(round_atm_strike(level) for level in levels))
+        if not rounded_levels:
             return
         try:
-            pairs = matching_pairs(await self.ctx.option_contracts(), levels, at.date())
-            if missing := [level for level in levels if level not in pairs]:
+            pairs = matching_pairs(await self.ctx.option_contracts(), rounded_levels, day)
+            if missing := [level for level in rounded_levels if level not in pairs]:
                 self.ctx.log(f"No exact 200-point ITM pair on the nearest expiry for {missing}")
             if pairs:
-                await self.ctx.launch_reference_breakouts(pairs)
+                await self.ctx.launch_reference_breakouts(pairs, opening_day=day if opening else None)
         except OrderError as exc:
             self.ctx.log(f"Could not launch Reference Line Breakouts: {exc}")
+        if opening:
+            self._opening_day = day.isoformat()
+            await self.ctx.save_strategy_state(self.ctx.strategy_state | {OPENING_LAUNCH_DAY: self._opening_day})

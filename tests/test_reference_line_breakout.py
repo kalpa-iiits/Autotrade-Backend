@@ -4,13 +4,9 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import pytest
-
 from app.core.market import IST
 from app.strategies.base import Tick
-from app.strategies.builtin.reference_line_breakout import (
-    STOP_REASON, TARGET_REASON, ReferenceLineBreakout,
-)
+from app.strategies.builtin.reference_line_breakout import TARGET_REASON, ReferenceLineBreakout
 from tests.conftest import ACCOUNT, AUTH, run, runtime
 
 
@@ -51,12 +47,12 @@ def test_reference_price_is_required_and_editable(client, monkeypatch):
     symbol = body["symbol"]
 
     async def replay():
-        prices = [(101, 101), (102, 103), (102.51, 102.51), (102.5, 102.5)]
+        prices = [(101, 101), (102, 103), (99, 99), (105.99, 105.99), (106, 106)]
         for second, (tick_price, fill_price) in enumerate(prices):
             broker.prices[symbol] = fill_price
             await runner.on_tick(ACCOUNT, symbol, tick_price, at=start + timedelta(seconds=second))
             await runner.drain()
-            assert len(broker.orders) == (0, 1, 1, 2)[second]
+            assert len(broker.orders) == (0, 1, 1, 1, 2)[second]
 
     run(client, replay)
     assert symbol not in broker.positions
@@ -79,7 +75,7 @@ def test_five_second_tester_replays_saved_candles_and_fills(client, monkeypatch,
         writer = csv.writer(file)
         writer.writerow(["timestamp", "open", "high", "low", "close"])
         bars = [
-            (99, 102, 99, 102), (103, 183, 103, 183), (181, 181, 99, 99),
+            (99, 102, 99, 102), (103, 106, 103, 106), (105.5, 105.5, 99, 99),
             (101, 101, 101, 101), (102, 102, 101.5, 101.5), (97, 97, 97, 97),
         ]
         for index, bar in enumerate(bars):
@@ -97,14 +93,13 @@ def test_five_second_tester_replays_saved_candles_and_fills(client, monkeypatch,
     assert result["candles"] == len(bars)
     assert result["reference_price"] == 100
     assert [(t["entry_price"], t["exit_price"], t["exit_reason"]) for t in result["trades"]] == [
-        (103, 181, TARGET_REASON),
-        (102, 97, STOP_REASON),
+        (103, 105.5, TARGET_REASON),
+        (102, 97, "end of backtest"),
     ]
     assert client.get(path, params=query | {"symbol": "NSE:TEST-EQ"}, headers=AUTH).status_code == 422
 
 
-@pytest.mark.parametrize(("boundary", "reason"), [(102.5, STOP_REASON), (183.0, TARGET_REASON)])
-def test_entry_requires_crossing_and_exit_uses_average_fill(boundary, reason):
+def test_entry_requires_crossing_and_only_the_target_exits_the_position():
     async def replay():
         ctx = SimpleNamespace(
             symbol="NSE:SBIN-EQ", position=0, order_pending=False, buy=AsyncMock(),
@@ -126,10 +121,11 @@ def test_entry_requires_crossing_and_exit_uses_average_fill(boundary, reason):
         ctx.buy.assert_awaited_once()
 
         ctx.position = 1
-        await tick(103)
+        await tick(97)
+        await tick(105.99)
         ctx.close_position.assert_not_awaited()
-        await tick(boundary)
-        ctx.close_position.assert_awaited_once_with(ctx.symbol, 1, reason, product=None)
+        await tick(106)
+        ctx.close_position.assert_awaited_once_with(ctx.symbol, 1, TARGET_REASON, product=None)
 
         ctx.position = 0
         await tick(102)

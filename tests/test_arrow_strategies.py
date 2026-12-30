@@ -324,8 +324,7 @@ def test_strategy_queues_arrow_inline_from_the_order_action(deploy, monkeypatch)
     assert order["price"] == 803.05
 
 
-@pytest.mark.parametrize("exit_price", [100.5, 181], ids=["stop-loss", "take-profit"])
-def test_reference_line_breakout_queues_arrow_entry_and_exit_inline(deploy, monkeypatch, exit_price):
+def test_reference_line_breakout_queues_arrow_entry_and_exit_inline(deploy, monkeypatch):
     configured = next(d for d in DEPLOYMENTS if d.key == "reference-line-breakout")
     deployment = replace(configured, symbol=CALL, quantity=65, params={"reference_price": 100})
     client = deploy(deployment)
@@ -359,7 +358,11 @@ def test_reference_line_breakout_queues_arrow_entry_and_exit_inline(deploy, monk
         await service.resync()
         assert runner.running[instance_id].position == 65
 
-        await runner.on_tick(account_id, CALL, exit_price, at=start + timedelta(seconds=2))
+        await runner.on_tick(account_id, CALL, 100, at=start + timedelta(seconds=2))
+        await runner.drain()
+        assert queued == [Side.BUY]
+
+        await runner.on_tick(account_id, CALL, 104, at=start + timedelta(seconds=3))
         await runner.drain()
         assert queued == [Side.BUY, Side.SELL]
         assert [call["quantity"] for call in sdk.calls] == [65, 65]

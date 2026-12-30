@@ -18,7 +18,10 @@ class StrategyInstance(Base):
 
     __tablename__ = "strategy_instances"
     __table_args__ = (
-        UniqueConstraint("account_id", "deployment_key", "symbol", "timeframe", name="uq_strategy_instance_target"),
+        UniqueConstraint(
+            "account_id", "deployment_key", "symbol", "timeframe", "launch_key",
+            name="uq_strategy_instance_target",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -28,6 +31,8 @@ class StrategyInstance(Base):
     label: Mapped[str] = mapped_column(String(128))
     symbol: Mapped[str] = mapped_column(String(64))
     timeframe: Mapped[str] = mapped_column(String(8))  # key of TIMEFRAMES, e.g. "1m"
+    # Manual instances use an empty key. Children of an automatic launch share its key.
+    launch_key: Mapped[str] = mapped_column(String(64), default="", server_default="")
     params: Mapped[dict] = mapped_column(JSON, default=dict)
     # Durable, strategy-owned checkpoint. Strategies update this only when decision state
     # changes (for example a trailing stop ratchets), never for ordinary market ticks.

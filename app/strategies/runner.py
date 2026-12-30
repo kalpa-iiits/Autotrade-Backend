@@ -36,10 +36,11 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from math import isfinite
 from time import monotonic, monotonic_ns, thread_time_ns
 from typing import TYPE_CHECKING
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import case, func, literal, or_, select, update
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.brokers import OrderError
 from app.brokers.base import Depth, OptionContract, OptionGreeks
@@ -1193,8 +1194,10 @@ class StrategyContext:
             raise OrderError("Broker account not available")
         return await service.require().get_option_contracts(self.symbol)
 
-    async def launch_reference_breakouts(self, pairs: dict[int, tuple[OptionContract, OptionContract]]) -> None:
-        await self._runner.launch_reference_breakouts(self._inst, pairs)
+    async def launch_reference_breakouts(
+        self, pairs: dict[int, tuple[OptionContract, OptionContract]], *, opening_day: date | None = None,
+    ) -> None:
+        await self._runner.launch_reference_breakouts(self._inst, pairs, opening_day=opening_day)
 
     async def listed_nifty_option(self, symbol: str) -> OptionContract | None:
         service = self._runner.service(self._inst.account_id)
@@ -3622,53 +3625,50 @@ class StrategyRunner:
 
     async def launch_reference_breakouts(
         self, launcher: RunningInstance, pairs: dict[int, tuple[OptionContract, OptionContract]],
+        *, opening_day: date | None = None,
     ) -> None:
-        """Create and start a same-account breakout once per selected contract."""
+        """Create and start an independent same-account breakout for each contract on each launch."""
         dep = self.deployments.get(REFERENCE_LINE_BREAKOUT_KEY)
         service = self.service(launcher.account_id)
         if dep is None or service is None:
             raise OrderError("Reference Line Breakout or the broker account is unavailable")
         symbols = {contract.symbol for pair in pairs.values() for contract in pair}
-        existing = select(StrategyInstance.symbol).where(
-            StrategyInstance.account_id == launcher.account_id,
-            StrategyInstance.deployment_key == dep.key,
-            StrategyInstance.symbol.in_(symbols),
-        )
-        async with db.session() as session:
-            missing = symbols - set(await session.scalars(existing))
-        if not missing:
-            return
-        prices = {symbol: price for symbol, price in (await service.require().get_quotes(sorted(missing))).items()
+        prices = {symbol: price for symbol, price in (await service.require().get_quotes(sorted(symbols))).items()
                   if isfinite(price) and price > 0}
+        opening_key = f"opening-{launcher.id}-{opening_day.isoformat()}" if opening_day else None
 
         async with self.instance_start_lock(launcher.id):
             if self.running.get(launcher.id) is not launcher or self._shutting_down:
                 return
             children: list[StrategyInstance] = []
             async with db.session() as session, session.begin():
-                missing = symbols - set(await session.scalars(existing))
+                if opening_key is not None and await session.scalar(
+                    select(StrategyInstance.id).where(
+                        StrategyInstance.account_id == launcher.account_id,
+                        StrategyInstance.deployment_key == dep.key,
+                        StrategyInstance.launch_key == opening_key,
+                    ).limit(1)
+                ) is not None:
+                    # A restart can happen after the children are committed but before the
+                    # launcher saves its daily checkpoint.
+                    return
                 for level, pair in pairs.items():
-                    new_symbols = [contract.symbol for contract in pair if contract.symbol in missing]
-                    if any(symbol not in prices for symbol in new_symbols):
+                    if any(contract.symbol not in prices for contract in pair):
                         log.warning("Strategy %s: missing option CMP for NIFTY level %s", launcher.id, level)
                         continue
-                    for symbol in new_symbols:
+                    launch_key = opening_key or uuid4().hex
+                    for contract in pair:
+                        symbol = contract.symbol
                         params = dep.params_with_overrides({"reference_price": prices[symbol]})
+                        # Persist the start intent with the row so a process restart can
+                        # resume it through the normal strategy reconciliation path.
                         child = StrategyInstance(
                             account_id=launcher.account_id, deployment_key=dep.key, symbol=symbol,
+                            launch_key=launch_key, status="running",
                             timeframe=dep.timeframe, **(dep.settings() | {"params": params.model_dump(mode="json")}),
                         )
-                        try:
-                            async with session.begin_nested():
-                                session.add(child)
-                                await session.flush()
-                        except IntegrityError:
-                            # A user may add the same contract while quotes are being fetched.
-                            if symbol not in (await session.scalars(existing)).all():
-                                raise
-                        else:
-                            children.append(child)
-                        missing.discard(symbol)
+                        session.add(child)
+                        children.append(child)
             for child in children:
                 try:
                     await self.start(child.id)

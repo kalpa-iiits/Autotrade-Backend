@@ -346,13 +346,14 @@ async def _check_symbol(
 
 
 async def _conflict(account_id: int, deployment_key: str, symbol: str, timeframe: str,
-                    exclude_id: int | None = None):
+                    exclude_id: int | None = None, *, launch_key: str = ""):
     async with db.session() as s:
         row = await s.scalar(select(StrategyInstance).where(
             StrategyInstance.account_id == account_id,
             StrategyInstance.deployment_key == deployment_key,
             StrategyInstance.symbol == symbol,
             StrategyInstance.timeframe == timeframe,
+            StrategyInstance.launch_key == launch_key,
         ))
     return row if row is not None and row.id != exclude_id else None
 
@@ -987,7 +988,9 @@ async def _update_instance(runner: StrategyRunner, row: StrategyInstance, body: 
         await _check_symbol(runner, row.account_id, symbol, row.deployment_key)
         if symbol != row.symbol else None
     )
-    other = await _conflict(row.account_id, row.deployment_key, symbol, timeframe, exclude_id=instance_id)
+    other = await _conflict(
+        row.account_id, row.deployment_key, symbol, timeframe, exclude_id=instance_id, launch_key=row.launch_key,
+    )
     if other is not None:
         raise HTTPException(status.HTTP_409_CONFLICT,
                             f"Instance #{other.id} ({other.status}) already uses {symbol} {timeframe}")
