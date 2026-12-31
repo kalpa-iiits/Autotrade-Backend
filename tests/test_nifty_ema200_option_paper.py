@@ -182,7 +182,7 @@ def test_paper_option_instance_can_be_added_stopped(deploy):
     assert instance["symbol"] == NIFTY_SPOT
 
 
-def test_vwap_paper_confirms_a_15_minute_option_close_and_takes_profit_intrabar(monkeypatch):
+def test_vwap_arrow_confirms_a_15_minute_option_close_and_takes_profit_intrabar(monkeypatch):
     selection = datetime(2026, 12, 29, 9, 16, tzinfo=IST)
     opened = selection - timedelta(minutes=1)
     first, second, third = (opened + timedelta(minutes=i) for i in (15, 30, 45))
@@ -204,7 +204,7 @@ def test_vwap_paper_confirms_a_15_minute_option_close_and_takes_profit_intrabar(
         history=history, option_quantity=lambda lot: lot, log=lambda msg: None,
         buy=AsyncMock(), sell=AsyncMock(), close_position=AsyncMock(), save_strategy_state=AsyncMock(),
     )
-    strategy = paper.NiftyVwapOptionPaper(paper.NiftyVwapOptionPaper.Params(), ctx, 900)
+    strategy = paper.NiftyVwapOptionArrow(paper.NiftyVwapOptionArrow.Params(), ctx, 900)
 
     async def tick(at, price, volume):
         clock[0] = at
@@ -233,16 +233,45 @@ def test_vwap_paper_confirms_a_15_minute_option_close_and_takes_profit_intrabar(
     asyncio.run(run_paper())
 
 
-def test_vwap_option_paper_can_start_with_the_requested_defaults(deploy):
+def test_vwap_arrow_configures_on_arrow_with_the_requested_defaults(deploy, monkeypatch):
     from app.strategies.deployments import DEPLOYMENTS
-    from tests.test_strategies import start_strategy
+    from tests.conftest import ACCOUNT, AUTH, run
+    from tests.test_arrow_strategies import connect_arrow
+    from tests.test_strategies import ensure_instance
 
-    dep = next(item for item in DEPLOYMENTS if item.key == "nifty-vwap-15m-options-paper")
+    dep = next(item for item in DEPLOYMENTS if item.key == "nifty-vwap-15m-options-arrow")
     client = deploy(dep)
-    instance = start_strategy(client, dep.key)
-    assert instance["status"] == "running"
+    account_id, sdk, _ = connect_arrow(client, monkeypatch)
+    run(client, ensure_instance, dep, account_id)
+    rows = client.get("/api/strategies", headers=AUTH, params={"account_id": account_id}).json()["strategies"]
+    instance, = [row for row in rows if row["deployment_key"] == dep.key]
+    assert instance["status"] == "stopped"
     assert instance["timeframe"] == "15m"
     assert instance["quantity"] == 65
     assert instance["params"]["take_profit_points"] == 120
     assert instance["params"]["daily_profit_points"] == 200
     assert instance["params"]["daily_trade_cap"] == 200
+    rows = client.get("/api/strategies", headers=AUTH, params={"account_id": ACCOUNT}).json()["strategies"]
+    paper_instance, = [row for row in rows if row["deployment_key"] == dep.key]
+    refused = client.post(f"/api/strategies/{paper_instance['id']}/start", headers=AUTH)
+    assert refused.status_code == 409 and "ARROW" in refused.json()["detail"]
+    assert not sdk.calls
+
+
+def test_arrow_vwap_squares_off_at_1520():
+    at = datetime(2026, 12, 29, 15, 20, tzinfo=IST)
+    symbol = "NFO:NIFTY29DEC26C25100"
+    ctx = SimpleNamespace(
+        positions={symbol: 65}, order_pending=False, pending_order_symbols=set(), strategy_state={},
+        dropped_ticks=0, session_order_fills=AsyncMock(return_value=[("filled", symbol, Side.BUY, 65, 100)]),
+        preselect_option_symbols=AsyncMock(), close_position=AsyncMock(),
+    )
+    strategy = paper.NiftyVwapOptionArrow(paper.NiftyVwapOptionArrow.Params(), ctx, 900)
+
+    async def square_off():
+        await strategy._new_day(at.date())
+        await strategy.on_clock(at)
+        ctx.close_position.assert_awaited_once()
+        assert ctx.close_position.call_args.args == (symbol, 65, paper.SESSION_EXIT)
+
+    asyncio.run(square_off())

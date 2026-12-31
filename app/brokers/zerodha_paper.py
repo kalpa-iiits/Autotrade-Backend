@@ -91,7 +91,7 @@ class ZerodhaPaperBroker(PaperBroker):
         return {symbol: rows[key] for symbol, key in mapped.items() if key in rows}
 
     async def _price_loop(self) -> None:
-        last_ticks: dict[str, tuple[datetime, float, int | None]] = {}
+        last_ticks: dict[str, tuple[datetime, float]] = {}
         while True:
             watched = self._subscribed | self.positions.keys() | {
                 order.symbol for order in self.orders.values() if order.status == OrderStatus.OPEN
@@ -111,15 +111,10 @@ class ZerodhaPaperBroker(PaperBroker):
                     await self._match_limit_orders(
                         {symbol: price for symbol, (_, price) in ticks.items()}, observed_after=started_at,
                     )
-                    published = {}
                     for symbol, (timestamp, price) in ticks.items():
-                        volume = quotes[symbol].get("volume")
-                        traded_volume = volume if type(volume) is int and volume >= 0 else None
-                        published[symbol] = (timestamp, price, traded_volume)
-                        if last_ticks.get(symbol) != published[symbol]:
-                            await self._emit_tick(symbol, price, traded_epoch=int(timestamp.timestamp()),
-                                                  traded_volume=traded_volume)
-                    last_ticks = published
+                        if last_ticks.get(symbol) != (timestamp, price):
+                            await self._emit_tick(symbol, price, traded_epoch=int(timestamp.timestamp()))
+                    last_ticks = ticks
                 except OrderError as exc:
                     self.stream_error = str(exc)
                     self._last_quotes = {}

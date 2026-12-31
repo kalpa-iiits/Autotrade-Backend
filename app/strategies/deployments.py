@@ -20,7 +20,7 @@ from app.strategies.builtin.nifty_0922_auto_options import Nifty0922AutoOptionBr
 from app.strategies.builtin.nifty_adaptive_premium_reset_13l import (
     NiftyAdaptivePremiumReset13LStrategy,
 )
-from app.strategies.builtin.nifty_ema200_option_paper import NiftyVwapOptionPaper
+from app.strategies.builtin.nifty_ema200_option_paper import NiftyVwapOptionArrow
 from app.strategies.builtin.nifty_ema200_tp28 import NiftyEma200Tp28
 from app.strategies.builtin.nifty_open_reference_futures import (
     EMA_PERIOD as OPEN_REFERENCE_EMA_PERIOD,
@@ -190,9 +190,9 @@ DEPLOYMENTS: list[Deployment] = [
         backtest_timeframes=(*NiftyEma200Tp28.timeframes, "10m", "15m", "30m", "60m"),
     ),
     Deployment(
-        key="nifty-vwap-15m-options-paper",
-        label="NIFTY 15m VWAP · Long Only · ITM CE + PE",
-        strategy=NiftyVwapOptionPaper,
+        key="nifty-vwap-15m-options-arrow",
+        label="NIFTY 15m VWAP · Long Only · Arrow",
+        strategy=NiftyVwapOptionArrow,
         symbol=NIFTY_SPOT,
         quantity=65,
         max_order_qty=65,

@@ -148,8 +148,8 @@ def test_arrow_book_updates_do_not_republish_a_trade():
     feed._on_tick(trade)
     feed._on_tick(trade | {"bid_px": [26515]})
     feed._on_tick(packet | {"volume": 10_130, "ltt": packet["ltt"] - 1})
-    assert [(s, price, traded) for s, price, _, traded in trades] == [
-        (symbol, 265.40, packet["ltt"]),
+    assert [(s, price, traded, volume) for s, price, _, traded, volume in trades] == [
+        (symbol, 265.40, packet["ltt"], 10_065),
     ]
     feed._on_tick(trade | {"volume": 10_130})
     assert len(trades) == 2  # Another fill at the same price and second is a new trade.

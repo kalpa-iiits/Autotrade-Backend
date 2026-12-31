@@ -2,7 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from math import isfinite
 
 from app.brokers import OrderError
@@ -89,6 +89,7 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
     # Use the paper broker's market fills for the next quote instead of the live option limit chaser.
     manages_limit_orders = True
     reference_name = "EMA"
+    close_at = SESSION_END
 
     @classmethod
     def fixed_quantity_for_timeframe(cls, timeframe: str) -> None:
@@ -205,10 +206,11 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
     async def _advance(self, now: datetime) -> None:
         if now.date() != self.day:
             await self._new_day(now.date())
-        end = datetime.combine(self.day, SESSION_END, IST)
-        if now.time() < TRADE_START or now >= end + 3 * BAR_LENGTH:
+        end = datetime.combine(self.day, self.close_at, IST)
+        last_attempt = datetime.combine(self.day, SESSION_END, IST) + 3 * BAR_LENGTH
+        if now.time() < TRADE_START or now >= last_attempt:
             return
-        if self.pending_entry and now >= self.pending_entry[1].deadline:
+        if self.pending_entry and now >= min(end, self.pending_entry[1].deadline):
             self.pending_entry = None
         if self.ctx.dropped_ticks != self.dropped_ticks:
             self.exit_reason = RECOVERY_EXIT if self.ctx.positions else None
@@ -308,19 +310,26 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
                      submit_before=signal.deadline)
 
 
-class NiftyVwapOptionPaper(NiftyEma200OptionPaper):
+class NiftyVwapOptionArrow(NiftyEma200OptionPaper):
     class Params(NiftyEma200OptionPaper.Params):
         take_profit_points: TakeProfitPoints = 120
         daily_profit_points: DailyProfitPoints = 200
         daily_trade_cap: DailyTradeCap = 200
 
-    name = "nifty_vwap_option_paper"
-    description = "Paper-trade long entries in NIFTY's 200-point ITM CE and PE using each contract's session VWAP."
-    tags = ("NIFTY Options", "VWAP", "Paper")
+    name = "nifty_vwap_option_arrow"
+    description = "Buy NIFTY's 200-point ITM CE or PE on Arrow using each contract's 15-minute session VWAP."
+    tags = ("NIFTY Options", "VWAP", "Arrow")
     timeframes = ("15m",)
     default_timeframe = "15m"
     reference_name = "VWAP"
     long_only = True
+    paper_only = False
+    required_execution_brokers = ("arrow",)
+    manages_limit_orders = False
+    close_at = time(15, 20)
+    backtest_option_note = (
+        "Each option uses its own 15-minute session VWAP. Arrow execution squares off from 15:20 IST."
+    )
 
     @classmethod
     def rules(cls, params: Params) -> list[dict]:
@@ -331,7 +340,7 @@ class NiftyVwapOptionPaper(NiftyEma200OptionPaper):
             ]},
             {"kind": "exit", "title": "Intrabar target and VWAP exit", "conditions": [
                 f"Take profit intrabar at +{params.take_profit_points:g} points.",
-                "Exit on a 15-minute close below the option's session VWAP or at the session close.",
+                f"Exit on a 15-minute close below the option's session VWAP. Square off from {cls.close_at:%H:%M} IST.",
                 params.daily_limits.goal_rule(paired=True),
                 params.daily_limits.cap_rule(paired=True, long_only=True),
             ]},

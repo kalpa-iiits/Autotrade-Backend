@@ -216,7 +216,7 @@ class ArrowBroker(Broker):
         self._symbols: set[str] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._updates: asyncio.Queue[dict] = asyncio.Queue()
-        self._ticks: asyncio.Queue[tuple[str, float, int, int | None]] = asyncio.Queue(maxsize=2048)
+        self._ticks: asyncio.Queue[tuple[str, float, int, int | None, int | None]] = asyncio.Queue(maxsize=2048)
         self._dropped_ticks = 0
         self._tasks: list[asyncio.Task] = []
         self._order_connected = False
@@ -364,25 +364,25 @@ class ArrowBroker(Broker):
             finally:
                 self._updates.task_done()
 
-    def _on_tick(self, symbol: str, price: float, received: int, traded: int | None) -> None:
-        self._schedule(self._dispatch_tick, symbol, price, received, traded)
+    def _on_tick(self, symbol: str, price: float, received: int, traded: int | None, volume: int | None = None) -> None:
+        self._schedule(self._dispatch_tick, symbol, price, received, traded, volume)
 
-    def _dispatch_tick(self, symbol: str, price: float, received: int, traded: int | None) -> None:
+    def _dispatch_tick(self, symbol: str, price: float, received: int, traded: int | None, volume: int | None = None) -> None:
         if self._loop is None or symbol not in self._symbols:
             return
         if self._ticks.full():
             self._ticks.get_nowait()
             self._ticks.task_done()
             self._dropped_ticks += 1
-        self._ticks.put_nowait((symbol, price, received, traded))
+        self._ticks.put_nowait((symbol, price, received, traded, volume))
 
     async def _consume_ticks(self) -> None:
         processed = 0
         while True:
-            symbol, price, received, traded = await self._ticks.get()
+            symbol, price, received, traded, volume = await self._ticks.get()
             try:
                 if symbol in self._symbols and monotonic_ns() - received <= 1_000_000_000:
-                    await self._emit_tick(symbol, price, received_ns=received, traded_epoch=traded)
+                    await self._emit_tick(symbol, price, received_ns=received, traded_epoch=traded, traded_volume=volume)
             except Exception:
                 log.exception("Could not dispatch Arrow tick")
             finally:

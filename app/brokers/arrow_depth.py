@@ -77,7 +77,7 @@ class ArrowDepthFeed:
     def __init__(
         self, app_id: str, access_token: str,
         resolve: Callable[[set[str]], Awaitable[dict[str, Token]]],
-        on_tick: Callable[[str, float, int, int | None], None] | None = None,
+        on_tick: Callable[[str, float, int, int | None, int | None], None] | None = None,
     ) -> None:
         self._app_id = app_id
         self._access_token = access_token
@@ -204,7 +204,8 @@ class ArrowDepthFeed:
                     self._last_trades[symbol] = traded, volume
                     publish = previous_trade is not None and not new_session
         if publish and self._publish_tick is not None and monotonic() - received <= 1:
-            self._publish_tick(symbol, price, round(received * 1e9), traded or None)
+            self._publish_tick(symbol, price, round(received * 1e9), traded or None,
+                               volume if type(volume) is int and volume > 0 else None)
 
     @staticmethod
     def _send(socket: ArrowSocket, changed: set[Token], *, subscribe: bool) -> None:
