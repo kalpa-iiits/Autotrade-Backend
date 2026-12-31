@@ -23,7 +23,7 @@ from app.brokers import Broker, OrderError
 from app.brokers.base import Candle, OptionContract
 from app.strategies.backtest_execution import BacktestExecution, adverse_price
 from app.strategies.base import TIMEFRAMES, Bar, Tick
-from app.strategies.deployment import Deployment
+from app.strategies.deployment import BacktestReference, Deployment
 
 IST = ZoneInfo("Asia/Kolkata")
 DEFAULT_DAYS = 365  # range when none is given: the last year
@@ -452,7 +452,7 @@ def _aggregate(candles: list[Candle], seconds: int, offset_seconds: int = 0, *, 
                 out.append(current)
             bucket = next_bucket
             start = datetime.fromtimestamp(next_bucket * seconds + offset_seconds, tz=c.start.tzinfo)
-            current = Candle(start, c.open, c.high, c.low, c.close)
+            current = Candle(start, c.open, c.high, c.low, c.close, c.volume)
         else:
             current = Candle(current.start, current.open, max(current.high, c.high),
                              min(current.low, c.low), c.close, current.volume + c.volume)
@@ -577,6 +577,7 @@ class Run:
     ema_length: int | None = None
     daily_profit_points: float | None = None
     daily_trade_cap: int | None = None
+    backtest_reference: BacktestReference | None = None
     reference_price: float | None = None
 
     def report(self, *, gross_only: bool = False) -> dict:
@@ -593,6 +594,7 @@ class Run:
             **({"ema_length": self.ema_length} if self.ema_length is not None else {}),
             **({"daily_profit_points": self.daily_profit_points} if self.daily_profit_points is not None else {}),
             **({"daily_trade_cap": self.daily_trade_cap} if self.daily_trade_cap is not None else {}),
+            **({"backtest_reference": self.backtest_reference} if self.backtest_reference is not None else {}),
             **({"reference_price": self.reference_price} if self.reference_price is not None else {}),
             "option_expiry": self.option_expiry.isoformat() if self.option_expiry else None,
             "option_lots": self.option_lots,
@@ -797,7 +799,7 @@ class Backtester:
             end = min(end, option_expiry)
             # Replay signals in single units. Actual option sizing is in whole lots.
             fixed_quantity = 1
-        key = (account_id, dep.key, repr(dep.settings()),
+        key = (account_id, dep.key, repr(dep.settings()), dep.backtest_reference,
                symbol, timeframe, start, end, capital, size_pct, fixed_quantity, today, option_expiry, option_lots)
         if key in self._results:
             self._results.move_to_end(key)

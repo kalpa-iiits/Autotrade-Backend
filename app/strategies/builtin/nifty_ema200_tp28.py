@@ -1,4 +1,4 @@
-"""Close-confirmed NIFTY 50 EMA strategy with long and short paper execution."""
+"""Close-confirmed NIFTY 50 EMA strategy with long-only paper execution."""
 
 import asyncio
 from collections import Counter
@@ -12,7 +12,7 @@ from app.orders.schemas import Order, Side
 from app.strategies.backtest import IST, BacktestCoverageError, BacktestError, Run, Simulation, _aggregate
 from app.strategies.base import MARKET_OPEN, TIMEFRAMES, Bar, Strategy, Tick
 from app.strategies.deployment import DailyProfitPoints, DailyTradeCap, Deployment, EmaLength, TakeProfitPoints
-from app.strategies.nifty_spot_seconds import fyers_history_symbol, load_instrument_seconds
+from app.strategies.nifty_spot_seconds import fyers_history_symbol, has_volume, load_instrument_seconds
 from app.strategies.opening_option_pairs import NIFTY_SPOT
 
 BAR_LENGTH = timedelta(seconds=5)
@@ -27,26 +27,35 @@ DAILY_GOAL = 100
 MAX_TRADES_PER_DAY = 50
 SESSION_EXIT = "Regular session close"
 HALT_DAY = "ema200_tp28_halt_day"
-PROFIT_EXIT_ASSUMPTION = (
-    "Intrabar profit exits use the five-second high for longs and low for shorts. "
+PROFIT_FILL_ASSUMPTION = (
     "Fills use the first applicable target level, or the recorded open if it gaps past a target. "
     "Touches after the open are timestamped at the candle close because the exact tick time is unavailable."
 )
+PROFIT_EXIT_ASSUMPTION = (
+    "Intrabar profit exits use the five-second high for longs and low for shorts. " + PROFIT_FILL_ASSUMPTION
+)
+LONG_PROFIT_EXIT_ASSUMPTION = "Intrabar profit exits use the five-second high. " + PROFIT_FILL_ASSUMPTION
+VWAP_ASSUMPTION = (
+    "Session VWAP resets at 09:15 IST and uses each completed signal candle's typical price "
+    "(the average of high, low and close) weighted by volume."
+)
 
 
-def entry_reason(side: int, ema_length: int, seconds: int = 5) -> str:
+def entry_reason(side: int, ema_length: int, seconds: int = 5, *, vwap: bool = False) -> str:
     direction = "above" if side > 0 else "below"
-    return f"{BAR_LABELS[seconds]} close crossed {direction} EMA {ema_length}"
+    reference = "VWAP" if vwap else f"EMA {ema_length}"
+    return f"{BAR_LABELS[seconds]} close crossed {direction} {reference}"
 
 
-def ema_exit_reason(position: int, ema_length: int, seconds: int = 5) -> str:
+def reference_exit_reason(position: int, ema_length: int, seconds: int = 5, *, vwap: bool = False) -> str:
     direction = "below" if position > 0 else "above"
-    return f"{BAR_LABELS[seconds]} close {direction} EMA {ema_length}"
+    reference = "VWAP" if vwap else f"EMA {ema_length}"
+    return f"{BAR_LABELS[seconds]} close {direction} {reference}"
 
 
 ENTRY_REASONS = {side: entry_reason(side, EMA_PERIOD) for side in (1, -1)}
-EMA_EXIT = ema_exit_reason(1, EMA_PERIOD)
-SHORT_EMA_EXIT = ema_exit_reason(-1, EMA_PERIOD)
+EMA_EXIT = reference_exit_reason(1, EMA_PERIOD)
+SHORT_EMA_EXIT = reference_exit_reason(-1, EMA_PERIOD)
 
 
 def target_exit_reason(points: float) -> str:
@@ -79,12 +88,13 @@ class DailyLimits:
         scope = " across CE and PE" if paired else ""
         return f"Flatten and stop for the day when realized plus open profit{scope} reaches +{self.profit_points:g} points."
 
-    def cap_rule(self, paired: bool = False) -> str:
+    def cap_rule(self, paired: bool = False, *, long_only: bool = False) -> str:
         if self.trade_cap == 0:
             return "The daily entry cap is off."
         scope = " across CE and PE" if paired else ""
+        reversal = "" if long_only else "A reversal counts as a new entry. "
         return (f"Open at most {self.trade_cap} trades per IST session{scope}. "
-                "A reversal counts as a new entry. The final trade uses the normal exit rules.")
+                f"{reversal}The final trade uses the normal exit rules.")
 
 
 GOAL_EXIT = DailyLimits().goal_exit
@@ -104,6 +114,22 @@ def profit_exit(position: int, entry: float | None, realized: float, price: floa
 
 
 @dataclass
+class SessionVwap:
+    price_volume: float = 0.0
+    volume: float = 0.0
+
+    @property
+    def value(self) -> float | None:
+        return self.price_volume / self.volume if self.volume else None
+
+    def update(self, candle: Candle) -> None:
+        if isfinite(candle.volume) and candle.volume > 0:
+            typical_price = (candle.high + candle.low + candle.close) / 3
+            self.price_volume += typical_price * candle.volume
+            self.volume += candle.volume
+
+
+@dataclass
 class Session:
     day: date
     ema: float
@@ -117,14 +143,27 @@ class Session:
     ema_length: int = EMA_PERIOD
     limits: DailyLimits = DailyLimits()
     bar_seconds: int = 5
+    vwap: SessionVwap | None = None
 
     def observe_close(self, close: float) -> int:
         previous_ema = self.ema
         self.ema += 2 / (self.ema_length + 1) * (close - self.ema)
+        return self._crossover(close, previous_ema, self.ema)
+
+    def observe_candle(self, candle: Candle) -> int:
+        if self.vwap is None:
+            return self.observe_close(candle.close)
+        previous_vwap = self.vwap.value
+        self.vwap.update(candle)
+        return self._crossover(candle.close, previous_vwap, self.vwap.value)
+
+    def _crossover(self, close: float, previous: float | None, current: float | None) -> int:
         previous_close, self.previous_close = self.previous_close, close
-        if previous_close <= previous_ema and close > self.ema:
+        if previous is None or current is None:
+            return 0
+        if previous_close <= previous and close > current:
             return 1
-        if previous_close >= previous_ema and close < self.ema:
+        if previous_close >= previous and close < current:
             return -1
         return 0
 
@@ -142,15 +181,19 @@ class Session:
     def can_enter(self) -> bool:
         return not self.halted and self.limits.allows_entry(self.entries) and not self.limits.goal_reached(self.realized)
 
-    def decision(self, close: float, crossover: int, *, final_bar: bool) -> tuple[str | None, int]:
+    def decision(self, close: float, crossover: int, *, final_bar: bool, long_only: bool = False) -> tuple[str | None, int]:
         if self.halted or (not self.position and self.limits.goal_reached(self.realized)):
             self.halted = True
             return (self.limits.goal_exit if self.position else None), 0
         if final_bar:
             return (SESSION_EXIT if self.position else None), 0
+        if long_only and crossover < 0:
+            crossover = 0
         if self.position:
-            if self.position * (close - self.ema) < 0:
-                return ema_exit_reason(self.position, self.ema_length, self.bar_seconds), crossover
+            reference = self.ema if self.vwap is None else self.vwap.value
+            if reference is not None and self.position * (close - reference) < 0:
+                return reference_exit_reason(self.position, self.ema_length, self.bar_seconds,
+                                             vwap=self.vwap is not None), crossover
             return None, 0
         return None, crossover
 
@@ -237,6 +280,13 @@ def _new_session(day: date, previous: list[Candle], params: "NiftyEma200Tp28.Par
     return session
 
 
+def replay_session(day: date, previous: list[Candle], dep: Deployment, seconds: int) -> Session:
+    if dep.backtest_reference == "vwap":
+        return Session(day, 0, 0, take_profit=dep.params.take_profit_points, limits=dep.params.daily_limits,
+                       bar_seconds=seconds, vwap=SessionVwap())
+    return _new_session(day, previous, dep.params, seconds)
+
+
 class NiftyEma200Tp28(Strategy):
     class Params(Strategy.Params):
         take_profit_points: TakeProfitPoints = TAKE_PROFIT
@@ -249,7 +299,8 @@ class NiftyEma200Tp28(Strategy):
             return DailyLimits(self.daily_profit_points, self.daily_trade_cap)
 
     name = "nifty_ema200_tp28"
-    description = "Trade both directions on confirmed NIFTY 50 EMA crossovers."
+    description = "Open long positions on confirmed NIFTY 50 EMA crossovers."
+    long_only = True
     tags = ("Intraday", "Crossover", "Paper")
     timeframes = EMA_TIMEFRAMES
     default_timeframe = "5s"
@@ -265,7 +316,7 @@ class NiftyEma200Tp28(Strategy):
     )
     backtest_without_broker = True
     backtest_fixed_size_only = True
-    backtest_note = "EMA signals use the selected candle closes. Profit exits use five-second price ranges."
+    backtest_note = "EMA and VWAP signals use completed candle closes. Profit exits use five-second price ranges."
 
     @classmethod
     def check_symbol(cls, symbol: str) -> None:
@@ -289,14 +340,11 @@ class NiftyEma200Tp28(Strategy):
         return [
             {"kind": "entry_long", "title": f"Cross above EMA {params.ema_length}",
              "conditions": [f"Starting at 09:16 IST, a completed candle closes above EMA {params.ema_length} after closing at or below it."]},
-            {"kind": "entry_short", "title": f"Cross below EMA {params.ema_length}",
-             "conditions": [f"Starting at 09:16 IST, a completed candle closes below EMA {params.ema_length} after closing at or above it."]},
             {"kind": "exit", "title": "Profit and EMA exits",
-             "conditions": [f"Take profit intrabar at +{params.take_profit_points:g} points. Confirm EMA exits at the selected candle close.",
-                            "On an opposite crossover, close the current position first, then enter in the new direction.",
+             "conditions": [f"Take profit intrabar at +{params.take_profit_points:g} points. Exit a long when a completed candle closes below EMA {params.ema_length}.",
                             "After a take-profit, wait for a fresh crossover. Flatten at the final session close."]},
             {"kind": "risk", "title": "Daily limits",
-             "conditions": [params.daily_limits.goal_rule(), params.daily_limits.cap_rule(),
+             "conditions": [params.daily_limits.goal_rule(), params.daily_limits.cap_rule(long_only=True),
                             f"Use completed candles from prior regular sessions to warm up EMA {params.ema_length}."]},
         ]
 
@@ -382,9 +430,8 @@ class NiftyEma200Tp28(Strategy):
         signal, self._entry_pending = self._entry_pending, None
         if session.limits.goal_reached(session.realized):
             await self._halt()
-        if signal and signal.closed_at <= tick.at < signal.deadline and session.can_enter:
-            submit = self.ctx.buy if signal.side > 0 else self.ctx.sell
-            await submit(reason=entry_reason(signal.side, session.ema_length, self.bar_seconds), submit_before=signal.deadline)
+        if signal and signal.side > 0 and signal.closed_at <= tick.at < signal.deadline and session.can_enter:
+            await self.ctx.buy(reason=entry_reason(1, session.ema_length, self.bar_seconds), submit_before=signal.deadline)
 
     async def _submit_exit(self, at: datetime) -> None:
         boundary = at.replace(second=at.second // 5 * 5, microsecond=0)
@@ -429,7 +476,7 @@ class NiftyEma200Tp28(Strategy):
         final = closed_at.astimezone(IST).time() >= SESSION_END
         if final:
             self._square_off_at = closed_at
-        reason, side = session.decision(bar.close, crossover, final_bar=final)
+        reason, side = session.decision(bar.close, crossover, final_bar=final, long_only=True)
         if session.halted:
             await self._halt()
         self._exit_pending = reason
@@ -452,8 +499,9 @@ class NiftyEma200Tp28(Strategy):
     ) -> Run:
         dep.check_timeframe(timeframe)
         now = datetime.now(IST)
-        lookback = warmup_lookback(dep.params.ema_length, TIMEFRAMES[timeframe])
-        sessions, sources = await _load_seconds(broker, symbol, start, end, now, lookback=lookback)
+        vwap = dep.backtest_reference == "vwap"
+        lookback = timedelta(0) if vwap else warmup_lookback(dep.params.ema_length, TIMEFRAMES[timeframe])
+        sessions, sources = await _load_seconds(broker, symbol, start, end, now, lookback=lookback, prefer_volume=vwap)
         candles = [c for bars in sessions.values() for c in bars]
         return await asyncio.to_thread(
             _replay, dep, symbol, start, end, capital, size_pct, fixed_quantity, candles, now, sources, timeframe=timeframe,
@@ -472,9 +520,9 @@ class NiftyEma200Tp28(Strategy):
 
 async def _load_seconds(
     broker: Broker | None, symbol: str, start: date, end: date, now: datetime,
-    *, lookback: timedelta = WARMUP_DAYS,
+    *, lookback: timedelta = WARMUP_DAYS, prefer_volume: bool = False,
 ) -> tuple[dict[date, list[Candle]], dict[date, str]]:
-    return await load_instrument_seconds(broker, symbol, start, end, now, lookback=lookback)
+    return await load_instrument_seconds(broker, symbol, start, end, now, lookback=lookback, prefer_volume=prefer_volume)
 
 
 def _replay(
@@ -488,12 +536,17 @@ def _replay(
     if not requested:
         raise BacktestError(f"No five-second history for {symbol} in this range. Choose dates in the archive or connect FYERS.")
     ema_length = dep.params.ema_length
+    long_only = dep.strategy.long_only
+    vwap = dep.backtest_reference == "vwap"
+    reference = "VWAP" if vwap else f"EMA {ema_length}"
     signals = signal_bars(history, seconds, now)
-    warmups = {day: warmup_bars(signals, day, ema_length, seconds) for day in requested}
-    ready = [day for day in requested if signals[day] and len(warmups[day]) >= ema_length]
+    warmups = {} if vwap else {day: warmup_bars(signals, day, ema_length, seconds) for day in requested}
+    ready = [day for day in requested if signals[day] and
+             (has_volume(signals[day]) if vwap else len(warmups[day]) >= ema_length)]
+    requirement = "recorded volume for VWAP" if vwap else f"the {ema_length} prior candles required by {reference}"
     if not ready:
         raise BacktestCoverageError(
-            f"No session for {symbol} has completed {timeframe} candles and the {ema_length} prior candles required by EMA {ema_length}."
+            f"No session for {symbol} has completed {timeframe} candles and {requirement}."
         )
     sim = Simulation(dep, symbol, timeframe, [], capital, size_pct, fixed_quantity=fixed_quantity, enforce_order_cap=False)
     closes = []
@@ -502,7 +555,7 @@ def _replay(
     limits = dep.params.daily_limits
     for day in ready:
         bars = history[day]
-        session = _new_session(day, warmups[day], dep.params, seconds)
+        session = replay_session(day, warmups.get(day, []), dep, seconds)
         reason, entry = None, None
         exit_on_close = False
         opens = {bar.start: bar for bar in bars}
@@ -518,10 +571,10 @@ def _replay(
                     session.halted = profit_reason == limits.goal_exit or limits.goal_reached(session.realized)
                 sim.mark(candle.close, at)
             if signal := signal_closes.get(at):
-                crossover = session.observe_close(signal.close)
+                crossover = session.observe_candle(signal)
                 if at.astimezone(IST).time() >= TRADE_START and reason is None:
                     exit_on_close = at.astimezone(IST).time() >= SESSION_END
-                    reason, side = session.decision(signal.close, crossover, final_bar=exit_on_close)
+                    reason, side = session.decision(signal.close, crossover, final_bar=exit_on_close, long_only=long_only)
                     entry = EntrySignal(side, at) if side else None
             if candle := opens.get(at):
                 if reason and session.position:
@@ -529,7 +582,8 @@ def _replay(
                     session.fill(-session.position, candle.open)
                     reason = None
                 if entry and entry.closed_at <= at < entry.deadline and session.can_enter:
-                    sim.request_at(entry.side * fixed_quantity, candle.open, at, entry_reason(entry.side, ema_length, seconds))
+                    sim.request_at(entry.side * fixed_quantity, candle.open, at,
+                                   entry_reason(entry.side, ema_length, seconds, vwap=vwap))
                     if sim.position:
                         session.fill(entry.side, candle.open)
                     entry = None
@@ -545,19 +599,21 @@ def _replay(
         assumptions=(
             f"Source coverage: {', '.join(f'{n} {source}' for source, n in Counter(sources[day] for day in ready).items())} "
             f"sessions from {ready[0]} to {ready[-1]}. Dates without candles are skipped.",
-            *((f"Skipped {len(requested) - len(ready)} sessions without completed {timeframe} candles or sufficient EMA warmup.",)
+            *((f"Skipped {len(requested) - len(ready)} sessions. This replay requires completed {timeframe} candles and {requirement}.",)
               if len(ready) < len(requested) else ()),
-            f"EMA entries, EMA exits and reversals are evaluated after a completed {timeframe} candle.",
-            PROFIT_EXIT_ASSUMPTION,
-            f"Candles before 09:16 IST update EMA {ema_length}. Only crossovers confirmed at or after 09:16 can open a trade.",
-            "Entries use the following five-second open when available. EMA exits use the next observed open or the last close of the session.",
-            limits.cap_rule(),
+            f"{reference} entries and exits are evaluated after a completed {timeframe} candle.",
+            *((VWAP_ASSUMPTION,) if vwap else ()),
+            LONG_PROFIT_EXIT_ASSUMPTION if long_only else PROFIT_EXIT_ASSUMPTION,
+            f"Candles before 09:16 IST update {reference}. Crossovers confirmed at or after 09:16 can open a trade.",
+            "Entries use the following five-second open when available. Reference-line exits use the next observed open or the last close of the session.",
+            limits.cap_rule(long_only=long_only),
             limits.goal_rule(),
             f"{fixed_quantity} units per trade. TP {take_profit:g} and the daily target use the instrument’s price points per unit.",
             "Historical fills omit spreads, slippage and costs.",
         ),
         take_profit_points=take_profit,
-        ema_length=ema_length,
+        ema_length=None if vwap else ema_length,
         daily_profit_points=limits.profit_points,
         daily_trade_cap=limits.trade_cap,
+        backtest_reference=dep.backtest_reference,
     )

@@ -179,12 +179,13 @@ DEPLOYMENTS: list[Deployment] = [
     ),
     Deployment(
         key="nifty-ema200-tp28",
-        label="NIFTY EMA · Long & Short · Intrabar TP",
+        label="NIFTY EMA · Long Only · Intrabar TP",
         strategy=NiftyEma200Tp28,
         symbol=NIFTY_SPOT,
         quantity=1,
         max_orders_per_day=9_000,
         backtest_fixed_quantity=65,
+        backtest_reference="ema",
     ),
     Deployment(
         key="5-ema",

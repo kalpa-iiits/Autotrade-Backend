@@ -12,7 +12,7 @@ from app.orders.schemas import Side
 from app.strategies.backtest import IST, Backtester
 from app.strategies.base import TIMEFRAMES, Tick
 from app.strategies.builtin.nifty_ema200_tp28 import (
-    DailyLimits, EMA_EXIT, GOAL_EXIT, NIFTY_SPOT, SESSION_EXIT, SHORT_EMA_EXIT, TARGET_EXIT,
+    DailyLimits, EMA_EXIT, GOAL_EXIT, NIFTY_SPOT, SESSION_EXIT, TARGET_EXIT,
     NiftyEma200Tp28, Session, _replay, entry_reason, signal_bars, warmup_bars,
 )
 from app.strategies.deployments import DEPLOYMENTS
@@ -25,7 +25,7 @@ DEPLOYMENT = next(dep for dep in DEPLOYMENTS if dep.key == "nifty-ema200-tp28")
 
 
 @pytest.mark.parametrize("goal", [100, 80])
-def test_paper_halts_on_short_profit_tick_before_the_candle_closes(goal):
+def test_paper_halts_on_recovered_short_profit_tick_before_the_candle_closes(goal):
     start = datetime(2026, 12, 29, 9, 16, tzinfo=IST)
     ctx = SimpleNamespace(
         symbol=NIFTY_SPOT, position=-1, order_pending=False, strategy_state={},
@@ -85,18 +85,14 @@ def test_tester_uses_wicks_for_profit_and_five_second_closes_for_ema(monkeypatch
 
     run, custom = asyncio.run(reports())
     assert run.candles == 10
-    trade, short, second, last = run.trades
-    assert trade.long and not short.long and second.long and not last.long
+    trade, second = run.trades
+    assert trade.long and second.long
     assert (trade.entry_price, trade.exit_price, trade.exit_reason) == (103, 131, TARGET_EXIT)
     assert trade.entry_at == start + timedelta(seconds=5)
     assert trade.exit_at == start + timedelta(seconds=10)
-    assert short.entry_at == start + timedelta(seconds=30)
-    assert (short.entry_price, short.exit_price, short.exit_reason) == (99, 106, SHORT_EMA_EXIT)
-    assert short.exit_at == second.entry_at
     assert second.entry_at == start + timedelta(seconds=40)
     assert second.exit_at == start + timedelta(seconds=45)
     assert second.exit_reason == EMA_EXIT
-    assert second.exit_at == last.entry_at
     assert custom.report()["take_profit_points"] == 19.5
     assert custom.trades[0].entry_at == trade.entry_at
     assert custom.trades[0].exit_price == 122.5
@@ -117,7 +113,57 @@ def test_ema_length_changes_the_crossover_and_required_warmup():
     assert fast.trades[0].entry_at == standard.trades[0].entry_at
     assert fast.trades[0].exit_at < standard.trades[0].exit_at
     assert fast.trades[0].exit_reason == "Five-second close below EMA 2"
-    assert fast.trades[1].entry_reason == "Five-second close crossed below EMA 2"
+    assert len(fast.trades) == len(standard.trades) == 1
+
+
+def test_tester_selects_vwap_as_the_entry_and_exit_reference(deploy, monkeypatch, tmp_path):
+    monkeypatch.setenv("AUTOTRADE_NIFTY_FYERS_SPOT_ARCHIVE", str(tmp_path))
+    monkeypatch.setenv("AUTOTRADE_NIFTY_SPOT_ARCHIVE", str(tmp_path))
+    day = datetime.now(IST).date() - timedelta(days=2)
+    at = datetime.combine(day, time(9, 15, 55), IST)
+    folder = tmp_path / f"{day}_5s"
+    folder.mkdir()
+    with (folder / "NIFTY50-INDEX.csv").open("w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(("timestamp", "open", "high", "low", "close", "volume"))
+        for index, price in enumerate([100, 105, 106, 98, 97, 95]):
+            writer.writerow((int(at.timestamp()) + index * 5, price, price, price, price, 100))
+
+    client = deploy(DEPLOYMENT)
+    path = f"/api/strategies/catalog/{DEPLOYMENT.key}/performance"
+    query = {"account_id": ACCOUNT, "symbol": NIFTY_SPOT, "start": day, "end": day}
+    ema = client.get(path, headers=AUTH, params={**query, "timeframe": "5s", "backtest_reference": "ema"})
+    assert ema.status_code == 422 and "prior candles" in ema.json()["detail"]
+    result = client.get(path, headers=AUTH, params={**query, "timeframe": "5s", "backtest_reference": "vwap"})
+    assert result.status_code == 200, result.text
+    report = result.json()
+    assert report["backtest_reference"] == "vwap"
+    assert report.get("ema_length") is None
+    first, = report["trades"]
+    assert first["entry_reason"] == "Five-second close crossed above VWAP"
+    assert first["exit_reason"] == "Five-second close below VWAP"
+    assert first["direction"] == "LONG"
+    matrix = client.get(f"{path}/matrix", headers=AUTH, params={**query, "backtest_reference": "vwap"})
+    assert matrix.status_code == 200, matrix.text
+    assert "5s" in matrix.json()["timeframes"]
+
+
+def test_weekly_option_replay_uses_each_contracts_vwap_without_ema_warmup():
+    day = date(2026, 12, 29)
+    at = datetime.combine(day, time(9, 15, 55), IST)
+    dep = replace(DEPLOYMENT, backtest_reference="vwap")
+    call = OptionContract("NSE:NIFTY26DEC25100CE", "CE", 25100, day, 65)
+    put = OptionContract("NSE:NIFTY26DEC25500PE", "PE", 25500, day, 65)
+    rising = [Candle(at + timedelta(seconds=i * 5), p, p, p, p, 100)
+              for i, p in enumerate([100, 105, 106, 98, 97, 96])]
+    flat = [replace(bar, open=500, high=500, low=500, close=500) for bar in rising]
+    trades, _, _ = _replay_pair_day(dep, day, 500_000, 100, 1,
+                                    {"CE": (call, [], rising), "PE": (put, [], flat)})
+    trade, = trades
+    assert trade.long
+    assert trade.option == call
+    assert trade.entry_reason == "Five-second close crossed above VWAP"
+    assert trade.exit_reason == "Five-second close below VWAP"
 
 
 @pytest.mark.parametrize("timeframe", ["10s", "30s", "1m", "5m"])
@@ -197,7 +243,7 @@ def test_performance_uses_saved_spot_on_disconnected_zerodha_account(deploy, mon
         report = response.json()
         assert report["symbol"] == symbol
         assert report["candles"] == 4
-        assert [trade["direction"] for trade in report["trades"]] == ["LONG", "SHORT"]
+        assert [trade["direction"] for trade in report["trades"]] == ["LONG"]
         assert report["fixed_quantity"] == report["trades"][0]["quantity"] == 65
         assert report["trades"][0]["pnl"] == -325
         assert "saved FYERS" in report["assumptions"][0]
@@ -238,7 +284,7 @@ def test_replays_cap_filled_entries_per_day_and_share_the_options_limit():
     start = datetime.combine(day, time(9, 16), IST)
     prior = start - timedelta(days=1)
     warmup = [Candle(prior + timedelta(seconds=5*i), 100, 100, 100, 100) for i in range(200)]
-    prices = [101, 101, 99, 99] * 60
+    prices = [101, 101, 99, 99] * 120
     bars = [Candle(start + timedelta(seconds=5*i), p, p, p, p) for i, p in enumerate(prices)]
     tomorrow = day + timedelta(days=1)
     next_bars = [Candle(bar.start + timedelta(days=1), bar.open, bar.high, bar.low, bar.close) for bar in bars]
@@ -247,7 +293,8 @@ def test_replays_cap_filled_entries_per_day_and_share_the_options_limit():
     for session in (day, tomorrow):
         trades = [trade for trade in manual.trades if trade.entry_at.astimezone(IST).date() == session]
         assert len(trades) == 50
-        assert trades[-1].exit_reason == SHORT_EMA_EXIT
+        assert all(trade.long for trade in trades)
+        assert trades[-1].exit_reason == EMA_EXIT
 
     legs = {
         kind: (OptionContract(f"NSE:NIFTY26DEC{strike}{kind}", kind, strike, day, 65), warmup, session_bars)
@@ -257,7 +304,8 @@ def test_replays_cap_filled_entries_per_day_and_share_the_options_limit():
     assert len(trades) == 50
     assert {trade.option.kind for trade in trades} == {"CE", "PE"}
     assert trades[-1].option.kind == "PE"
-    assert trades[-1].exit_reason in (EMA_EXIT, SHORT_EMA_EXIT)
+    assert all(trade.long for trade in trades)
+    assert trades[-1].exit_reason == EMA_EXIT
 
     uncapped = replace(DEPLOYMENT, params=DEPLOYMENT.params_with_overrides({"daily_trade_cap": 0, "daily_profit_points": 0}))
     manual = _replay(uncapped, NIFTY_SPOT, day, day, 500_000, 100, 65,
@@ -365,7 +413,7 @@ def test_automatic_options_replay_buys_selected_contract_after_close(deploy, mon
 
 
 @pytest.mark.parametrize("seconds", [5, 10, 30, 60, 300])
-def test_paper_entries_wait_for_confirmed_crosses_in_both_directions(seconds):
+def test_paper_only_opens_on_confirmed_crosses_above_ema(seconds):
     start = datetime(2026, 12, 29, 9, 20, tzinfo=IST)
     length = timedelta(seconds=seconds)
     ctx = SimpleNamespace(symbol=NIFTY_SPOT, position=0, order_pending=False, buy=AsyncMock(), sell=AsyncMock())
@@ -392,7 +440,8 @@ def test_paper_entries_wait_for_confirmed_crosses_in_both_directions(seconds):
         await strategy.on_clock(start + 3 * length)
         ctx.sell.assert_not_awaited()
         await strategy.on_tick(Tick(NIFTY_SPOT, 105, start + 3 * length))
-        ctx.sell.assert_awaited_once_with(reason=entry_reason(-1, 200, seconds), submit_before=start + 3 * length + timedelta(seconds=5))
+        ctx.sell.assert_not_awaited()
+        ctx.buy.assert_awaited_once()
 
     asyncio.run(run())
 
@@ -414,11 +463,12 @@ def test_session_boundary_flattens_even_if_final_bar_has_no_ticks():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("prior_entries", "late_ticks", "exit_price"), [
-    (0, [(14, 93), (15, 92), (19, 205), (20, 206)], 93),
-    (48, [(14, 202), (15, 203), (19, 199), (20, 198)], 203),
+@pytest.mark.parametrize(("prior_entries", "late_ticks", "next_trade"), [
+    (0, [(14, 93), (15, 92), (19, 205), (20, 206), (21, 234)], (206, 234)),
+    (48, [(14, 202), (15, 203), (19, 199), (20, 198)], (203, 198)),
+    (49, [(14, 202), (15, 203), (19, 199), (20, 198)], None),
 ])
-def test_spot_paper_runner_keeps_exits_enabled_after_recovering_fills(deploy, monkeypatch, prior_entries, late_ticks, exit_price):
+def test_spot_paper_runner_keeps_exits_enabled_after_recovering_fills(deploy, monkeypatch, prior_entries, late_ticks, next_trade):
     today = datetime.now(IST).date()
     start = datetime.combine(today, time(9, 15, 55), IST)
     prior = start - timedelta(days=1)
@@ -449,9 +499,10 @@ def test_spot_paper_runner_keeps_exits_enabled_after_recovering_fills(deploy, mo
     for second, price in [(5, 202), (9, 199), (10, 198), *late_ticks]:
         run(client, send, price, second)
 
-    assert [(order.side, order.filled_price) for order in broker.orders.values()] == [
-        (Side.BUY, 202), (Side.SELL, 198), (Side.SELL, 198), (Side.BUY, exit_price),
-    ]
+    expected = [(Side.BUY, 202), (Side.SELL, 198)]
+    if next_trade:
+        expected.extend([(Side.BUY, next_trade[0]), (Side.SELL, next_trade[1])])
+    assert [(order.side, order.filled_price) for order in broker.orders.values()] == expected
     assert runner.running[instance["id"]].position == 0
 
 

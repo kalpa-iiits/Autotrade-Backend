@@ -1,6 +1,6 @@
 import re
 from dataclasses import dataclass, field
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
@@ -12,6 +12,7 @@ EmaLength = Annotated[int, Field(ge=2, le=4500)]
 DailyProfitPoints = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 DailyTradeCap = Annotated[int, Field(ge=0)]
 ReferencePrice = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+BacktestReference = Literal["ema", "vwap"]
 EDITABLE_PARAMETERS = ("take_profit_points", "ema_length", "daily_profit_points", "daily_trade_cap", "reference_price")
 
 
@@ -41,6 +42,7 @@ class Deployment:
     # They do not affect live trading.
     backtest_initial_capital: float | None = None
     backtest_fixed_quantity: int | None = None
+    backtest_reference: BacktestReference | None = None
 
     def __post_init__(self) -> None:
         if not KEY_PATTERN.match(self.key):

@@ -1,4 +1,4 @@
-"""Long and short EMA 200 replay on Crossover Arm's daily NIFTY option pair."""
+"""Reference-line replay on Crossover Arm's daily NIFTY option pair."""
 
 import asyncio
 from collections import defaultdict
@@ -9,13 +9,13 @@ from app.brokers.base import Broker, Candle, OptionContract, OrderError
 from app.strategies.backtest import IST, BacktestCoverageError, BacktestError, Run, SimTrade, Simulation
 from app.strategies.base import TIMEFRAMES
 from app.strategies.builtin.nifty_ema200_tp28 import (
-    BAR_LENGTH, PROFIT_EXIT_ASSUMPTION,
-    SESSION_EXIT, TRADE_START,
-    _load_seconds, _new_session, entry_reason, signal_bars, warmup_bars, warmup_lookback,
+    BAR_LENGTH, LONG_PROFIT_EXIT_ASSUMPTION, PROFIT_EXIT_ASSUMPTION,
+    SESSION_EXIT, TRADE_START, VWAP_ASSUMPTION,
+    _load_seconds, entry_reason, replay_session, signal_bars, warmup_bars, warmup_lookback,
 )
 from app.strategies.deployment import Deployment
 from app.strategies.nifty_option_replay import archive_options, broker_schedule
-from app.strategies.nifty_spot_seconds import archived_instrument_sessions
+from app.strategies.nifty_spot_seconds import archived_instrument_sessions, has_volume
 from app.strategies.opening_option_pairs import NIFTY_SPOT
 
 
@@ -26,7 +26,8 @@ async def replay_ema200_options(
     now = datetime.now(IST)
     seconds = TIMEFRAMES[timeframe]
     ema_length = dep.params.ema_length
-    lookback = warmup_lookback(ema_length, seconds)
+    vwap = dep.backtest_reference == "vwap"
+    lookback = timedelta(0) if vwap else warmup_lookback(ema_length, seconds)
     try:
         spot, _ = await asyncio.to_thread(archived_instrument_sessions, NIFTY_SPOT, start, end)
         reference_prices = {day: candle.open for day, bars in spot.items() for candle in bars
@@ -58,15 +59,17 @@ async def replay_ema200_options(
     ready: dict[date, dict[str, tuple[OptionContract, list[Candle], list[Candle]]]] = defaultdict(dict)
     for contract, days in selected.items():
         try:
-            sessions, _ = await _load_seconds(broker, contract.symbol, min(days), max(days), now, lookback=lookback)
+            sessions, _ = await _load_seconds(broker, contract.symbol, min(days), max(days), now,
+                                              lookback=lookback, prefer_volume=vwap)
         except BacktestError:
             continue
         completed = {day: [c for c in bars if c.start + BAR_LENGTH <= now] for day, bars in sessions.items()}
         signals = signal_bars(completed, seconds, now)
         for day in days:
-            warmup = warmup_bars(signals, day, ema_length, seconds)
+            warmup = [] if vwap else warmup_bars(signals, day, ema_length, seconds)
             bars = completed.get(day, [])
-            if (len(warmup) >= ema_length and signals.get(day)
+            signal = signals.get(day, [])
+            if (signal and (has_volume(signal) if vwap else len(warmup) >= ema_length)
                     and any(c.start.astimezone(IST).time() >= TRADE_START for c in bars)):
                 ready[day][contract.kind] = contract, warmup, bars
 
@@ -82,6 +85,12 @@ def _replay_pairs(
     selected_days: int, unlisted: int, timeframe: str,
 ) -> Run:
     trades: list[SimTrade] = []
+    vwap = dep.backtest_reference == "vwap"
+    reference = "VWAP" if vwap else f"EMA {dep.params.ema_length}"
+    requirement = "recorded volume for VWAP" if vwap else f"{reference} warmup"
+    long_only = dep.strategy.long_only
+    entry_rule = "Go long after a cross above." if long_only else "Go long after a cross above or short after a cross below."
+    exit_rule = "Exit a long on a close below its reference line." if long_only else "Reverse the held contract on its opposite crossover."
     chart_times: list[datetime] = []
     blocked = days = 0
     for day, legs in sorted(ready.items()):
@@ -94,7 +103,7 @@ def _replay_pairs(
         days += 1
     if not chart_times:
         raise BacktestCoverageError(
-            f"No paired option sessions have completed {timeframe} premium candles and EMA {dep.params.ema_length} warmup for both contracts."
+            f"No paired option sessions have completed {timeframe} premium candles and {requirement} for both contracts."
         )
     limits = dep.params.daily_limits
     return Run(
@@ -104,20 +113,22 @@ def _replay_pairs(
             "Select the CE 200 points below and PE 200 points above rounded ATM using the 09:16 IST NIFTY open.",
             "Archived pairs are used when their strikes match the 09:16 selection.",
             "Use the upcoming expiry each session." if expiry is None else f"Use the selected {expiry} expiry.",
-            f"Each contract uses its own {timeframe} EMA {dep.params.ema_length}. Go long after a cross above or short after a cross below, filled at the following five-second open.",
-            "Hold one position at a time. Reverse the held contract on its opposite crossover. If both legs signal while flat, choose CE.",
-            limits.cap_rule(paired=True),
+            f"Each contract uses its own {timeframe} {reference}. {entry_rule} Entries fill at the following five-second open.",
+            *((VWAP_ASSUMPTION,) if vwap else ()),
+            f"Hold one position at a time. {exit_rule} If both legs signal while flat, choose CE.",
+            limits.cap_rule(paired=True, long_only=long_only),
             limits.goal_rule(paired=True),
             f"TP {dep.params.take_profit_points:g} and the daily target use premium points per unit.",
-            PROFIT_EXIT_ASSUMPTION,
+            LONG_PROFIT_EXIT_ASSUMPTION if long_only else PROFIT_EXIT_ASSUMPTION,
             "Prices use recorded candles. Closing the position when observations end uses the last observed close; fees and slippage are excluded.",
-            f"Replayed {days} paired sessions. Skipped {selected_days - days} without usable premium history or warmup "
+            f"Replayed {days} paired sessions. Skipped {selected_days - days} without usable premium history or {requirement} "
             f"and {unlisted} broker sessions without both strikes.",
         ),
         option_expiry=expiry, option_lots=lots, take_profit_points=dep.params.take_profit_points,
-        ema_length=dep.params.ema_length,
+        ema_length=None if vwap else dep.params.ema_length,
         daily_profit_points=limits.profit_points,
         daily_trade_cap=limits.trade_cap,
+        backtest_reference=dep.backtest_reference,
     )
 
 
@@ -130,8 +141,10 @@ def _replay_pair_day(
     seconds = TIMEFRAMES[timeframe]
     signal_length = timedelta(seconds=seconds)
     ema_length = dep.params.ema_length
+    long_only = dep.strategy.long_only
+    vwap = dep.backtest_reference == "vwap"
     limits = dep.params.daily_limits
-    charts = {kind: _new_session(day, leg[1], dep.params, seconds) for kind, leg in legs.items()}
+    charts = {kind: replay_session(day, leg[1], dep, seconds) for kind, leg in legs.items()}
     sims = {
         kind: Simulation(dep, contract.symbol, timeframe, [], capital, size_pct,
                          fixed_quantity=lots * contract.lot, enforce_order_cap=False)
@@ -176,19 +189,19 @@ def _replay_pair_day(
             sims[active].mark(completed[active].close, at)
         for kind, bar in signals.get(at, {}).items():
             chart = charts[kind]
-            crossed = chart.observe_close(bar.close)
+            crossed = chart.observe_candle(bar)
             if at <= arm:
                 continue
             chart.realized, chart.halted = realized, halted
             final = at == last_close[kind]
             if kind == active:
                 if exit_reason is None:
-                    exit_reason, side = chart.decision(bar.close, crossed, final_bar=final)
+                    exit_reason, side = chart.decision(bar.close, crossed, final_bar=final, long_only=long_only)
                     if side:
                         candidates[kind] = side
                 halted = chart.halted
             elif flat_at_close:
-                _, side = chart.decision(bar.close, crossed, final_bar=final)
+                _, side = chart.decision(bar.close, crossed, final_bar=final, long_only=long_only)
                 if side:
                     candidates[kind] = side
 
@@ -209,7 +222,7 @@ def _replay_pair_day(
                 chart, sim = charts[kind], sims[kind]
                 chart.realized = realized
                 side, price = candidates[kind], opening[kind].open
-                sim.request_at(side * sim.quantity, price, at, entry_reason(side, ema_length, seconds))
+                sim.request_at(side * sim.quantity, price, at, entry_reason(side, ema_length, seconds, vwap=vwap))
                 if sim.position:
                     chart.fill(side, price)
                     active = kind

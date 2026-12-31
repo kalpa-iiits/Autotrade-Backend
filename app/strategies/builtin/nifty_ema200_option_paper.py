@@ -60,6 +60,7 @@ def _basis(fills: dict[str, tuple[str, Side, int, float | None]]) -> Basis | Non
 
 
 class NiftyEma200OptionPaper(NiftyEma200Tp28):
+    long_only = False
     name = "nifty_ema200_option_paper"
     description = "Paper-trade the daily 200-point ITM CE and PE on their own EMA crossovers."
     tags = ("NIFTY Options", "Long and short", "Paper")

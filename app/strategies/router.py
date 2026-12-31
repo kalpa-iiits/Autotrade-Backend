@@ -37,7 +37,7 @@ from app.strategies.builtin.nifty_opening_ema_auto import (
     BREAKOUT_ENTRY_CUTOFF, BREAKOUT_FROM, BREAKOUT_STOP_POINTS, BREAKOUT_WINDOW,
 )
 from app.strategies.deployment import (
-    EDITABLE_PARAMETERS, DailyProfitPoints, DailyTradeCap, Deployment, EmaLength, ReferencePrice, TakeProfitPoints,
+    EDITABLE_PARAMETERS, BacktestReference, DailyProfitPoints, DailyTradeCap, Deployment, EmaLength, ReferencePrice, TakeProfitPoints,
 )
 from app.strategies.instruments import option_side, search_future_instruments, search_instruments, search_option_instruments
 from app.strategies.nifty_option_replay import archived_option_expiries
@@ -435,6 +435,7 @@ def _catalog_dict(dep: Deployment) -> dict:
         "backtest_option_symbol": strategy.backtest_option_symbol,
         "backtest_initial_capital": dep.backtest_initial_capital,
         "backtest_fixed_quantity": dep.backtest_fixed_quantity,
+        "backtest_reference": dep.backtest_reference,
         **dep.editable_parameters,
         "execution_quantity_locked": strategy.fixed_quantity_for_timeframe(dep.timeframe) is not None,
         "backtest_quantity_locked": strategy.fixed_backtest_quantity_for_timeframe(dep.timeframe) is not None,
@@ -515,7 +516,8 @@ async def _backtest(request: Request, user: User, key: str, account_id: int, sym
                     option_expiry: date | None = None, option_lots: int | None = None,
                     take_profit_points: float | None = None, ema_length: int | None = None,
                     daily_profit_points: float | None = None, daily_trade_cap: int | None = None,
-                    reference_price: float | None = None) -> Run:
+                    reference_price: float | None = None,
+                    backtest_reference: BacktestReference | None = None) -> Run:
     runner = _runner(request)
     dep = _backtest_deployment(runner, key)
     account = await store.get_account(account_id)
@@ -527,6 +529,10 @@ async def _backtest(request: Request, user: User, key: str, account_id: int, sym
                 "daily_profit_points": daily_profit_points, "daily_trade_cap": daily_trade_cap,
                 "reference_price": reference_price}
     dep = _with_parameters(dep, {key: value for key, value in settings.items() if value is not None})
+    if backtest_reference is not None:
+        if dep.backtest_reference is None:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This strategy uses a fixed reference")
+        dep = replace(dep, backtest_reference=backtest_reference)
     try:
         dep.check_timeframe(timeframe)
     except ValueError as e:
@@ -679,6 +685,7 @@ async def performance(request: Request, key: str, account_id: int, symbol: str =
                       daily_profit_points: Annotated[DailyProfitPoints | None, Query()] = None,
                       daily_trade_cap: Annotated[DailyTradeCap | None, Query()] = None,
                       reference_price: Annotated[ReferencePrice | None, Query()] = None,
+                      backtest_reference: BacktestReference | None = None,
                       user: User = Depends(require_user)):
     """Strategy tester: backtest on one timeframe over a date range (default: the last year) of
     the account's broker history. Entries use a fixed `quantity` or `size_pct` of equity
@@ -686,7 +693,8 @@ async def performance(request: Request, key: str, account_id: int, symbol: str =
     its run-up and drawdown, and buy & hold for comparison. Cached for the IST day."""
     run = await _backtest(request, user, key, account_id, symbol, timeframe, start, end, capital, size_pct,
                           size_mode, quantity, option_expiry, option_lots, take_profit_points, ema_length,
-                          daily_profit_points, daily_trade_cap, reference_price=reference_price)
+                          daily_profit_points, daily_trade_cap, reference_price=reference_price,
+                          backtest_reference=backtest_reference)
     return run.report(gross_only=run.show_gross)
 
 
@@ -704,6 +712,7 @@ async def performance_matrix(request: Request, key: str, account_id: int, symbol
                              daily_profit_points: Annotated[DailyProfitPoints | None, Query()] = None,
                              daily_trade_cap: Annotated[DailyTradeCap | None, Query()] = None,
                              reference_price: Annotated[ReferencePrice | None, Query()] = None,
+                             backtest_reference: BacktestReference | None = None,
                              user: User = Depends(require_user)):
     """The same range on every timeframe the strategy supports: summaries only."""
     dep = _backtest_deployment(_runner(request), key)
@@ -713,7 +722,8 @@ async def performance_matrix(request: Request, key: str, account_id: int, symbol
         try:
             run = await _backtest(request, user, key, account_id, symbol, tf, start, end, capital, size_pct,
                                   size_mode, quantity, option_expiry, option_lots, take_profit_points, ema_length,
-                                  daily_profit_points, daily_trade_cap, reference_price=reference_price)
+                                  daily_profit_points, daily_trade_cap, reference_price=reference_price,
+                                  backtest_reference=backtest_reference)
         except HTTPException as exc:
             if not isinstance(exc.__cause__, BacktestCoverageError):
                 raise

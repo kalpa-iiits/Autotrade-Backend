@@ -3,6 +3,7 @@
 import asyncio
 import csv
 from datetime import date, datetime, time, timedelta
+from math import isfinite
 from pathlib import Path
 from re import fullmatch
 
@@ -61,12 +62,20 @@ def _native_paths(directory: Path, symbol: str, start: date, end: date) -> list[
     return paths
 
 
+def has_volume(candles: list[Candle]) -> bool:
+    return any(isfinite(candle.volume) and candle.volume > 0 for candle in candles)
+
+
 def archived_instrument_sessions(
-    symbol: str, start: date, end: date,
+    symbol: str, start: date, end: date, *, prefer_volume: bool = False,
 ) -> tuple[dict[date, list[Candle]], dict[date, str]]:
     directory = _archive_directory("AUTOTRADE_NIFTY_FYERS_SPOT_ARCHIVE", DEFAULT_FYERS_SPOT_ARCHIVE, "fyers_spot")
     sessions: dict[date, list[Candle]] = {}
     sources: dict[date, str] = {}
+
+    def rank(candles: list[Candle]) -> tuple[bool, int]:
+        return prefer_volume and has_volume(candles), len(candles)
+
     for path in _native_paths(directory, symbol, start, end):
         file_days: dict[date, list[Candle]] = {}
         with path.open(newline="") as source:
@@ -77,21 +86,23 @@ def archived_instrument_sessions(
                     continue
                 file_days.setdefault(at.date(), []).append(Candle(
                     at, float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"]),
+                    float(row.get("volume") or 0),
                 ))
         for day, candles in file_days.items():
             observed = unique_candles(candles)
-            if observed and len(observed) >= len(sessions.get(day, ())):
+            if observed and rank(observed) >= rank(sessions.get(day, [])):
                 sessions[day] = observed
                 sources[day] = "saved FYERS"
 
     if symbol == NIFTY_SPOT:
         for day, candles in _spot_archive(start, end).items():
-            if len(candles) > len(sessions.get(day, ())):
-                sessions[day] = list(candles.values())
+            bars = list(candles.values())
+            if rank(bars) > rank(sessions.get(day, [])):
+                sessions[day] = bars
                 sources[day] = "saved Breeze"
     elif symbol.startswith("NSE:NIFTY") and symbol.endswith(("CE", "PE")):
         for day, candles in archived_exact_option(symbol, start, end).items():
-            if len(candles) > len(sessions.get(day, ())):
+            if rank(candles) > rank(sessions.get(day, [])):
                 sessions[day] = candles
                 sources[day] = "saved options"
     return sessions, sources
@@ -99,12 +110,14 @@ def archived_instrument_sessions(
 
 async def load_instrument_seconds(
     broker: Broker | None, symbol: str, start: date, end: date, now: datetime,
-    *, lookback: timedelta = timedelta(0),
+    *, lookback: timedelta = timedelta(0), prefer_volume: bool = False,
 ) -> tuple[dict[date, list[Candle]], dict[date, str]]:
     first = start - lookback
     try:
         history_symbol = fyers_history_symbol(symbol)
-        sessions, sources = await asyncio.to_thread(archived_instrument_sessions, history_symbol, first, end)
+        sessions, sources = await asyncio.to_thread(
+            archived_instrument_sessions, history_symbol, first, end, prefer_volume=prefer_volume,
+        )
     except (OSError, ValueError, KeyError) as exc:
         raise BacktestError(f"Could not read saved history for {symbol}: {exc}") from exc
     recent = max(first, now.date() - timedelta(days=29))
@@ -125,7 +138,12 @@ async def load_instrument_seconds(
         if recent <= at.date() <= end and MARKET_OPEN <= at.time() < time(15, 30):
             connected.setdefault(at.date(), []).append(candle)
     for day, bars in connected.items():
-        saved_count = len(sessions.get(day, ()))
+        saved = sessions.get(day, [])
+        if prefer_volume and has_volume(bars) != has_volume(saved):
+            if has_volume(bars):
+                sessions[day], sources[day] = bars, "connected FYERS"
+            continue
+        saved_count = len(saved)
         if len(bars) > saved_count or (len(bars) == saved_count and sources.get(day) == "saved Breeze"):
             sessions[day], sources[day] = bars, "connected FYERS"
     return sessions, sources
