@@ -191,7 +191,7 @@ DEPLOYMENTS: list[Deployment] = [
     ),
     Deployment(
         key="nifty-vwap-15m-options-arrow",
-        label="NIFTY 15m VWAP · Long Only · Arrow",
+        label="NIFTY 15m VWAP · Long Only",
         strategy=NiftyVwapOptionArrow,
         symbol=NIFTY_SPOT,
         quantity=NiftyVwapOptionArrow.execution_lot,

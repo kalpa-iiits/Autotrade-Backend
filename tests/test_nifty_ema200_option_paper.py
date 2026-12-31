@@ -250,6 +250,7 @@ def test_vwap_arrow_configures_on_arrow_with_the_requested_defaults(deploy, monk
     client = deploy(dep)
     catalog = client.get(f"/api/strategies/catalog/{dep.key}", headers=AUTH).json()
     assert catalog["execution_quantity_locked"]
+    assert catalog["required_execution_brokers"] == ["arrow", "fyers"]
     assert catalog["backtest_references"] == ["vwap"]
     assert "ema_length" not in catalog
     assert "ema_length" not in {field["name"] for field in catalog["params"]}
@@ -274,6 +275,64 @@ def test_vwap_arrow_configures_on_arrow_with_the_requested_defaults(deploy, monk
     refused = client.post(f"/api/strategies/{paper_instance['id']}/start", headers=AUTH)
     assert refused.status_code == 409 and "ARROW" in refused.json()["detail"]
     assert not sdk.calls
+
+
+def test_vwap_routes_a_margin_limit_through_fyers_before_persisting_intent(deploy, monkeypatch):
+    from app.accounts import registry
+    from app.strategies.deployments import DEPLOYMENTS
+    from tests.conftest import AUTH, run
+    from tests.test_fyers import add_fyers_account, make_broker
+    from tests.test_strategies import ensure_instance
+
+    dep = next(item for item in DEPLOYMENTS if item.key == "nifty-vwap-15m-options-arrow")
+    client = deploy(dep)
+    broker, model = make_broker()
+    monkeypatch.setattr(broker, "get_tick_size", AsyncMock(return_value=0.05))
+    monkeypatch.setattr(model, "positions", lambda: {"s": "ok", "netPositions": []})
+    monkeypatch.setattr(model, "orderbook", lambda: {"s": "ok", "orderBook": []})
+    create_broker = registry.create_broker
+    monkeypatch.setattr(registry, "create_broker",
+                        lambda settings, name, *args, **kwargs: (
+                            broker if name == "fyers" else create_broker(settings, name, *args, **kwargs)
+                        ))
+    account_id = add_fyers_account(client)
+    run(client, ensure_instance, dep, account_id)
+    rows = client.get("/api/strategies", headers=AUTH, params={"account_id": account_id}).json()["strategies"]
+    instance_id = next(row["id"] for row in rows if row["deployment_key"] == dep.key)
+    response = client.post(f"/api/strategies/{instance_id}/start", headers=AUTH)
+    assert response.status_code == 200, response.text
+
+    runner = client.app.state.strategy_runner
+    persist_intent = runner._persist_submission_intent
+
+    async def enter():
+        persistence_started = asyncio.Event()
+        release_persistence = asyncio.Event()
+
+        async def wait_to_persist(*args, **kwargs):
+            assert kwargs["after_dispatch"] is True
+            persistence_started.set()
+            await release_persistence.wait()
+            await persist_intent(*args, **kwargs)
+
+        monkeypatch.setattr(runner, "_persist_submission_intent", wait_to_persist)
+        ctx = runner.running[instance_id].strategy.ctx
+        try:
+            signal = await asyncio.wait_for(
+                ctx.buy(65, "Fifteen-minute close crossed above VWAP",
+                        symbol="NSE:NIFTY26DEC25100CE", product=Product.DELIVERY), 2,
+            )
+            await asyncio.wait_for(persistence_started.wait(), 1)
+            return signal
+        finally:
+            release_persistence.set()
+
+    signal = run(client, enter)
+    assert signal.outcome == "placed", signal.message
+    order, = model.placed
+    assert (order["symbol"], order["qty"], order["type"], order["productType"]) == (
+        "NSE:NIFTY26DEC25100CE", 65, 1, "MARGIN",
+    )
 
 
 @pytest.mark.parametrize("product", [Product.DELIVERY, Product.INTRADAY])

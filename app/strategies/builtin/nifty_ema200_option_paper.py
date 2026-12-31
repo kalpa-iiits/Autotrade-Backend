@@ -331,22 +331,23 @@ class NiftyVwapOptionArrow(NiftyEma200OptionPaper):
 
     name = "nifty_vwap_option_arrow"
     hidden_parameters = frozenset({"ema_length"})
-    description = "Buy NIFTY's 200-point ITM CE or PE on Arrow using each contract's 15-minute session VWAP."
-    tags = ("NIFTY Options", "VWAP", "Arrow")
+    description = "Buy NIFTY's 200-point ITM CE or PE on Arrow or FYERS using each contract's 15-minute session VWAP."
+    tags = ("NIFTY Options", "VWAP", "Long only")
     timeframes = ("15m",)
     default_timeframe = "15m"
     reference_name = "VWAP"
     long_only = True
     paper_only = False
-    required_execution_brokers = ("arrow",)
+    required_execution_brokers = ("arrow", "fyers")
     manages_limit_orders = False
-    low_latency_order_submission = True
+    low_latency_order_submission = False
+    low_latency_submission_brokers = ("arrow", "fyers")
     inline_arrow_dispatch = True
-    order_product = Product.DELIVERY  # Arrow maps delivery on derivatives to NRML.
+    order_product = Product.DELIVERY  # The adapters map derivatives to Arrow NRML and FYERS MARGIN.
     close_at = time(15, 20)
     execution_lot = 65
     backtest_option_note = (
-        "Each option uses its own 15-minute session VWAP. Arrow execution squares off from 15:20 IST."
+        "Each option uses its own 15-minute session VWAP. Live execution squares off from 15:20 IST."
     )
 
     @classmethod
@@ -378,7 +379,7 @@ class NiftyVwapOptionArrow(NiftyEma200OptionPaper):
         return [
             {"kind": "entry_long", "title": "15-minute close crosses above option VWAP", "conditions": [
                 "Select the upcoming-expiry CE 200 points below ATM and PE 200 points above ATM at the 09:16 IST NIFTY open.",
-                "Buy one lot using Arrow NRML. Hold one position across the pair and choose CE if both signal together.",
+                "Buy one lot using Arrow NRML or FYERS MARGIN. Hold one position across the pair and choose CE if both signal together.",
             ]},
             {"kind": "exit", "title": "Intrabar target and VWAP exit", "conditions": [
                 f"Take profit intrabar at +{params.take_profit_points:g} points.",
