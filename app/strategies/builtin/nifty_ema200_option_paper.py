@@ -329,6 +329,8 @@ class NiftyVwapOptionArrow(NiftyEma200OptionPaper):
     paper_only = False
     required_execution_brokers = ("arrow",)
     manages_limit_orders = False
+    low_latency_order_submission = True
+    inline_arrow_dispatch = True
     close_at = time(15, 20)
     execution_lot = 65
     backtest_option_note = (

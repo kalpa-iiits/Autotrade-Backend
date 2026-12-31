@@ -143,6 +143,56 @@ def test_strategy_routes_and_reconciles_arrow_fills(deploy, monkeypatch, fill_pa
     assert recorded["filled_price"] == 100
 
 
+def test_15m_vwap_routes_a_protected_limit_through_inline_arrow_dispatch(deploy, monkeypatch):
+    deployment = next(dep for dep in DEPLOYMENTS if dep.key == "nifty-vwap-15m-options-arrow")
+    client = deploy(deployment)
+    account_id, sdk, _ = connect_arrow(client, monkeypatch)
+    run(client, ensure_instance, deployment, account_id)
+    rows = client.get("/api/strategies", headers=AUTH, params={"account_id": account_id}).json()["strategies"]
+    instance_id = next(row["id"] for row in rows if row["deployment_key"] == deployment.key)
+    response = client.post(f"/api/strategies/{instance_id}/start", headers=AUTH)
+    assert response.status_code == 200, response.text
+    runner = client.app.state.strategy_runner
+    service = runner.service(account_id)
+    place_order = service.place_order
+    persist_intent = runner._persist_submission_intent
+
+    async def scenario():
+        inline_requests = []
+        persistence_started = asyncio.Event()
+        release_persistence = asyncio.Event()
+
+        async def observe_placement(*args, **kwargs):
+            inline_requests.append(kwargs.get("inline_arrow_dispatch"))
+            return await place_order(*args, **kwargs)
+
+        async def wait_to_persist(*args, **kwargs):
+            assert kwargs["after_dispatch"] is True
+            persistence_started.set()
+            await release_persistence.wait()
+            await persist_intent(*args, **kwargs)
+
+        monkeypatch.setattr(service, "place_order", observe_placement)
+        monkeypatch.setattr(runner, "_persist_submission_intent", wait_to_persist)
+        inst = runner.running[instance_id]
+        try:
+            signal = await asyncio.wait_for(
+                runner.request(inst, Side.BUY, 65, "Fifteen-minute close crossed above VWAP", symbol=CALL), 2,
+            )
+            await asyncio.wait_for(persistence_started.wait(), 1)
+            assert signal.outcome == "placed"
+            assert signal.timings["submission_dispatch_first"] is True
+            assert inline_requests == [True]
+            assert len(sdk.calls) == 1
+            assert str(sdk.calls[0]["order_type"]) == "LMT"
+            assert sdk.calls[0]["quantity"] == 65
+        finally:
+            release_persistence.set()
+            await runner.drain()
+
+    run(client, scenario)
+
+
 @pytest.mark.parametrize("side", [Side.BUY, Side.SELL])
 @pytest.mark.parametrize("dispatch", [
     "task", "queued",
