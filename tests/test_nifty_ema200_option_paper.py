@@ -241,6 +241,8 @@ def test_vwap_arrow_configures_on_arrow_with_the_requested_defaults(deploy, monk
 
     dep = next(item for item in DEPLOYMENTS if item.key == "nifty-vwap-15m-options-arrow")
     client = deploy(dep)
+    catalog = client.get(f"/api/strategies/catalog/{dep.key}", headers=AUTH).json()
+    assert catalog["execution_quantity_locked"]
     account_id, sdk, _ = connect_arrow(client, monkeypatch)
     run(client, ensure_instance, dep, account_id)
     rows = client.get("/api/strategies", headers=AUTH, params={"account_id": account_id}).json()["strategies"]

@@ -92,8 +92,11 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
     close_at = SESSION_END
 
     @classmethod
-    def fixed_quantity_for_timeframe(cls, timeframe: str) -> None:
+    def fixed_quantity_for_timeframe(cls, timeframe: str) -> int | None:
         return None
+
+    def _entry_quantity(self, contract: OptionContract) -> int:
+        return self.ctx.option_quantity(contract.lot)
 
     @classmethod
     def rules(cls, params) -> list[dict]:
@@ -300,7 +303,7 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
         if (self.halted or (self.long_only and signal.side < 0)
                 or not self.limits.allows_entry(basis.entries) or not self.ctx.entry_orders_available):
             return
-        units = self.ctx.option_quantity(chart.contract.lot)
+        units = self._entry_quantity(chart.contract)
         if not units:
             self.ctx.log(f"Use a whole number of lots for {tick.symbol}")
             return
@@ -327,9 +330,17 @@ class NiftyVwapOptionArrow(NiftyEma200OptionPaper):
     required_execution_brokers = ("arrow",)
     manages_limit_orders = False
     close_at = time(15, 20)
+    execution_lot = 65
     backtest_option_note = (
         "Each option uses its own 15-minute session VWAP. Arrow execution squares off from 15:20 IST."
     )
+
+    @classmethod
+    def fixed_quantity_for_timeframe(cls, timeframe: str) -> int:
+        return cls.execution_lot
+
+    def _entry_quantity(self, contract: OptionContract) -> int:
+        return self.execution_lot if contract.lot == self.execution_lot else 0
 
     @classmethod
     def rules(cls, params: Params) -> list[dict]:
