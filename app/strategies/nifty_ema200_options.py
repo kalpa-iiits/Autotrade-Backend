@@ -11,7 +11,7 @@ from app.strategies.base import TIMEFRAMES
 from app.strategies.builtin.nifty_ema200_tp28 import (
     BAR_LENGTH, LONG_PROFIT_EXIT_ASSUMPTION, PROFIT_EXIT_ASSUMPTION,
     SESSION_EXIT, TRADE_START, VWAP_ASSUMPTION,
-    _load_seconds, entry_reason, replay_session, signal_bars, warmup_bars, warmup_lookback,
+    _load_seconds, entry_reason, minute_warmup_signals, replay_session, signal_bars, warmup_bars, warmup_lookback,
 )
 from app.strategies.deployment import Deployment
 from app.strategies.nifty_option_replay import archive_options, broker_schedule
@@ -65,8 +65,12 @@ async def replay_ema200_options(
             continue
         completed = {day: [c for c in bars if c.start + BAR_LENGTH <= now] for day, bars in sessions.items()}
         signals = signal_bars(completed, seconds, now)
+        warmup_history = signals
+        if not vwap and seconds > 300 and (first := min((day for day in days if signals.get(day)), default=None)):
+            older = await minute_warmup_signals(broker, contract.symbol, signals, first, now, ema_length, seconds)
+            warmup_history = signals | older
         for day in days:
-            warmup = [] if vwap else warmup_bars(signals, day, ema_length, seconds)
+            warmup = [] if vwap else warmup_bars(warmup_history, day, ema_length, seconds)
             bars = completed.get(day, [])
             signal = signals.get(day, [])
             if (signal and (has_volume(signal) if vwap else len(warmup) >= ema_length)

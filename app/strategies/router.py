@@ -436,6 +436,7 @@ def _catalog_dict(dep: Deployment) -> dict:
         "backtest_initial_capital": dep.backtest_initial_capital,
         "backtest_fixed_quantity": dep.backtest_fixed_quantity,
         "backtest_reference": dep.backtest_reference,
+        "backtest_timeframes": list(dep.tester_timeframes),
         **dep.editable_parameters,
         "execution_quantity_locked": strategy.fixed_quantity_for_timeframe(dep.timeframe) is not None,
         "backtest_quantity_locked": strategy.fixed_backtest_quantity_for_timeframe(dep.timeframe) is not None,
@@ -534,7 +535,7 @@ async def _backtest(request: Request, user: User, key: str, account_id: int, sym
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This strategy uses a fixed reference")
         dep = replace(dep, backtest_reference=backtest_reference)
     try:
-        dep.check_timeframe(timeframe)
+        dep.check_backtest_timeframe(timeframe)
     except ValueError as e:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from e
     options_requested = option_expiry is not None or option_lots is not None
@@ -718,7 +719,7 @@ async def performance_matrix(request: Request, key: str, account_id: int, symbol
     dep = _backtest_deployment(_runner(request), key)
     out = {}
     unavailable: dict[str, str] = {}
-    for tf in dep.strategy.timeframes:
+    for tf in dep.tester_timeframes:
         try:
             run = await _backtest(request, user, key, account_id, symbol, tf, start, end, capital, size_pct,
                                   size_mode, quantity, option_expiry, option_lots, take_profit_points, ema_length,

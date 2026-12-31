@@ -43,6 +43,7 @@ class Deployment:
     backtest_initial_capital: float | None = None
     backtest_fixed_quantity: int | None = None
     backtest_reference: BacktestReference | None = None
+    backtest_timeframes: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if not KEY_PATTERN.match(self.key):
@@ -75,6 +76,14 @@ class Deployment:
             raise ValueError(
                 f"{self.strategy.name} supports {', '.join(self.strategy.timeframes)}, not {timeframe}"
             )
+
+    @property
+    def tester_timeframes(self) -> tuple[str, ...]:
+        return self.backtest_timeframes or self.strategy.timeframes
+
+    def check_backtest_timeframe(self, timeframe: str) -> None:
+        if timeframe not in self.tester_timeframes:
+            raise ValueError(f"Choose one of the tester timeframes: {', '.join(self.tester_timeframes)}")
 
     @property
     def editable_parameters(self) -> dict[str, int | float | None]:

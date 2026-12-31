@@ -17,7 +17,10 @@ from app.strategies.opening_option_pairs import NIFTY_SPOT
 
 BAR_LENGTH = timedelta(seconds=5)
 EMA_TIMEFRAMES = ("5s", "10s", "30s", "1m", "5m")
-BAR_LABELS = {5: "Five-second", 10: "Ten-second", 30: "Thirty-second", 60: "One-minute", 300: "Five-minute"}
+BAR_LABELS = {
+    5: "Five-second", 10: "Ten-second", 30: "Thirty-second", 60: "One-minute", 300: "Five-minute",
+    600: "Ten-minute", 900: "Fifteen-minute", 1800: "Thirty-minute", 3600: "One-hour",
+}
 TRADE_START = time(9, 16)
 SESSION_END = time(15, 30)
 WARMUP_DAYS = timedelta(days=10)
@@ -234,11 +237,20 @@ def _candles_by_day(candles: list[Candle]) -> dict[date, list[Candle]]:
     return {day: list(bars.values()) for day, bars in dated.items()}
 
 
-def signal_bars(history: dict[date, list[Candle]], seconds: int, before: datetime) -> dict[date, list[Candle]]:
-    """Build only signal candles whose close time has passed, aligned with the paper tick bars."""
+def signal_bars(
+    history: dict[date, list[Candle]], seconds: int, before: datetime, *, source_seconds: int = 5,
+) -> dict[date, list[Candle]]:
+    """Build completed candles, anchoring the longer tester intervals at the session open."""
     length = timedelta(seconds=seconds)
-    return {day: [bar for bar in _aggregate(bars, seconds, source_seconds=5) if bar.start + length <= before]
-            for day, bars in history.items()}
+    signals = {}
+    for day, bars in history.items():
+        offset = int(datetime.combine(day, MARKET_OPEN, IST).timestamp()) % seconds if seconds > 300 else 0
+        cutoff = min(before, datetime.combine(day, SESSION_END, IST))
+        signals[day] = [
+            bar for bar in _aggregate(bars, seconds, offset, source_seconds=source_seconds)
+            if bar.start + length <= cutoff
+        ]
+    return signals
 
 
 def warmup_bars(history: dict[date, list[Candle]], day: date, ema_length: int, seconds: int) -> list[Candle]:
@@ -260,6 +272,25 @@ def warmup_lookback(ema_length: int, seconds: int) -> timedelta:
     bars_per_session = 375 * 60 // seconds
     sessions = (ema_length + bars_per_session - 1) // bars_per_session
     return max(WARMUP_DAYS, timedelta(days=2 * sessions + 4))
+
+
+async def minute_warmup_signals(
+    broker: Broker | None, symbol: str, signals: dict[date, list[Candle]], first: date,
+    now: datetime, ema_length: int, seconds: int,
+) -> dict[date, list[Candle]]:
+    """Supply older EMA warmup candles without using minute data for simulated fills."""
+    if broker is None or seconds <= 300 or len(warmup_bars(signals, first, ema_length, seconds)) >= ema_length:
+        return {}
+    try:
+        async with asyncio.timeout(15):
+            minutes = await broker.get_contract_history(
+                fyers_history_symbol(symbol), "1", first - warmup_lookback(ema_length, seconds),
+                first - timedelta(days=1),
+            )
+    except (OrderError, OSError, TimeoutError):
+        return {}
+    older = {day: bars for day, bars in _candles_by_day(minutes).items() if day < first and not signals.get(day)}
+    return signal_bars(older, seconds, now, source_seconds=60)
 
 
 def capture_start(now: datetime, seconds: int) -> datetime:
@@ -497,14 +528,20 @@ class NiftyEma200Tp28(Strategy):
         broker: Broker | None, dep: Deployment, symbol: str, timeframe: str, start: date, end: date,
         capital: float, size_pct: float, fixed_quantity: int,
     ) -> Run:
-        dep.check_timeframe(timeframe)
+        dep.check_backtest_timeframe(timeframe)
         now = datetime.now(IST)
+        seconds = TIMEFRAMES[timeframe]
         vwap = dep.backtest_reference == "vwap"
-        lookback = timedelta(0) if vwap else warmup_lookback(dep.params.ema_length, TIMEFRAMES[timeframe])
+        lookback = timedelta(0) if vwap else warmup_lookback(dep.params.ema_length, seconds)
         sessions, sources = await _load_seconds(broker, symbol, start, end, now, lookback=lookback, prefer_volume=vwap)
+        older = {}
+        if not vwap and seconds > 300 and (first := min((day for day in sessions if day >= start), default=None)):
+            older = await minute_warmup_signals(broker, symbol, signal_bars(sessions, seconds, now), first,
+                                                now, dep.params.ema_length, seconds)
         candles = [c for bars in sessions.values() for c in bars]
         return await asyncio.to_thread(
-            _replay, dep, symbol, start, end, capital, size_pct, fixed_quantity, candles, now, sources, timeframe=timeframe,
+            _replay, dep, symbol, start, end, capital, size_pct, fixed_quantity, candles, now, sources,
+            timeframe=timeframe, older_signals=older,
         )
 
     @staticmethod
@@ -514,7 +551,7 @@ class NiftyEma200Tp28(Strategy):
     ) -> Run:
         from app.strategies.nifty_ema200_options import replay_ema200_options
 
-        dep.check_timeframe(timeframe)
+        dep.check_backtest_timeframe(timeframe)
         return await replay_ema200_options(broker, dep, symbol, start, end, capital, size_pct, expiry, lots, timeframe=timeframe)
 
 
@@ -528,6 +565,7 @@ async def _load_seconds(
 def _replay(
     dep: Deployment, symbol: str, start: date, end: date, capital: float, size_pct: float, fixed_quantity: int,
     candles: list[Candle], now: datetime, sources: dict[date, str], *, timeframe: str = "5s",
+    older_signals: dict[date, list[Candle]] | None = None,
 ) -> Run:
     seconds = TIMEFRAMES[timeframe]
     signal_length = timedelta(seconds=seconds)
@@ -540,7 +578,8 @@ def _replay(
     vwap = dep.backtest_reference == "vwap"
     reference = "VWAP" if vwap else f"EMA {ema_length}"
     signals = signal_bars(history, seconds, now)
-    warmups = {} if vwap else {day: warmup_bars(signals, day, ema_length, seconds) for day in requested}
+    warmup_history = signals | (older_signals or {})
+    warmups = {} if vwap else {day: warmup_bars(warmup_history, day, ema_length, seconds) for day in requested}
     ready = [day for day in requested if signals[day] and
              (has_volume(signals[day]) if vwap else len(warmups[day]) >= ema_length)]
     requirement = "recorded volume for VWAP" if vwap else f"the {ema_length} prior candles required by {reference}"

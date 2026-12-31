@@ -166,10 +166,10 @@ def test_weekly_option_replay_uses_each_contracts_vwap_without_ema_warmup():
     assert trade.exit_reason == "Five-second close below VWAP"
 
 
-@pytest.mark.parametrize("timeframe", ["10s", "30s", "1m", "5m"])
+@pytest.mark.parametrize("timeframe", ["10s", "30s", "1m", "5m", "10m", "15m", "30m", "60m"])
 def test_longer_ema_timeframes_keep_intrabar_spot_and_option_exits(timeframe):
     seconds = TIMEFRAMES[timeframe]
-    start = datetime(2026, 12, 29, 9, 20, tzinfo=IST)
+    start = datetime(2026, 12, 29, 9, 15 if seconds > 300 else 20, tzinfo=IST)
     day = start.date()
     prior = start - timedelta(days=1)
     boundary = start + timedelta(seconds=seconds)
@@ -195,6 +195,32 @@ def test_longer_ema_timeframes_keep_intrabar_spot_and_option_exits(timeframe):
         assert trade.entry_reason == entry_reason(1, 2, seconds)
         assert trade.exit_at == boundary + timedelta(seconds=5)
         assert trade.exit_price == 130 and trade.exit_reason == TARGET_EXIT
+
+
+def test_hourly_tester_can_use_minute_history_for_warmup_only(monkeypatch, tmp_path):
+    monkeypatch.setenv("AUTOTRADE_NIFTY_FYERS_SPOT_ARCHIVE", str(tmp_path))
+    monkeypatch.setenv("AUTOTRADE_NIFTY_SPOT_ARCHIVE", str(tmp_path))
+    day = datetime.now(IST).date() - timedelta(days=2)
+    opened = datetime.combine(day, time(9, 15), IST)
+    prior = opened - timedelta(days=1)
+    boundary = opened + timedelta(hours=1)
+    broker = SimpleNamespace(
+        get_backtest_execution_history=AsyncMock(return_value=[
+            Candle(opened + timedelta(seconds=i), 101, 101, 101, 101) for i in range(0, 3600, 5)
+        ] + [Candle(boundary, 102, 132, 101, 105)]),
+        get_contract_history=AsyncMock(return_value=[
+            Candle(prior + timedelta(minutes=i), 100, 100, 100, 100) for i in range(120)
+        ]),
+    )
+    dep = replace(DEPLOYMENT, params=DEPLOYMENT.params_with_overrides({"ema_length": 2}))
+    report = asyncio.run(dep.strategy.replay_backtest_spot(broker, dep, NIFTY_SPOT, "60m", day, day,
+                                                         500_000, 100, 65))
+    broker.get_contract_history.assert_awaited_once()
+    assert broker.get_contract_history.await_args.args[1] == "1"
+    assert report.candles == 721
+    trade, = report.trades
+    assert trade.entry_at == boundary
+    assert trade.exit_reason == TARGET_EXIT
 
 
 def test_performance_uses_saved_spot_on_disconnected_zerodha_account(deploy, monkeypatch, tmp_path):
@@ -231,7 +257,7 @@ def test_performance_uses_saved_spot_on_disconnected_zerodha_account(deploy, mon
                         params={"account_id": zerodha_id, "symbol": "NSE:NIFTY 50", "start": day, "end": day})
     assert matrix.status_code == 200, matrix.text
     assert set(matrix.json()["timeframes"]) == {"5s"}
-    assert set(matrix.json()["unavailable"]) == {"10s", "30s", "1m", "5m"}
+    assert set(matrix.json()["unavailable"]) == set(DEPLOYMENT.tester_timeframes) - {"5s"}
 
     for account_id, symbol in ((zerodha_id, "NSE:NIFTY 50"), (ACCOUNT, NIFTY_SPOT)):
         response = client.get(

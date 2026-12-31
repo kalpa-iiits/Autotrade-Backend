@@ -186,6 +186,7 @@ DEPLOYMENTS: list[Deployment] = [
         max_orders_per_day=9_000,
         backtest_fixed_quantity=65,
         backtest_reference="ema",
+        backtest_timeframes=(*NiftyEma200Tp28.timeframes, "10m", "15m", "30m", "60m"),
     ),
     Deployment(
         key="5-ema",
