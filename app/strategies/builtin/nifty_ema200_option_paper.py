@@ -90,6 +90,7 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
     manages_limit_orders = True
     reference_name = "EMA"
     close_at = SESSION_END
+    order_product = Product.INTRADAY
 
     @classmethod
     def fixed_quantity_for_timeframe(cls, timeframe: str) -> int | None:
@@ -97,6 +98,9 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
 
     def _entry_quantity(self, contract: OptionContract) -> int:
         return self.ctx.option_quantity(contract.lot)
+
+    async def _exit_product(self, symbol: str) -> Product:
+        return self.order_product
 
     @classmethod
     def rules(cls, params) -> list[dict]:
@@ -202,7 +206,12 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
             return
         self.last_exit_at = boundary
         for symbol, quantity in tuple(self.ctx.positions.items()):
-            await self.ctx.close_position(symbol, quantity, self.exit_reason, product=Product.INTRADAY)
+            try:
+                product = await self._exit_product(symbol)
+            except OrderError as exc:
+                self.ctx.log(f"Exit waiting for product verification: {exc}")
+                continue
+            await self.ctx.close_position(symbol, quantity, self.exit_reason, product=product)
         if not self.ctx.positions:
             self.exit_reason = None
 
@@ -258,7 +267,8 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
         if candidates:
             closed_at, _, symbol, side = min(candidates)
             self.pending_entry = symbol, EntrySignal(side, closed_at)
-        if now >= end and self.ctx.positions:
+        recovering_carry = self.order_product == Product.DELIVERY and self.exit_reason == RECOVERY_EXIT
+        if self.ctx.positions and (now >= end or recovering_carry):
             self.exit_reason = self.exit_reason or SESSION_EXIT
             await self._close(now)
 
@@ -309,7 +319,7 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
             return
         submit = self.ctx.buy if signal.side > 0 else self.ctx.sell
         reason = entry_reason(signal.side, chart.session.ema_length, self.bar_seconds, vwap=chart.session.vwap is not None)
-        await submit(units, reason, symbol=tick.symbol, product=Product.INTRADAY,
+        await submit(units, reason, symbol=tick.symbol, product=self.order_product,
                      submit_before=signal.deadline)
 
 
@@ -331,6 +341,7 @@ class NiftyVwapOptionArrow(NiftyEma200OptionPaper):
     manages_limit_orders = False
     low_latency_order_submission = True
     inline_arrow_dispatch = True
+    order_product = Product.DELIVERY  # Arrow maps delivery on derivatives to NRML.
     close_at = time(15, 20)
     execution_lot = 65
     backtest_option_note = (
@@ -344,12 +355,29 @@ class NiftyVwapOptionArrow(NiftyEma200OptionPaper):
     def _entry_quantity(self, contract: OptionContract) -> int:
         return self.execution_lot if contract.lot == self.execution_lot else 0
 
+    async def _new_day(self, day: date) -> None:
+        self._position_products: dict[str, Product] = {}
+        await super()._new_day(day)
+
+    def on_session_order_fill(self, order: Order) -> None:
+        super().on_session_order_fill(order)
+        if not self.ctx.positions.get(order.symbol):
+            self._position_products.pop(order.symbol, None)
+        elif order.id == self.ctx.entry_order_id and order.product is not None:
+            self._position_products[order.symbol] = order.product
+
+    async def _exit_product(self, symbol: str) -> Product:
+        if (product := self._position_products.get(symbol)) is None:
+            product = await self.ctx.verified_closing_product(symbol)
+            self._position_products[symbol] = product
+        return product
+
     @classmethod
     def rules(cls, params: Params) -> list[dict]:
         return [
             {"kind": "entry_long", "title": "15-minute close crosses above option VWAP", "conditions": [
                 "Select the upcoming-expiry CE 200 points below ATM and PE 200 points above ATM at the 09:16 IST NIFTY open.",
-                "Buy one lot. Hold one position across the pair and choose CE if both signal together.",
+                "Buy one lot using Arrow NRML. Hold one position across the pair and choose CE if both signal together.",
             ]},
             {"kind": "exit", "title": "Intrabar target and VWAP exit", "conditions": [
                 f"Take profit intrabar at +{params.take_profit_points:g} points.",

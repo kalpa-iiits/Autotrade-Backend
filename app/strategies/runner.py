@@ -1280,6 +1280,19 @@ class StrategyContext:
             raise OrderError("The connected broker does not provide exact product positions")
         return await lookup(symbol, product)
 
+    async def verified_closing_product(self, symbol: str) -> Product:
+        """Recover the broker product for an exclusively owned open position."""
+        service = self._runner.service(self._inst.account_id)
+        if service is None:
+            raise OrderError("Broker account not available")
+        broker = service.require()
+        try:
+            async with asyncio.timeout(4):
+                snapshot = await asyncio.gather(broker.get_positions(), broker.get_orders())
+                return await self._runner._confirm_held_close(self._inst, service, snapshot, symbol, None)
+        except (BrokerStateMismatch, BrokerUnavailable, TimeoutError) as exc:
+            raise OrderError(f"Could not verify the closing product for {symbol}: {exc}") from exc
+
     async def wait_for_arrow_close_record(self, symbol: str, deadline_ns: int) -> bool:
         """Let the terminal close reach the ledger before sending an Arrow reversal."""
         service = self._runner.service(self._inst.account_id)

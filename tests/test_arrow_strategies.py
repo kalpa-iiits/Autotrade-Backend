@@ -177,7 +177,8 @@ def test_15m_vwap_routes_a_protected_limit_through_inline_arrow_dispatch(deploy,
         inst = runner.running[instance_id]
         try:
             signal = await asyncio.wait_for(
-                runner.request(inst, Side.BUY, 65, "Fifteen-minute close crossed above VWAP", symbol=CALL), 2,
+                inst.strategy.ctx.buy(65, "Fifteen-minute close crossed above VWAP", symbol=CALL,
+                                      product=inst.strategy.order_product), 2,
             )
             await asyncio.wait_for(persistence_started.wait(), 1)
             assert signal.outcome == "placed"
@@ -185,6 +186,7 @@ def test_15m_vwap_routes_a_protected_limit_through_inline_arrow_dispatch(deploy,
             assert inline_requests == [True]
             assert len(sdk.calls) == 1
             assert str(sdk.calls[0]["order_type"]) == "LMT"
+            assert str(sdk.calls[0]["product"]) == "M"
             assert sdk.calls[0]["quantity"] == 65
         finally:
             release_persistence.set()

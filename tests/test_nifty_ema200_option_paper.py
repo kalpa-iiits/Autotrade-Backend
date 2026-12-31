@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.brokers.base import Candle, OptionContract, OrderError
-from app.orders.schemas import Order, OrderStatus, OrderType, Side
+from app.orders.schemas import Order, OrderStatus, OrderType, Product, Side
 from app.strategies.backtest import IST
 from app.strategies.base import Tick
 from app.strategies.builtin import nifty_ema200_option_paper as paper
@@ -220,10 +220,17 @@ def test_vwap_arrow_confirms_a_15_minute_option_close_and_takes_profit_intrabar(
         await tick(second, 111, 3010)
         ctx.buy.assert_awaited_once()
         assert ctx.buy.call_args.args == (65, "Fifteen-minute close crossed above VWAP")
+        assert ctx.buy.call_args.kwargs["product"] == Product.DELIVERY
         ctx.positions[call.symbol] = 65
-        strategy.fills["buy"] = call.symbol, Side.BUY, 65, 111
+        ctx.entry_order_id = "buy"
+        strategy.on_session_order_fill(Order(
+            id="buy", symbol=call.symbol, side=Side.BUY, quantity=65, order_type=OrderType.LIMIT,
+            status=OrderStatus.FILLED, filled_quantity=65, filled_price=111, product=Product.DELIVERY,
+            created_at=second, updated_at=second,
+        ))
         await tick(second + timedelta(seconds=1), 231, 3100)
         assert ctx.close_position.call_args.args == (call.symbol, 65, "Position reached +120 points intrabar")
+        assert ctx.close_position.call_args.kwargs["product"] == Product.DELIVERY
         ctx.positions.clear()
         strategy.fills["sell"] = call.symbol, Side.SELL, 65, 231
         await tick(third - timedelta(seconds=1), 99, 4000)
@@ -260,20 +267,22 @@ def test_vwap_arrow_configures_on_arrow_with_the_requested_defaults(deploy, monk
     assert not sdk.calls
 
 
-def test_arrow_vwap_squares_off_at_1520():
+@pytest.mark.parametrize("product", [Product.DELIVERY, Product.INTRADAY])
+def test_arrow_vwap_squares_off_at_1520_using_the_recovered_position_product(product):
     at = datetime(2026, 12, 29, 15, 20, tzinfo=IST)
     symbol = "NFO:NIFTY29DEC26C25100"
     ctx = SimpleNamespace(
         positions={symbol: 65}, order_pending=False, pending_order_symbols=set(), strategy_state={},
         dropped_ticks=0, session_order_fills=AsyncMock(return_value=[("filled", symbol, Side.BUY, 65, 100)]),
         preselect_option_symbols=AsyncMock(), close_position=AsyncMock(),
+        verified_closing_product=AsyncMock(return_value=product),
     )
     strategy = paper.NiftyVwapOptionArrow(paper.NiftyVwapOptionArrow.Params(), ctx, 900)
 
     async def square_off():
         await strategy._new_day(at.date())
         await strategy.on_clock(at)
-        ctx.close_position.assert_awaited_once()
-        assert ctx.close_position.call_args.args == (symbol, 65, paper.SESSION_EXIT)
+        ctx.verified_closing_product.assert_awaited_once_with(symbol)
+        ctx.close_position.assert_awaited_once_with(symbol, 65, paper.SESSION_EXIT, product=product)
 
     asyncio.run(square_off())
