@@ -330,6 +330,7 @@ class NiftyVwapOptionArrow(NiftyEma200OptionPaper):
         daily_trade_cap: DailyTradeCap = 200
 
     name = "nifty_vwap_option_arrow"
+    hidden_parameters = frozenset({"ema_length"})
     description = "Buy NIFTY's 200-point ITM CE or PE on Arrow using each contract's 15-minute session VWAP."
     tags = ("NIFTY Options", "VWAP", "Arrow")
     timeframes = ("15m",)

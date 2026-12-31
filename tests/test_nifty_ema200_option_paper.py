@@ -250,6 +250,9 @@ def test_vwap_arrow_configures_on_arrow_with_the_requested_defaults(deploy, monk
     client = deploy(dep)
     catalog = client.get(f"/api/strategies/catalog/{dep.key}", headers=AUTH).json()
     assert catalog["execution_quantity_locked"]
+    assert catalog["backtest_references"] == ["vwap"]
+    assert "ema_length" not in catalog
+    assert "ema_length" not in {field["name"] for field in catalog["params"]}
     account_id, sdk, _ = connect_arrow(client, monkeypatch)
     run(client, ensure_instance, dep, account_id)
     rows = client.get("/api/strategies", headers=AUTH, params={"account_id": account_id}).json()["strategies"]
@@ -260,6 +263,12 @@ def test_vwap_arrow_configures_on_arrow_with_the_requested_defaults(deploy, monk
     assert instance["params"]["take_profit_points"] == 120
     assert instance["params"]["daily_profit_points"] == 200
     assert instance["params"]["daily_trade_cap"] == 200
+    assert "ema_length" not in instance["params"]
+    result = client.get(f"/api/strategies/catalog/{dep.key}/performance", headers=AUTH, params={
+        "account_id": account_id, "symbol": NIFTY_SPOT, "timeframe": "15m", "backtest_reference": "ema",
+    })
+    assert result.status_code == 422
+    assert "VWAP" in result.json()["detail"]
     rows = client.get("/api/strategies", headers=AUTH, params={"account_id": ACCOUNT}).json()["strategies"]
     paper_instance, = [row for row in rows if row["deployment_key"] == dep.key]
     refused = client.post(f"/api/strategies/{paper_instance['id']}/start", headers=AUTH)

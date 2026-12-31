@@ -43,6 +43,7 @@ class Deployment:
     backtest_initial_capital: float | None = None
     backtest_fixed_quantity: int | None = None
     backtest_reference: BacktestReference | None = None
+    backtest_references: tuple[BacktestReference, ...] = ("ema", "vwap")
     backtest_timeframes: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:

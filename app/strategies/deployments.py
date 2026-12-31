@@ -201,6 +201,7 @@ DEPLOYMENTS: list[Deployment] = [
         backtest_initial_capital=500_000,
         backtest_fixed_quantity=65,
         backtest_reference="vwap",
+        backtest_references=("vwap",),
     ),
     Deployment(
         key="5-ema",

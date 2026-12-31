@@ -264,7 +264,10 @@ def _instance_dict(row: StrategyInstance, runner: StrategyRunner) -> dict:
         "active": runner.strategy_active(row),
         "timeframes": list(dep.strategy.timeframes) if dep else [],
         "capital_sizing": dep.strategy.capital_sizing if dep else True,
-        "params": row.params, "status": row.status,
+        "params": ({key: value for key, value in (row.params or {}).items()
+                    if key not in dep.strategy.hidden_parameters}
+                   if dep and dep.strategy.hidden_parameters else row.params),
+        "status": row.status,
         "quantity": row.quantity, "max_order_qty": row.max_order_qty,
         "size_mode": size_mode, "fixed_quantity": locked if locked is not None else row.fixed_quantity,
         "capital_per_trade": (
@@ -416,6 +419,7 @@ def _catalog_dict(dep: Deployment) -> dict:
         {"name": name, "title": f.title or name.replace("_", " ").capitalize(), "description": f.description,
          "value": values.get(name), "default": f.get_default(call_default_factory=True)}
         for name, f in strategy.Params.model_fields.items()
+        if name not in strategy.hidden_parameters
     ]
     for p in params:
         p["default"] = TypeAdapter(object).dump_python(p["default"], mode="json")
@@ -436,8 +440,9 @@ def _catalog_dict(dep: Deployment) -> dict:
         "backtest_initial_capital": dep.backtest_initial_capital,
         "backtest_fixed_quantity": dep.backtest_fixed_quantity,
         "backtest_reference": dep.backtest_reference,
+        **({"backtest_references": list(dep.backtest_references)} if dep.backtest_reference is not None else {}),
         "backtest_timeframes": list(dep.tester_timeframes),
-        **dep.editable_parameters,
+        **{key: value for key, value in dep.editable_parameters.items() if key not in strategy.hidden_parameters},
         "execution_quantity_locked": strategy.fixed_quantity_for_timeframe(dep.timeframe) is not None,
         "backtest_quantity_locked": strategy.fixed_backtest_quantity_for_timeframe(dep.timeframe) is not None,
         "backtest_fixed_size_only": strategy.backtest_fixed_size_only,
@@ -506,7 +511,7 @@ def _with_parameters(dep: Deployment, overrides: dict, saved: dict | None = None
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Set a reference price for the selected instrument")
     if not overrides:
         return dep
-    if overrides.keys() - editable.keys():
+    if overrides.keys() - editable.keys() or overrides.keys() & dep.strategy.hidden_parameters:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This strategy does not support the requested parameter changes")
     return replace(dep, params=dep.params_with_overrides(values))
 
@@ -533,6 +538,9 @@ async def _backtest(request: Request, user: User, key: str, account_id: int, sym
     if backtest_reference is not None:
         if dep.backtest_reference is None:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This strategy uses a fixed reference")
+        if backtest_reference not in dep.backtest_references:
+            available = ", ".join(reference.upper() for reference in dep.backtest_references)
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Choose an available reference ({available}).")
         dep = replace(dep, backtest_reference=backtest_reference)
     try:
         dep.check_backtest_timeframe(timeframe)

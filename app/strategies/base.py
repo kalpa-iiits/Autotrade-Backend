@@ -139,6 +139,8 @@ class Strategy(ABC):
     class Params(BaseModel):
         """Override with the strategy's settings; validated when the deployment is loaded."""
 
+    hidden_parameters: ClassVar[frozenset[str]] = frozenset()
+
     # Shown above its Strategy Tester results, when the backtest differs from live trading.
     backtest_note: ClassVar[str | None] = None
     backtest_symbol: ClassVar[str | None] = None
