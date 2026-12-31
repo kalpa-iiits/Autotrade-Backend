@@ -86,6 +86,7 @@ class Bar:
     low: float
     close: float
     ticks: int
+    volume: float = 0
 
 
 class BarBuilder:
@@ -97,19 +98,20 @@ class BarBuilder:
         self._bucket: int | None = None
         self._bar: Bar | None = None
 
-    def add(self, tick: Tick) -> Bar | None:
+    def add(self, tick: Tick, *, volume: float = 0) -> Bar | None:
         bucket = (int(tick.at.timestamp()) - self.offset_seconds) // self.seconds
         if bucket == self._bucket and self._bar is not None:
             b = self._bar
             b.high, b.low, b.close = max(b.high, tick.price), min(b.low, tick.price), tick.price
             b.ticks += 1
+            b.volume += volume
             return None
         finished = self._bar
         self._bucket = bucket
         self._bar = Bar(
             symbol=tick.symbol, seconds=self.seconds,
             start=datetime.fromtimestamp(bucket * self.seconds + self.offset_seconds, tz=timezone.utc),
-            open=tick.price, high=tick.price, low=tick.price, close=tick.price, ticks=1,
+            open=tick.price, high=tick.price, low=tick.price, close=tick.price, ticks=1, volume=volume,
         )
         return finished
 

@@ -6,15 +6,17 @@ from datetime import date, datetime, timedelta
 from math import isfinite
 
 from app.brokers import OrderError
-from app.brokers.base import OptionContract
+from app.brokers.base import Candle, OptionContract
 from app.core.db import utcnow
 from app.orders.schemas import Order, Product, Side
-from app.strategies.base import BarBuilder, Tick
+from app.strategies.base import MARKET_OPEN, BarBuilder, Tick
 from app.strategies.builtin.nifty_ema200_tp28 import (
     BAR_LENGTH, SESSION_END, SESSION_EXIT, TRADE_START,
-    EntrySignal, NiftyEma200Tp28, Session, _candles_by_day, _new_session, _regular, capture_start, entry_reason, profit_exit,
+    EntrySignal, NiftyEma200Tp28, Session, SessionVwap, _candles_by_day, _new_session, _regular,
+    capture_start, entry_reason, profit_exit,
     signal_bars, warmup_bars, warmup_lookback,
 )
+from app.strategies.deployment import DailyProfitPoints, DailyTradeCap, TakeProfitPoints
 from app.strategies.nifty_option_replay import unique_candles
 from app.strategies.nifty_spot_seconds import archived_instrument_sessions, fyers_history_symbol
 from app.strategies.opening_option_pairs import IST, select_pair
@@ -30,6 +32,20 @@ class PremiumChart:
     capture_from: datetime
     bars: BarBuilder
     last_tick: datetime | None = None
+    session_volume: float | None = None
+
+    def add_tick(self, tick: Tick, at: datetime) -> bool:
+        volume = 0.0
+        if self.session.vwap is not None:
+            cumulative = tick.traded_volume
+            if cumulative is None or (self.session_volume is not None and cumulative < self.session_volume):
+                return False
+            if self.session_volume is not None:
+                volume = cumulative - self.session_volume
+            self.session_volume = cumulative
+        self.bars.add(Tick(tick.symbol, tick.price, at), volume=volume)
+        self.last_tick = at
+        return True
 
 
 @dataclass
@@ -72,6 +88,7 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
     resume_pending_option_entries = False
     # Use the paper broker's market fills for the next quote instead of the live option limit chaser.
     manages_limit_orders = True
+    reference_name = "EMA"
 
     @classmethod
     def fixed_quantity_for_timeframe(cls, timeframe: str) -> None:
@@ -157,7 +174,7 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
             pair = select_pair(await self.ctx.option_contracts(), spot, self.day)
             charts = await asyncio.gather(*(self._warm_chart(contract, now) for contract in pair.values()))
         except (OrderError, ValueError, KeyError, OSError) as exc:
-            self.ctx.log(f"Waiting for the option pair or EMA {self.params.ema_length} warmup: {exc}")
+            self.ctx.log(f"Waiting for the option pair or {self.reference_name} history: {exc}")
             return
         selected = {chart.contract.symbol: chart for chart in charts}
         if await self.ctx.preselect_option_symbols(set(selected) | set(self.ctx.positions)):
@@ -215,18 +232,22 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
         flat = not self.ctx.positions and not self.ctx.order_pending and self.pending_entry is None
         for symbol, chart, bar in closed:
             session = chart.session
-            crossover = session.observe_close(bar.close)
+            crossover = session.observe_candle(
+                Candle(bar.start, bar.open, bar.high, bar.low, bar.close, bar.volume),
+            )
             if basis is None or self.exit_reason:
                 continue
             session.position = (1 if basis.quantity > 0 else -1) if basis.symbol == symbol else 0
             session.entry = basis.entry if session.position else None
             session.realized, session.halted = basis.realized, self.halted
             closed_at = bar.start + timedelta(seconds=bar.seconds)
-            reason, side = session.decision(bar.close, crossover, final_bar=closed_at >= end)
+            reason, side = session.decision(bar.close, crossover, final_bar=closed_at >= end, long_only=self.long_only)
             if session.halted:
                 await self._halt()
             if reason and session.position:
                 self.exit_reason = reason
+            if session.vwap is not None and (chart.last_tick is None or closed_at - chart.last_tick > BAR_LENGTH):
+                continue
             if side and (flat or reason) and not self.halted and now < min(end, closed_at + BAR_LENGTH):
                 candidates.append((closed_at, chart.contract.kind, symbol, side))
         if candidates:
@@ -262,8 +283,8 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
                 await self._close(now)
         if chart is None or at < chart.capture_from:
             return
-        chart.last_tick = at
-        chart.bars.add(Tick(tick.symbol, tick.price, at))
+        if not chart.add_tick(tick, at):
+            return
         if self.pending_entry is None or self.pending_entry[0] != tick.symbol:
             return
         if self.ctx.positions or self.ctx.order_pending:
@@ -274,12 +295,66 @@ class NiftyEma200OptionPaper(NiftyEma200Tp28):
         if basis is None or basis.symbol is not None or self.limits.goal_reached(basis.realized):
             await self._halt()
             return
-        if self.halted or not self.limits.allows_entry(basis.entries) or not self.ctx.entry_orders_available:
+        if (self.halted or (self.long_only and signal.side < 0)
+                or not self.limits.allows_entry(basis.entries) or not self.ctx.entry_orders_available):
             return
         units = self.ctx.option_quantity(chart.contract.lot)
         if not units:
             self.ctx.log(f"Use a whole number of lots for {tick.symbol}")
             return
         submit = self.ctx.buy if signal.side > 0 else self.ctx.sell
-        await submit(units, entry_reason(signal.side, chart.session.ema_length, self.bar_seconds), symbol=tick.symbol, product=Product.INTRADAY,
+        reason = entry_reason(signal.side, chart.session.ema_length, self.bar_seconds, vwap=chart.session.vwap is not None)
+        await submit(units, reason, symbol=tick.symbol, product=Product.INTRADAY,
                      submit_before=signal.deadline)
+
+
+class NiftyVwapOptionPaper(NiftyEma200OptionPaper):
+    class Params(NiftyEma200OptionPaper.Params):
+        take_profit_points: TakeProfitPoints = 120
+        daily_profit_points: DailyProfitPoints = 200
+        daily_trade_cap: DailyTradeCap = 200
+
+    name = "nifty_vwap_option_paper"
+    description = "Paper-trade long entries in NIFTY's 200-point ITM CE and PE using each contract's session VWAP."
+    tags = ("NIFTY Options", "VWAP", "Paper")
+    timeframes = ("15m",)
+    default_timeframe = "15m"
+    reference_name = "VWAP"
+    long_only = True
+
+    @classmethod
+    def rules(cls, params: Params) -> list[dict]:
+        return [
+            {"kind": "entry_long", "title": "15-minute close crosses above option VWAP", "conditions": [
+                "Select the upcoming-expiry CE 200 points below ATM and PE 200 points above ATM at the 09:16 IST NIFTY open.",
+                "Buy one lot. Hold one position across the pair and choose CE if both signal together.",
+            ]},
+            {"kind": "exit", "title": "Intrabar target and VWAP exit", "conditions": [
+                f"Take profit intrabar at +{params.take_profit_points:g} points.",
+                "Exit on a 15-minute close below the option's session VWAP or at the session close.",
+                params.daily_limits.goal_rule(paired=True),
+                params.daily_limits.cap_rule(paired=True, long_only=True),
+            ]},
+        ]
+
+    async def _warm_chart(self, contract: OptionContract, now: datetime) -> PremiumChart:
+        opened = datetime.combine(self.day, MARKET_OPEN, IST)
+        try:
+            async with asyncio.timeout(10):
+                rows = await self.ctx.history("1", days=0, symbol=contract.symbol)
+        except TimeoutError as exc:
+            raise OrderError(f"Minute history timed out for {contract.symbol}") from exc
+        minutes = [c for c in unique_candles(rows) if opened <= c.start and c.start + timedelta(minutes=1) <= now]
+        volume = sum(c.volume for c in minutes)
+        if not minutes or minutes[0].start != opened or not isfinite(volume) or volume <= 0:
+            raise OrderError(f"Waiting for session opening volume for {contract.symbol}")
+        session = Session(self.day, 0, 0, take_profit=self.params.take_profit_points, limits=self.limits,
+                          bar_seconds=self.bar_seconds, vwap=SessionVwap())
+        builder = BarBuilder(self.bar_seconds, int(opened.timestamp()) % self.bar_seconds)
+        for candle in minutes:
+            for price, volume in ((candle.open, candle.volume), (candle.high, 0), (candle.low, 0), (candle.close, 0)):
+                if bar := builder.add(Tick(contract.symbol, price, candle.start), volume=volume):
+                    session.observe_candle(Candle(bar.start, bar.open, bar.high, bar.low, bar.close, bar.volume))
+        if bar := builder.close_due(now):
+            session.observe_candle(Candle(bar.start, bar.open, bar.high, bar.low, bar.close, bar.volume))
+        return PremiumChart(contract, session, now, builder, session_volume=volume)

@@ -180,3 +180,69 @@ def test_paper_option_instance_can_be_added_stopped(deploy):
     instance, = [row for row in rows if row["deployment_key"] == DEPLOYMENT.key]
     assert instance["status"] == "stopped"
     assert instance["symbol"] == NIFTY_SPOT
+
+
+def test_vwap_paper_confirms_a_15_minute_option_close_and_takes_profit_intrabar(monkeypatch):
+    selection = datetime(2026, 12, 29, 9, 16, tzinfo=IST)
+    opened = selection - timedelta(minutes=1)
+    first, second, third = (opened + timedelta(minutes=i) for i in (15, 30, 45))
+    day = selection.date()
+    clock = [selection]
+    call = OptionContract("NFO:NIFTY26DEC25100CE", "CE", 25100, day, 65)
+    put = OptionContract("NFO:NIFTY26DEC25500PE", "PE", 25500, day, 65)
+    monkeypatch.setattr(paper, "utcnow", lambda: clock[0])
+
+    async def history(resolution, days, *, symbol=None):
+        if symbol is None:
+            return [Candle(selection, 25332, 25332, 25332, 25332)]
+        return [Candle(opened, 100, 100, 100, 100, 1000)]
+
+    ctx = SimpleNamespace(
+        positions={}, pending_order_symbols=set(), strategy_state={}, dropped_ticks=0, order_pending=False,
+        entry_orders_available=True, session_order_fills=AsyncMock(return_value=[]),
+        preselect_option_symbols=AsyncMock(return_value=True), option_contracts=AsyncMock(return_value=[call, put]),
+        history=history, option_quantity=lambda lot: lot, log=lambda msg: None,
+        buy=AsyncMock(), sell=AsyncMock(), close_position=AsyncMock(), save_strategy_state=AsyncMock(),
+    )
+    strategy = paper.NiftyVwapOptionPaper(paper.NiftyVwapOptionPaper.Params(), ctx, 900)
+
+    async def tick(at, price, volume):
+        clock[0] = at
+        await strategy.on_tick(Tick(call.symbol, price, at, traded_volume=volume))
+
+    async def run_paper():
+        await strategy.on_start()
+        await tick(selection, 100, 1050)
+        await tick(first - timedelta(seconds=1), 100, 2000)
+        await tick(first, 100, 2010)
+        await tick(second - timedelta(seconds=1), 110, 3000)
+        ctx.buy.assert_not_awaited()
+        await tick(second, 111, 3010)
+        ctx.buy.assert_awaited_once()
+        assert ctx.buy.call_args.args == (65, "Fifteen-minute close crossed above VWAP")
+        ctx.positions[call.symbol] = 65
+        strategy.fills["buy"] = call.symbol, Side.BUY, 65, 111
+        await tick(second + timedelta(seconds=1), 231, 3100)
+        assert ctx.close_position.call_args.args == (call.symbol, 65, "Position reached +120 points intrabar")
+        ctx.positions.clear()
+        strategy.fills["sell"] = call.symbol, Side.SELL, 65, 231
+        await tick(third - timedelta(seconds=1), 99, 4000)
+        await tick(third, 98, 4010)
+        ctx.sell.assert_not_awaited()
+
+    asyncio.run(run_paper())
+
+
+def test_vwap_option_paper_can_start_with_the_requested_defaults(deploy):
+    from app.strategies.deployments import DEPLOYMENTS
+    from tests.test_strategies import start_strategy
+
+    dep = next(item for item in DEPLOYMENTS if item.key == "nifty-vwap-15m-options-paper")
+    client = deploy(dep)
+    instance = start_strategy(client, dep.key)
+    assert instance["status"] == "running"
+    assert instance["timeframe"] == "15m"
+    assert instance["quantity"] == 65
+    assert instance["params"]["take_profit_points"] == 120
+    assert instance["params"]["daily_profit_points"] == 200
+    assert instance["params"]["daily_trade_cap"] == 200
