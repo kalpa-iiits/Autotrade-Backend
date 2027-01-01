@@ -16,6 +16,9 @@ try a strategy without real money, run it on a paper account.
 from dataclasses import replace
 
 from app.strategies.builtin.ema5 import Ema5
+from app.strategies.builtin.manual_trading import KEY as MANUAL_TRADING_KEY
+from app.strategies.builtin.manual_trading import MAX_UNITS as MANUAL_MAX_UNITS
+from app.strategies.builtin.manual_trading import ManualTrading
 from app.strategies.builtin.nifty_0922_auto_options import Nifty0922AutoOptionBreakout
 from app.strategies.builtin.nifty_adaptive_premium_reset_13l import (
     NiftyAdaptivePremiumReset13LStrategy,
@@ -114,6 +117,10 @@ NIFTY_GREEN_OPTION_ARM = Deployment(
 )
 
 DEPLOYMENTS: list[Deployment] = [
+    Deployment(
+        key=MANUAL_TRADING_KEY, label="Manual Trading", strategy=ManualTrading, quantity=1,
+        max_order_qty=MANUAL_MAX_UNITS, max_position=MANUAL_MAX_UNITS, max_orders_per_day=100_000,
+    ),
     Deployment(
         key=HEDGE_KEY,
         label="NIFTY 09:16 Opening Reference Hedges",

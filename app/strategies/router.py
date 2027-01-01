@@ -30,6 +30,7 @@ from app.strategies.backtest import (
     DEFAULT_CAPITAL, DEFAULT_SIZE_PCT, DEPLOYMENT_SIZE, Backtester, BacktestCoverageError, BacktestError, Run,
 )
 from app.strategies.base import OPENING_EXECUTION_BROKERS
+from app.strategies.builtin.manual_trading import KEY as MANUAL_TRADING_KEY
 from app.strategies.builtin.nifty_crossover_arm_replay import CROSSOVER_ARM_REPLAY
 from app.strategies.builtin.nifty_green_candle_option_arm import EXECUTION_BROKERS, MAX_UNITS, OPTIONS_ARM_KEY
 from app.strategies.builtin.nifty_reference_breakout_launcher import NIFTY_REFERENCE_BREAKOUT_LAUNCHER_KEY
@@ -157,7 +158,7 @@ def _latency_metric(values: list[float]) -> LatencyMetric:
 def _signal_latency(timings: dict, stage: str) -> float | None:
     """Return trigger/exit-detection to stage latency from one monotonic execution trace."""
     exit_trace = timings.get("phase") == "exit"
-    prefix = "decision" if exit_trace else "tick"
+    prefix = "decision" if exit_trace or "decision_to_trigger_detected_ms" in timings else "tick"
     detected = "exit_detected" if exit_trace else "trigger_detected"
     try:
         origin = float(timings[f"{prefix}_to_{detected}_ms"])
@@ -256,6 +257,11 @@ def _instance_dict(row: StrategyInstance, runner: StrategyRunner) -> dict:
         row, live.last_price if live else None, lot_size if live or not default_to_lot else 0,
         default_to_lot=default_to_lot,
     )
+    fixed = locked if locked is not None else row.fixed_quantity
+    if row.deployment_key == MANUAL_TRADING_KEY:
+        prepared = row.strategy_state["manual_preparation"]
+        fixed = total = prepared["quantity"]
+        lot_size = total // prepared["lots"]
     size_mode = "fixed" if locked is not None else row.size_mode
     data = {
         "id": row.id, "account_id": row.account_id, "deployment_key": row.deployment_key,
@@ -269,7 +275,7 @@ def _instance_dict(row: StrategyInstance, runner: StrategyRunner) -> dict:
                    if dep and dep.strategy.hidden_parameters else row.params),
         "status": row.status,
         "quantity": row.quantity, "max_order_qty": row.max_order_qty,
-        "size_mode": size_mode, "fixed_quantity": locked if locked is not None else row.fixed_quantity,
+        "size_mode": size_mode, "fixed_quantity": fixed,
         "capital_per_trade": (
             float(row.capital_per_trade) if locked is None and row.capital_per_trade is not None else None
         ),
@@ -400,7 +406,7 @@ async def list_strategies(request: Request, include_hidden: bool = False, accoun
             {"key": d.key, "strategy": d.strategy.name, "description": d.strategy.description,
              "default_symbol": d.symbol, "default_timeframe": d.timeframe,
              "timeframes": list(d.strategy.timeframes)}
-            for d in runner.deployments.values() if d.key not in SIDES and d.key != HEDGE_KEY
+            for d in runner.deployments.values() if d.key not in SIDES and d.key not in (HEDGE_KEY, MANUAL_TRADING_KEY)
         ],
         "strategies": [_instance_dict(r, runner) for r in rows],
         "pagination": _pagination(
@@ -585,7 +591,7 @@ async def list_catalog(request: Request, page: int = Query(1, ge=1),
                        user: User = Depends(require_user)):
     """Strategies defined in code, paginated for the strategy library."""
     runner = _runner(request)
-    hidden = {*SIDES, HEDGE_KEY, OPEN_REFERENCE_KEY, OPTIONS_ARM_KEY}
+    hidden = {*SIDES, HEDGE_KEY, OPEN_REFERENCE_KEY, OPTIONS_ARM_KEY, MANUAL_TRADING_KEY}
     deployments = [d for d in runner.deployments.values() if d.key not in hidden]
     start = (page - 1) * page_size
     return {
@@ -753,6 +759,8 @@ async def add_instance(request: Request, body: InstanceCreate, user: User = Depe
     account = await store.get_account(body.account_id)
     if not owns(user, account):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No such broker account")
+    if body.deployment_key == MANUAL_TRADING_KEY:
+        raise HTTPException(422, "Prepare this contract from Manual Trading")
     if body.deployment_key in SIDES or body.deployment_key == OPTIONS_ARM_KEY:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Add these legs using Auto CE + PE")
     if body.deployment_key == HEDGE_KEY:
@@ -957,6 +965,8 @@ async def update_instance(request: Request, instance_id: int, body: InstanceUpda
     """
     runner = _runner(request)
     row = await _get(instance_id, user)
+    if row.deployment_key == MANUAL_TRADING_KEY:
+        raise HTTPException(422, "Configure this contract from Manual Trading")
     if row.deployment_key == HEDGE_KEY:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "The opening strategies manage this hedge instance automatically")
     if row.deployment_key == OPTIONS_ARM_KEY:
@@ -1108,7 +1118,9 @@ async def stop_instance(request: Request, instance_id: int, user: User = Depends
                 raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
         else:
             live = runner.running.get(row.id)
-            if row.deployment_key == OPTIONS_ARM_KEY and live and (live.positions or live.pending_order_ids or live.unknown_submission_ids):
+            if (live and ((row.deployment_key == OPTIONS_ARM_KEY and
+                          (live.positions or live.pending_order_ids or live.unknown_submission_ids))
+                         or (row.deployment_key == MANUAL_TRADING_KEY and live.strategy.busy))):
                 raise HTTPException(status.HTTP_409_CONFLICT,
                                     "Wait for the protected option position and outstanding orders to close before stopping")
             await runner.stop(instance_id)

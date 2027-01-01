@@ -1,6 +1,7 @@
 """Tickers app, per broker account: live prices on the account's /ws/tickers (subscribe,
 receive `tick` messages), plus REST market data from that account's broker: quotes and candles."""
 
+import asyncio
 from datetime import date, datetime, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -21,14 +22,38 @@ _adapter = TypeAdapter(TickerMessage)
 @router.websocket("/accounts/{account_id}/ws/tickers")
 async def tickers_socket(ws: WebSocket, account_id: int):
     runtime = ws.app.state.accounts.get(account_id)
+    depth_symbols: set[str] = set()
+    depth_task: asyncio.Task | None = None
 
-    async def handle(msg: Subscribe) -> dict:
+    async def publish_depth() -> None:
+        # Arrow sends book changes even when there is no new trade to publish as a chart tick.
+        # Sample its local book independently of LTP, without any broker HTTP requests.
+        previously_visible: set[str] = set()
+        while True:
+            for symbol in depth_symbols:
+                depth = runtime.streamed_bbo(symbol)
+                if depth is not None or symbol in previously_visible:
+                    runtime.tickers_ws.send(ws, {"type": "bbo", "symbol": symbol, "depth": depth})
+                if depth is None:
+                    previously_visible.discard(symbol)
+                else:
+                    previously_visible.add(symbol)
+            previously_visible.intersection_update(depth_symbols)
+            await asyncio.sleep(0.1)
+
+    async def handle(msg: Subscribe, _received_ns: int) -> dict:
+        nonlocal depth_task
         connections, service = runtime.tickers_ws, runtime.service
         subs = connections.subscriptions[ws]
         if msg.action == "subscribe":
             subs.update(msg.symbols)
             await service.require().subscribe(msg.symbols)
+            if msg.include_depth:
+                depth_symbols.update(msg.symbols)
+                if depth_task is None:
+                    depth_task = asyncio.create_task(publish_depth())
         else:
+            depth_symbols.difference_update(msg.symbols)
             subs.difference_update(msg.symbols)
             unwatched = set(msg.symbols) - service.watched_symbols()
             if unwatched and service.connected:
@@ -36,6 +61,9 @@ async def tickers_socket(ws: WebSocket, account_id: int):
         return {"symbols": sorted(subs)}
 
     async def on_disconnect(ws: WebSocket) -> None:
+        if depth_task is not None:
+            depth_task.cancel()
+            await asyncio.gather(depth_task, return_exceptions=True)
         # Drop upstream subscriptions nobody else on this account is still watching.
         service = runtime.service
         unwatched = runtime.tickers_ws.remove(ws) - service.watched_symbols()

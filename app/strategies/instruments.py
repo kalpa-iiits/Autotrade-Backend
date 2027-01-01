@@ -22,6 +22,13 @@ OPTION_SYMBOL = re.compile(rf"\d(?:CE|PE)$|{_ARROW_OPTION}")
 ARROW_FUTURE = re.compile(rf"^(?:NFO|BFO|MCXFO):[A-Z0-9&_-]+?{_ARROW_EXPIRY}F$")
 
 
+def listed_option_side(symbol: str) -> Literal["CE", "PE"] | None:
+    match = OPTION_SYMBOL.search(symbol)
+    if match is None:
+        return None
+    return "CE" if match.group("arrow_side") == "C" or symbol.endswith("CE") else "PE"
+
+
 def option_side(symbol: str) -> Literal["CE", "PE"] | None:
     if match := OPTION_SYMBOL.search(symbol):
         if side := match.group("arrow_side"):

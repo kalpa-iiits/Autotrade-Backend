@@ -1,5 +1,6 @@
 """Shared WebSocket loop used by every app's endpoint: auth, parsing, replies, errors."""
 
+from time import monotonic_ns
 from typing import Any, Awaitable, Callable
 
 from fastapi import WebSocket, WebSocketDisconnect, status
@@ -12,8 +13,8 @@ from app.core.connections import ConnectionManager
 from app.core.schemas import Ping
 
 
-# Takes a validated message, returns the extra fields for its "ack" reply.
-Handler = Callable[[Any], Awaitable[dict]]
+# Takes a validated message and its server receipt time, then returns its ack fields.
+Handler = Callable[[Any, int], Awaitable[dict]]
 
 
 async def serve(
@@ -45,6 +46,7 @@ async def serve(
     try:
         while True:
             raw = await ws.receive_text()
+            received_ns = monotonic_ns()
             try:
                 msg = adapter.validate_json(raw)
             except ValidationError as e:
@@ -57,7 +59,7 @@ async def serve(
 
             reply = {"type": "ack", "action": msg.action, "request_id": msg.request_id}
             try:
-                reply.update(await handle(msg))
+                reply.update(await handle(msg, received_ns))
             except Exception as e:
                 # OrderError is an expected refusal; anything else (e.g. broker API down)
                 # is still reported instead of killing the socket.

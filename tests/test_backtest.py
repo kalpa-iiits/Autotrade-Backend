@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from app.brokers.base import Candle, OptionContract
 from app.strategies.backtest import Backtester, History, SimTrade, Simulation, _aggregate, summarize, trade_rows
 from app.strategies.base import Bar, Strategy
+from app.strategies.builtin.ema5 import TARGET_POINTS as EMA5_TARGET
 from app.strategies.builtin.sma_crossover import SmaCrossover
 from app.strategies.deployment import Deployment
 from app.strategies.deployments import DEPLOYMENTS
@@ -85,13 +86,13 @@ def test_ema5_replays_both_premiums_for_the_selected_expiry(deploy, monkeypatch,
         if symbol == put.symbol:
             return [
                 *[at(first, minute, premium, premium, premium, premium) for minute in range(15, 21)],
-                at(first, 21, 144, 158, 140, 158),
+                at(first, 21, 144, 158 + EMA5_TARGET, 140, 158 + EMA5_TARGET),
             ]
         return [
             row for day in (first, second) for row in (
                 *[at(day, minute, premium, premium, premium, premium) for minute in range(15, 20)],
                 at(day, 20, premium, premium, premium - 8, premium - 3),
-                at(day, 21, premium - 3, premium + 8, premium - 3, premium + 8),
+                at(day, 21, premium - 3, premium + 8 + EMA5_TARGET, premium - 3, premium + 8 + EMA5_TARGET),
             )
         ]
 
@@ -108,7 +109,7 @@ def test_ema5_replays_both_premiums_for_the_selected_expiry(deploy, monkeypatch,
     assert report["symbol"] == spot
     assert report["option_expiry"] == expiry.isoformat() and report["option_lots"] == 2
     assert [(row["option"]["kind"], row["quantity"], row["entry_price"], row["exit_price"])
-            for row in report["trades"]] == [("CE", 130, 98, 104), ("PE", 130, 144, 155)]
+            for row in report["trades"]] == [("CE", 130, 98, 99 + EMA5_TARGET), ("PE", 130, 144, 150 + EMA5_TARGET)]
     assert report["trades"][1]["entry_at"].endswith("09:21:00+05:30")
     assert any("1 without both premium histories" in item for item in report["assumptions"])
 
@@ -118,7 +119,7 @@ def test_ema5_replays_both_premiums_for_the_selected_expiry(deploy, monkeypatch,
     assert direct.is_success, direct.text
     direct_report = direct.json()
     assert direct_report["symbol"] == call.symbol and direct_report["option_expiry"] is None
-    assert [(row["entry_price"], row["exit_price"]) for row in direct_report["trades"]] == [(98, 104)]
+    assert [(row["entry_price"], row["exit_price"]) for row in direct_report["trades"]] == [(98, 99 + EMA5_TARGET)]
 
 
 def test_ema5_rolls_weekly_expiries_and_supports_a_fixed_expiry(deploy, monkeypatch, tmp_path):
@@ -143,7 +144,7 @@ def test_ema5_rolls_weekly_expiries_and_supports_a_fixed_expiry(deploy, monkeypa
                         if minute == 20 and offset:
                             price -= 6
                         if minute == 21:
-                            price += 8
+                            price += 8 + EMA5_TARGET
                         at = datetime.combine(day, time(9, minute, offset), IST)
                         writer.writerow((int(at.timestamp()), price, price, price, price, 1))
 
@@ -178,7 +179,7 @@ def test_ema5_rolls_weekly_expiries_and_supports_a_fixed_expiry(deploy, monkeypa
     }
 
     assert {(row["option"]["kind"], row["entry_price"], row["exit_price"]) for row in rolled["trades"]} == {
-        ("CE", 94, 103), ("PE", 144, 153),
+        ("CE", 94, 98 + EMA5_TARGET), ("PE", 144, 148 + EMA5_TARGET),
     }
     assert all(row["entry_at"].endswith("09:20:05+05:30") and row["exit_at"].endswith("09:21:00+05:30")
                for row in rolled["trades"])
@@ -216,6 +217,28 @@ def test_ema5_squares_off_each_session_and_blocks_late_entries(first_cutoff_minu
         assert (first.exit_at, first.exit_price) == (start.replace(minute=first_cutoff_minute), 91.95)
     assert (second.exit_at, second.exit_price) == (start.replace(minute=15) + timedelta(days=1), 91.95)
     assert sim.position == 0
+
+
+@pytest.mark.parametrize("move", ["entry candle", "touch", "gap"])
+def test_ema5_stop_fills_from_entry_price(move):
+    dep = next(item for item in DEPLOYMENTS if item.key == "5-ema")
+    start = datetime(2026, 12, 17, 10, tzinfo=IST)
+    bars = candles([100] * 5, start)
+    entry_at = start + timedelta(minutes=5)
+    bars.append(Candle(entry_at, 100, 101, 75 if move == "entry candle" else 95, 100))
+    if move == "gap":
+        bars.append(Candle(entry_at + timedelta(minutes=1), 75, 100, 75, 100))
+    elif move == "touch":
+        bars.append(Candle(entry_at + timedelta(minutes=1), 100, 101, 78, 100))
+
+    sim = Simulation(dep, SYM, "1m", daily=[], capital=1000, size_pct=100, tick_size=0.05)
+    asyncio.run(sim.run(bars))
+    trade = sim.trades[0]
+    assert trade.entry_price == 98
+    assert trade.exit_price == (74.95 if move == "gap" else 77.95)
+    assert trade.exit_reason == "20-point stop-loss"
+    if move == "gap":
+        assert trade.exit_at == entry_at + timedelta(minutes=1)
 
 
 def test_size_comes_from_equity_and_compounds():

@@ -28,7 +28,7 @@ import asyncio
 import logging
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, KeysView, Set
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -55,10 +55,11 @@ from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Produc
 from app.strategies.backtest import Backtester
 from app.strategies.base import ENTRY_LEDGER_PAUSED, TIMEFRAMES, OptionEntryLimits, Strategy, Tick
 from app.strategies.broker_exit_reconciliation import EXIT_RECONCILIATION_SOURCE, attribute_broker_exits
+from app.strategies.builtin.manual_trading import KEY as MANUAL_TRADING_KEY
 from app.strategies.builtin.nifty_reference_breakout_launcher import NIFTY_REFERENCE_BREAKOUT_LAUNCHER_KEY
 from app.strategies.builtin.reference_line_breakout import REFERENCE_LINE_BREAKOUT_KEY
 from app.strategies.deployment import Deployment
-from app.strategies.instruments import ARROW_FUTURE, NIFTY_OPTION_SYMBOL, OPTION_SYMBOL
+from app.strategies.instruments import ARROW_FUTURE, NIFTY_OPTION_SYMBOL, OPTION_SYMBOL, listed_option_side
 from app.strategies.models import StrategyInstance, StrategySignal
 from app.strategies.opening_option_pairs import (
     BROKER_STOP_REASON, OPEN_REFERENCE_KEY, OPEN_REFERENCE_TP50_KEY, PAIR_BY_LEG, RETIRED_AUTO_LEGS, SIDES,
@@ -654,10 +655,13 @@ class StrategyContext:
         service = self._runner.service(self._inst.account_id)
         return bool(service and service.connected and service.records_reliable())
 
-    def start_execution_trace(self, phase: str = "entry", *, flat_ns: int | None = None) -> None:
+    def start_execution_trace(self, phase: str = "entry", *, flat_ns: int | None = None,
+                              received_ns: int | None = None) -> None:
         """Mark a live entry/exit decision without performing I/O on the hot path."""
         self._runner.start_execution_trace(
-            self._inst, phase=phase, flat_ns=flat_ns, decision=self._crossover_decision,
+            self._inst, phase=phase, flat_ns=flat_ns,
+            decision=self._crossover_decision if received_ns is None else (received_ns, utcnow()),
+            decision_only=received_ns is not None,
         )
 
     def capture_reentry_trigger(self, tick: Tick) -> None:
@@ -700,6 +704,9 @@ class StrategyContext:
         CE/PE symbol to interpret a later fill and to close it safely after a restart.
         """
         return self._inst.held_symbol if self._inst.position or self._inst.pending_order_ids else None
+
+    def manual_buy_scope(self, side: str) -> AbstractAsyncContextManager[None]:
+        return self._runner.manual_buy_scope(self._inst, side)
 
     async def buy(self, quantity: int | None = None, reason: str | None = None,
                   symbol: str | None = None,
@@ -1647,6 +1654,7 @@ class StrategyRunner:
         self._start_locks: dict[int, asyncio.Lock] = {}  # a retry and a manual start never overlap
         # Recovery and unrelated strategies take exclusive submission access per account/symbol.
         self._symbol_submission_locks: dict[tuple[int, str], asyncio.Lock] = {}
+        self._manual_buy_locks: dict[tuple[int, str], asyncio.Lock] = {}
         self._opening_submissions: dict[tuple[int, str], set[asyncio.Future[None]]] = {}
         self._order_symbols: dict[tuple[int, str], str] = {}
         self._preloaded_opening_orders: set[tuple[int, str]] = set()
@@ -1707,13 +1715,13 @@ class StrategyRunner:
 
     def start_execution_trace(
         self, inst: RunningInstance, phase: str = "entry", *, flat_ns: int | None = None,
-        decision: tuple[int, datetime] | None = None,
+        decision: tuple[int, datetime] | None = None, decision_only: bool = False,
     ) -> None:
         decision_ns, decided_at = decision if decision is not None else (monotonic_ns(), utcnow())
-        if phase == "exit":
+        if phase == "exit" or decision_only:
             origin_ns, origin_label = decision_ns, "decision"
             values = {
-                "phase": "exit",
+                "phase": phase,
                 "decision_at": decided_at.isoformat(),
                 "decision_to_decision_ms": 0.0,
             }
@@ -5539,6 +5547,56 @@ class StrategyRunner:
                 and (not inst.position or bool(active))
                 and all(self._is_opening_reentry_exit(inst, order_id) for order_id in active))
 
+    def _check_manual_option_side(self, inst: RunningInstance, side: str) -> None:
+        """Check tracked exposure and submissions, including other strikes on this side."""
+        account_id = inst.account_id
+
+        for instances in (self.running, self._stopping):
+            for peer in instances.values():
+                if peer.account_id == account_id and any(
+                    quantity and listed_option_side(symbol) == side for symbol, quantity in peer.positions.items()
+                ):
+                    raise OrderError(f"A {side} position is already open on this account")
+        if any(account == account_id and listed_option_side(symbol) == side
+               for (account, _), symbol in self._order_symbols.items()) or any(
+            account == account_id and pending.instance is not inst and listed_option_side(pending.symbol) == side
+            for (account, _), pending in self._pending_submissions.items()
+        ):
+            raise OrderError(f"A {side} order is already in progress on this account")
+        if any(account == account_id and listed_option_side(symbol) == side
+               for account, symbol in self._durable_unknown_symbols):
+            raise OrderError(f"A {side} submission is still being reconciled on this account")
+
+    @asynccontextmanager
+    async def manual_buy_scope(self, inst: RunningInstance, side: str) -> AsyncIterator[None]:
+        """Serialize manual buys per account and option side until the broker outcome is bound."""
+        lock = self._manual_buy_locks.setdefault((inst.account_id, side), asyncio.Lock())
+        if lock.locked():
+            raise OrderError(f"A {side} buy is already in progress on this account")
+        async with lock:
+            self._check_manual_option_side(inst, side)
+            service = self.service(inst.account_id)
+            if service is None:
+                raise OrderError("Broker account not available")
+            broker = service.require()
+            try:
+                async with asyncio.timeout(5):
+                    # Read orders first so a resting order that fills during verification is
+                    # covered by either the order snapshot or the subsequent position snapshot.
+                    orders = await broker.get_orders()
+                    positions = await broker.get_positions()
+            except Exception as exc:
+                raise OrderError(f"Could not verify {side} positions and orders at the broker") from exc
+            if service.broker is not broker:
+                raise OrderError("Broker connection changed during position verification")
+            if any(p.quantity and listed_option_side(p.symbol) == side for p in positions):
+                raise OrderError(f"A {side} position is already open on this account")
+            if any(o.status not in TERMINAL and listed_option_side(o.symbol) == side
+                   for o in orders):
+                raise OrderError(f"A {side} order is already in progress on this account")
+            self._check_manual_option_side(inst, side)
+            yield
+
     def _check(
         self,
         inst: RunningInstance,
@@ -6163,7 +6221,7 @@ class StrategyRunner:
         return None
 
     def _cached_option_stream_price(
-        self, account_id: int, symbol: str, side: Side, *, tick: Decimal = OPTION_TICK,
+        self, account_id: int, symbol: str, side: Side, buffer_pct: float, *, tick: Decimal = OPTION_TICK,
     ) -> OptionPrice | None:
         """Return a very recent streamed LTP only as a missing-book fallback."""
         now = monotonic()
@@ -6173,11 +6231,9 @@ class StrategyRunner:
             age = now - observed
             if 0 <= age <= OPTION_STREAM_PRICE_MAX_AGE and last > 0:
                 return OptionPrice(
-                    limit_price=option_limit_price(
-                        last, side, self.settings.option_ltp_buffer_pct, tick=tick,
-                    ),
+                    limit_price=option_limit_price(last, side, buffer_pct, tick=tick),
                     basis=f"stream last {last:g}; {age * 1000:.0f}ms old",
-                    source="stream_ltp", buffer_pct=self.settings.option_ltp_buffer_pct,
+                    source="stream_ltp", buffer_pct=buffer_pct,
                     age_ms=age * 1000,
                 )
         return None
@@ -6292,6 +6348,7 @@ class StrategyRunner:
         *, max_book_age_ms: float | None = None,
         stream_only: bool = False,
         at_best: bool = False,
+        fixed_buffer_pct: float | None = None,
         tick: Decimal = OPTION_TICK,
     ) -> OptionPrice | None:
         """Option limit from best ask for a buy or best bid for a sell.
@@ -6299,9 +6356,10 @@ class StrategyRunner:
         LTP is queried only when the relevant market depth is unavailable, and is still used
         to build a protected limit order rather than a market order.
         """
-        buffer_pct = (
-            self.settings.option_limit_buffer_pct if buffer_pct is None else buffer_pct
-        )
+        if fixed_buffer_pct is not None:
+            buffer_pct = fixed_buffer_pct
+        elif buffer_pct is None:
+            buffer_pct = self.settings.option_limit_buffer_pct
         max_book_age = None if max_book_age_ms is None else max_book_age_ms / 1_000
         if stream_only:
             streamed_depth = await self._stream_depth(
@@ -6360,7 +6418,7 @@ class StrategyRunner:
                     self.settings.option_exit_spread_multiplier,
                     self.settings.option_exit_max_buffer_pct,
                 )
-                if closing else buffer_pct
+                if closing and fixed_buffer_pct is None else buffer_pct
             )
             return OptionPrice(
                 limit_price=option_limit_price(best, side, effective_buffer, tick=tick),
@@ -6369,17 +6427,16 @@ class StrategyRunner:
                 bid=depth.bid or None, ask=depth.ask or None, age_ms=depth.age_ms,
                 bid_quantity=depth.bid_quantity, ask_quantity=depth.ask_quantity,
             )
+        ltp_buffer_pct = self.settings.option_ltp_buffer_pct if fixed_buffer_pct is None else fixed_buffer_pct
         if use_cache:
-            if streamed := self._cached_option_stream_price(account_id, symbol, side, tick=tick):
+            if streamed := self._cached_option_stream_price(account_id, symbol, side, ltp_buffer_pct, tick=tick):
                 return streamed
         last = await self._quote(account_id, symbol)
         if last:
             return OptionPrice(
-                limit_price=option_limit_price(
-                    last, side, self.settings.option_ltp_buffer_pct, tick=tick,
-                ),
+                limit_price=option_limit_price(last, side, ltp_buffer_pct, tick=tick),
                 basis=f"last {last:g}; no depth",
-                source="rest_ltp", buffer_pct=self.settings.option_ltp_buffer_pct,
+                source="rest_ltp", buffer_pct=ltp_buffer_pct,
             )
         return None
 
@@ -6652,9 +6709,13 @@ class StrategyRunner:
                 self.settings.opening_option_exit_limit_buffer_pct if opening
                 else self.settings.option_exit_limit_buffer_pct
             )
+            manual_exit_buffer = (
+                self.settings.manual_option_exit_limit_buffer_pct
+                if closing and inst.config.deployment_key == MANUAL_TRADING_KEY else None
+            )
             self._mark_execution_stage(inst, "pricing_started")
             priced = None
-            if best_age_ms is not None and not buffered_exit:
+            if best_age_ms is not None and not buffered_exit and manual_exit_buffer is None:
                 max_age_ms = best_age_ms if limits is None else min(best_age_ms, limits.max_quote_age_ms)
                 quote_read_ns = monotonic_ns()
                 priced = await self._option_price(
@@ -6703,6 +6764,7 @@ class StrategyRunner:
                     closing=closing,
                     max_book_age_ms=limits.max_quote_age_ms if limits is not None else None,
                     stream_only=bool(limits is not None and limits.stream_only),
+                    fixed_buffer_pct=manual_exit_buffer,
                     **tick_kwargs,
                 )
             if priced is not None:
@@ -6995,11 +7057,15 @@ class StrategyRunner:
             if (not closing and inst.config.deployment_key in SIDES
                     and not self.opening_options.entry_enabled(inst.config)):
                 raise OrderError("The auto option leg was disarmed before dispatch")
-            if (not closing and (opening or (service.name == "arrow" and inst.strategy is not None
+            if (not closing and (opening or inst.config.deployment_key == MANUAL_TRADING_KEY
+                                 or (service.name == "arrow" and inst.strategy is not None
                                             and inst.strategy.inline_arrow_dispatch))
                     and (self._shutting_down or self.running.get(inst.id) is not inst)):
                 raise OrderError("The opening strategy stopped before entry dispatch" if opening
                                  else "The option strategy stopped before entry dispatch")
+            if not closing and inst.config.deployment_key == MANUAL_TRADING_KEY:
+                if (manual_side := listed_option_side(signal.symbol)) is not None:
+                    self._check_manual_option_side(inst, manual_side)
             if not closing and basket_entry is not None:
                 if not basket_entry(side, quantity):
                     raise OrderError("The EMA basket stopped or its exposure changed before entry dispatch")
@@ -7197,7 +7263,9 @@ class StrategyRunner:
             self._pending_submissions.pop(prepared_key, None)
         if early_ack is not None and early_ack.done() and order is early_ack.result() and order.broker_response_ns is None:
             self._mark_execution_stage(inst, "submission_reconciled", at_ns=order.broker_update_ns, at=order.updated_at)
-        elif not reconciled_from_socket:
+        elif not reconciled_from_socket and (
+            order.broker_response_ns is not None or inst.config.deployment_key != MANUAL_TRADING_KEY
+        ):
             self._mark_execution_stage(
                 inst,
                 "broker_response_received",
@@ -7263,6 +7331,10 @@ class StrategyRunner:
         trade_during_reconciliation = inst.strategy is not None and inst.strategy.trade_during_reconciliation
         opening_close = closing and self._opening_leg(inst, symbol)
         exit_buffer_pct = cfg.opening_option_exit_limit_buffer_pct if opening_close else cfg.option_exit_limit_buffer_pct
+        manual_exit_buffer = (
+            cfg.manual_option_exit_limit_buffer_pct
+            if closing and inst.config.deployment_key == MANUAL_TRADING_KEY else None
+        )
 
         def repricing_paused() -> bool:
             return self.running.get(inst.id) is inst and (
@@ -7288,7 +7360,8 @@ class StrategyRunner:
             cfg.option_exit_reprice_interval if closing else cfg.option_reprice_interval
         )
         limit, checks = first_limit, 0
-        next_check_delay = 0.0
+        # Let a manual at-ask limit reach the exchange before the first unfilled check.
+        next_check_delay = interval if not closing and inst.config.deployment_key == MANUAL_TRADING_KEY else 0.0
         modify_failure_delay = interval
         last_failure_resync = float("-inf")
         while True:
@@ -7328,6 +7401,7 @@ class StrategyRunner:
                 priced = await self._option_price(
                     inst.account_id, symbol, side, buffer_pct=buffer_pct,
                     use_cache=True, prefer_depth=True, closing=closing,
+                    fixed_buffer_pct=manual_exit_buffer,
                     **tick_kwargs,
                 )
                 if repricing_paused():

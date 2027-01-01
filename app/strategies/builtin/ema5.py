@@ -7,23 +7,27 @@ from app.core.db import utcnow
 from app.core.market import IST
 from app.orders.schemas import Side
 from app.strategies.backtest import ASSUMPTIONS, BacktestContext, _ticks
-from app.strategies.base import Bar, Strategy, Tick
+from app.strategies.base import MARKET_OPEN, Bar, Strategy, Tick
 from app.strategies.instruments import ARROW_FUTURE, OPTION_SYMBOL
 from app.strategies.nifty_option_replay import replay_minute_option_pair
 from app.strategies.opening_option_pairs import NIFTY_SPOT
 
 EMA_PERIOD = 5
 ENTRY_POINTS = 2.0
-TARGET_POINTS = 5.0
+TARGET_POINTS = 100.0
+STOP_POINTS = 20.0
+STOP_REASON = f"{STOP_POINTS:g}-point stop-loss"
 SQUARE_OFF = time(15, 15)
 SESSION_CLOSE = time(15, 30)
 SQUARE_OFF_REASON = f"{SQUARE_OFF:%H:%M} IST square-off"
-SQUARE_OFF_RETRY = timedelta(seconds=5)
+EXIT_RETRY = timedelta(seconds=5)
 PAPER_DISPATCH_TARGET_MS = 1.0
 REPLAY_ASSUMPTIONS = (
     f"Buy fills use EMA({EMA_PERIOD}) − {ENTRY_POINTS:g} on an intrabar touch, or the candle open if it is lower. "
     f"Take-profit fills use EMA({EMA_PERIOD}) + {TARGET_POINTS:g}. "
     "The EMA uses completed one-minute closes.",
+    f"The stop-loss is {STOP_POINTS:g} points below the entry fill. A gap below the stop fills at the lower open. "
+    "Stop fills include one adverse tick when available.",
     "Five-second candles where available, or one-minute candles otherwise, approximate the order of level touches.",
     f"Open positions exit at the first available opening price at or after {SQUARE_OFF:%H:%M} IST, "
     "or the last available close if that session's data ends early. No new entries after the cutoff.",
@@ -41,6 +45,7 @@ class Ema5(Strategy):
     default_timeframe = "1m"
     default_instrument_lot = True
     primary_symbol_only = True
+    track_primary_entry_fill = True
     clock_interval = 1.0
     backtest_note = " ".join(REPLAY_ASSUMPTIONS)
     backtest_option_symbol = NIFTY_SPOT
@@ -89,7 +94,13 @@ class Ema5(Strategy):
                 "conditions": [
                     f"Submit a sell to close when price reaches {TARGET_POINTS:g} points above the EMA({EMA_PERIOD}) "
                     "calculated from completed one-minute candles.",
-                    "No stop-loss.",
+                ],
+            },
+            {
+                "kind": "exit",
+                "title": "Stop-loss",
+                "conditions": [
+                    f"Sell when price reaches {STOP_POINTS:g} points below the average entry fill or lower.",
                 ],
             },
             {
@@ -107,7 +118,8 @@ class Ema5(Strategy):
         self._previous_price: float | None = None
         self._last_tick: datetime | None = None
         self._last_replay_candle: Candle | None = None
-        self._square_off_retry_at: datetime | None = None
+        self._exit_retry_at: datetime | None = None
+        self._stop_triggered = False
         self._armed = self.ctx.position > 0
         self._backtest = isinstance(self.ctx, BacktestContext)
         if self._backtest:
@@ -173,27 +185,46 @@ class Ema5(Strategy):
 
     async def on_clock(self, now: datetime) -> None:
         now = now.astimezone(IST)
-        if now.time() < SQUARE_OFF:
-            return
-        if self._last_tick is None or now > self._last_tick:
+        square_off = now.time() >= SQUARE_OFF
+        if square_off and (self._last_tick is None or now > self._last_tick):
             self._last_tick = now
-        if now.time() >= SESSION_CLOSE or not (self.ctx.position or self.ctx.order_pending):
+        if not MARKET_OPEN <= now.time() < SESSION_CLOSE:
             return
-        if self._square_off_retry_at is not None and now < self._square_off_retry_at:
+        if not (self.ctx.position or self.ctx.order_pending):
+            self._stop_triggered = False
+            self._exit_retry_at = None
             return
-        self._square_off_retry_at = now + SQUARE_OFF_RETRY
+        if not (square_off or self._stop_triggered):
+            return
+        if self._exit_retry_at is not None and now < self._exit_retry_at:
+            return
+        self._exit_retry_at = now + EXIT_RETRY
+        reason = SQUARE_OFF_REASON if square_off else STOP_REASON
 
         if self.ctx.order_pending:
-            await self.ctx.cancel_symbol_entry(self.ctx.symbol, SQUARE_OFF_REASON)
+            await self.ctx.cancel_symbol_entry(self.ctx.symbol, reason)
         if self.ctx.position and not self.ctx.order_pending:
-            if self.ctx.broker_name == "paper" and self.ctx.position > 0:
-                await self.ctx.submit_paper_tick(
-                    Side.SELL, SQUARE_OFF_REASON, target_ms=PAPER_DISPATCH_TARGET_MS
-                )
-            else:
-                await self.ctx.close_position(
-                    self.ctx.symbol, self.ctx.position, SQUARE_OFF_REASON, product=None
-                )
+            await self._close_live(reason)
+
+    async def _close_live(self, reason: str) -> None:
+        if self.ctx.broker_name == "paper" and self.ctx.position > 0:
+            await self.ctx.submit_paper_tick(
+                Side.SELL, reason, target_ms=PAPER_DISPATCH_TARGET_MS
+            )
+        else:
+            await self.ctx.close_position(
+                self.ctx.symbol, self.ctx.position, reason, product=None
+            )
+
+    async def _replay_stop(self, tick: Tick, opening: bool) -> bool:
+        entry = self.ctx.average_entry_price
+        if entry is None or round(entry - tick.price, 9) < STOP_POINTS:
+            return False
+        stop = entry - STOP_POINTS
+        fill = min(tick.price, stop) if opening else stop
+        self.ctx.mark(fill, tick.at)
+        await self.ctx.exit_at(fill, tick.at, STOP_REASON, observed=True)
+        return True
 
     async def on_tick(self, tick: Tick, *, opening: bool = False) -> None:
         if (
@@ -224,8 +255,21 @@ class Ema5(Strategy):
         elif ema_ready and previous is not None and previous >= ema > tick.price:
             self._armed = True
 
-        if not self._backtest and self.ctx.order_pending:
-            return
+        if self._backtest:
+            if position > 0 and await self._replay_stop(tick, opening):
+                return
+        else:
+            entry_fill = self.ctx.symbol_entry_fill(self.ctx.symbol) if position > 0 else None
+            if entry_fill is not None and round(entry_fill[0] - tick.price, 9) >= STOP_POINTS:
+                self._stop_triggered = True
+            if not position and not self.ctx.order_pending:
+                self._stop_triggered = False
+                self._exit_retry_at = None
+            if self._stop_triggered:
+                await self.on_clock(now)
+                return
+            if self.ctx.order_pending:
+                return
         if position > 0 and ema_ready and round(tick.price - ema, 9) >= TARGET_POINTS:
             reason = f"Take profit at EMA({EMA_PERIOD}) + {TARGET_POINTS:g} points"
             if self._backtest:
@@ -234,14 +278,8 @@ class Ema5(Strategy):
                 await self.ctx.exit_at(
                     target, tick.at, reason, observed=True, limit=True
                 )
-            elif self.ctx.broker_name == "paper":
-                await self.ctx.submit_paper_tick(
-                    Side.SELL, reason, target_ms=PAPER_DISPATCH_TARGET_MS
-                )
             else:
-                await self.ctx.close_position(
-                    self.ctx.symbol, position, reason, product=None
-                )
+                await self._close_live(reason)
         elif (
             position == 0
             and self._armed
@@ -259,11 +297,13 @@ class Ema5(Strategy):
                     await self.ctx.buy_at(
                         fill, tick.at, reason, observed=True, limit=True
                     )
+                    await self._replay_stop(tick, opening)
                 elif self.ctx.broker_name == "paper":
                     await self.ctx.submit_paper_tick(
                         Side.BUY, reason, target_ms=PAPER_DISPATCH_TARGET_MS
                     )
                 else:
                     await self.ctx.buy(
-                        reason=reason, submit_before=datetime.combine(now.date(), SQUARE_OFF, IST)
+                        reason=reason,
+                        submit_before=datetime.combine(now.date(), SQUARE_OFF, IST),
                     )

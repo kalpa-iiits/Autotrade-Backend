@@ -30,6 +30,7 @@ from app.core.execution_gc import execution_gc
 from app.core.instance_lock import InstanceLock, lock_path
 from app.orders.router import router as orders_router
 from app.strategies import deployments
+from app.strategies.manual_trading_router import router as manual_trading_router
 from app.strategies.router import router as strategies_router
 from app.strategies.runner import StrategyRunner
 from app.tickers.router import router as tickers_router
@@ -166,6 +167,7 @@ api.include_router(tickers_router)  # /api/accounts/{id}/ws/tickers, /api/accoun
 api.include_router(orders_router)  # /api/accounts/{id}/ws/orders, .../orders, positions, funds
 api.include_router(trades_router)  # /api/trades/...
 api.include_router(strategies_router)  # /api/strategies/...
+api.include_router(manual_trading_router)
 app.include_router(api)
 
 app.include_router(pages_router)  # HTML /login and /logout for the built-in test page

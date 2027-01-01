@@ -13,8 +13,10 @@ import json
 import logging
 import re
 import struct
+from collections.abc import Iterator
+from dataclasses import replace
 from datetime import date, datetime, time
-from time import monotonic
+from time import monotonic, monotonic_ns
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
@@ -24,6 +26,7 @@ from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from app.brokers.base import Broker, Candle, Depth, Instrument, MissingCredentials, OptionContract, OrderError, Resolution
+from app.core.db import utcnow
 from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Position, Product, Side
 
 log = logging.getLogger(__name__)
@@ -31,6 +34,7 @@ IST = ZoneInfo("Asia/Kolkata")
 KITE_WS_URL = "wss://ws.kite.trade"
 RECONNECT_DELAY = 1.0  # pause after a dropped connection before reconnecting
 VARIETY = "regular"
+LIVE_BBO_MAX_AGE = 1.0
 
 KITE_STATUS = {
     "COMPLETE": OrderStatus.FILLED,
@@ -64,24 +68,24 @@ def _product(req: PlaceOrder, exchange: str, default: str) -> str:
     return default
 
 
-def parse_ticks(frame: bytes) -> list[tuple[int, float]]:
-    """Binary tick frame -> [(instrument_token, last_price)].
-
-    Frame: 2-byte packet count, then per packet a 2-byte length and the packet. Every
-    packet mode (ltp / quote / full) starts with the token and last price as big-endian
-    int32s; prices are in paise except for currency segments.
-    """
+def _market_ticks(frame: bytes) -> Iterator[tuple[int, float, Depth | None, int | None]]:
+    """Decode Kite packets, including the first bid and offer in full-mode packets."""
     if len(frame) < 2:  # 1-byte heartbeat
-        return []
-    (count,) = struct.unpack(">H", frame[:2])
-    ticks, pos = [], 2
+        return
+    (count,) = struct.unpack_from(">H", frame)
+    pos = 2
     for _ in range(count):
-        (length,) = struct.unpack(">H", frame[pos:pos + 2])
-        packet = frame[pos + 2:pos + 2 + length]
-        pos += 2 + length
-        if len(packet) < 8:
+        if pos + 2 > len(frame):
+            break
+        (length,) = struct.unpack_from(">H", frame, pos)
+        pos += 2
+        if pos + length > len(frame):
+            break
+        packet = pos
+        pos += length
+        if length < 8:
             continue
-        token, raw_price = struct.unpack(">II", packet[:8])
+        token, raw_price = struct.unpack_from(">II", frame, packet)
         segment = token & 0xFF
         if segment == _SEGMENT["cds"]:
             divisor = 10_000_000.0
@@ -89,8 +93,23 @@ def parse_ticks(frame: bytes) -> list[tuple[int, float]]:
             divisor = 10_000.0
         else:
             divisor = 100.0
-        ticks.append((token, raw_price / divisor))
-    return ticks
+        depth = None
+        traded_epoch = None
+        if length == 184:
+            # The full packet holds five 12-byte bids followed by five 12-byte offers.
+            bid_qty, bid = struct.unpack_from(">II", frame, packet + 64)
+            ask_qty, ask = struct.unpack_from(">II", frame, packet + 124)
+            (traded_epoch,) = struct.unpack_from(">I", frame, packet + 44)
+            depth = Depth(
+                bid=bid / divisor, ask=ask / divisor, source="stream",
+                bid_quantity=bid_qty or None, ask_quantity=ask_qty or None,
+            )
+        yield token, raw_price / divisor, depth, traded_epoch or None
+
+
+def parse_ticks(frame: bytes) -> list[tuple[int, float]]:
+    """Decode prices from a Kite binary tick frame."""
+    return [(token, price) for token, price, _, _ in _market_ticks(frame)]
 
 
 def _order_from_kite(data: dict) -> Order:
@@ -150,6 +169,7 @@ class ZerodhaBroker(Broker):
         self._quote_lock = asyncio.Lock()
         self._next_quote_at = 0.0
         self._quote_cache: dict[str, dict] = {}
+        self._stream_books: dict[str, tuple[float, Depth]] = {}
 
     # ---------- lifecycle ----------
 
@@ -187,6 +207,7 @@ class ZerodhaBroker(Broker):
                     log.warning("%s; reconnecting", self.stream_error)
                 finally:
                     self._ws = None
+                    self._stream_books.clear()
                 # connect() only backs off on failed attempts, so pace reconnects after drops.
                 await asyncio.sleep(RECONNECT_DELAY)
         except InvalidStatus as e:
@@ -196,9 +217,17 @@ class ZerodhaBroker(Broker):
 
     async def _handle_frame(self, frame) -> None:
         if isinstance(frame, bytes):
-            for token, price in parse_ticks(frame):
-                if symbol := self._symbol_of.get(token):
-                    await self._emit_tick(symbol, price)
+            received_ns = monotonic_ns()
+            for token, price, depth, traded_epoch in _market_ticks(frame):
+                symbol = self._symbol_of.get(token)
+                if symbol is None or token not in self._subscribed:
+                    continue
+                if depth is not None:
+                    if depth.bid or depth.ask:
+                        self._stream_books[symbol] = (received_ns / 1_000_000_000, depth)
+                    else:
+                        self._stream_books.pop(symbol, None)
+                await self._emit_tick(symbol, price, received_ns=received_ns, traded_epoch=traded_epoch)
             return
         try:
             message = json.loads(frame)
@@ -210,9 +239,19 @@ class ZerodhaBroker(Broker):
     # ---------- market data ----------
 
     async def _send_subscribe(self, tokens: list[int]) -> None:
-        if self._ws is not None:
-            await self._ws.send(json.dumps({"a": "subscribe", "v": tokens}))
-            await self._ws.send(json.dumps({"a": "mode", "v": ["ltp", tokens]}))
+        ws = self._ws
+        if ws is None:
+            return
+        await ws.send(json.dumps({"a": "subscribe", "v": tokens}))
+        # Keep full mode on equity options so a prepared strategy retains BBO after the chart closes.
+        modes: dict[str, list[int]] = {"ltp": [], "full": []}
+        for token in tokens:
+            symbol = self._symbol_of[token]
+            full = symbol.startswith(("NFO:", "BFO:")) and symbol.endswith(("CE", "PE"))
+            modes["full" if full else "ltp"].append(token)
+        for mode, selected in modes.items():
+            if selected:
+                await ws.send(json.dumps({"a": "mode", "v": [mode, selected]}))
 
     async def _resolve(self, symbols: list[str]) -> list[int]:
         missing = [s for s in symbols if s not in self._token_of]
@@ -241,6 +280,8 @@ class ZerodhaBroker(Broker):
         tokens = [self._token_of[s] for s in symbols if self._token_of.get(s) in self._subscribed]
         if tokens:
             self._subscribed.difference_update(tokens)
+            for token in tokens:
+                self._stream_books.pop(self._symbol_of[token], None)
             if self._ws is not None:
                 await self._ws.send(json.dumps({"a": "unsubscribe", "v": tokens}))
 
@@ -376,6 +417,8 @@ class ZerodhaBroker(Broker):
         )
         try:
             order.id = str(await asyncio.to_thread(self._kite.place_order, **params))
+            order.broker_response_ns = monotonic_ns()
+            order.broker_response_at = utcnow()
         except KiteException as e:
             order.status = OrderStatus.REJECTED
             order.reason = str(e)
@@ -441,9 +484,20 @@ class ZerodhaBroker(Broker):
                 for r in rows]
 
 
+    def stream_depth_snapshot(self, symbol: str, *, max_age: float | None = None) -> Depth | None:
+        if book := self._stream_books.get(symbol):
+            observed, depth = book
+            age = monotonic() - observed
+            limit = LIVE_BBO_MAX_AGE if max_age is None else min(LIVE_BBO_MAX_AGE, max_age)
+            if 0 <= age <= limit:
+                return replace(depth, age_ms=age * 1000)
+        return None
+
     async def get_depth(
         self, symbol: str, *, stream_max_age: float | None = None,
     ) -> Depth | None:
+        if depth := self.stream_depth_snapshot(symbol, max_age=stream_max_age):
+            return depth
         depth = ((await self.get_quote_snapshots([symbol], refresh=True)).get(symbol) or {}).get("depth")
         if not depth:
             return None

@@ -23,7 +23,7 @@ _adapter = TypeAdapter(OrderMessage)
 async def orders_socket(ws: WebSocket, account_id: int):
     runtime = ws.app.state.accounts.get(account_id)
 
-    async def handle(msg: PlaceOrder | CancelOrder | OrderQuery) -> dict:
+    async def handle(msg: PlaceOrder | CancelOrder | OrderQuery, _received_ns: int) -> dict:
         service = runtime.service
         broker = service.require()
         if isinstance(msg, PlaceOrder):

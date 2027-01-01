@@ -17,6 +17,7 @@ from app.main import app
 from app.orders.schemas import Order, OrderStatus, OrderType, PlaceOrder, Position, Product, Side
 from app.strategies import deployments
 from app.strategies.base import Bar, BarBuilder, Strategy, Tick
+from app.strategies.builtin.ema5 import TARGET_POINTS as EMA5_TARGET
 from app.strategies.builtin.sma_crossover import SmaCrossover
 from app.strategies.deployment import Deployment
 from app.strategies.models import StrategySignal
@@ -367,25 +368,32 @@ def test_ema5_requires_first_cross_and_trades_at_the_current_ema_offsets(deploy,
     run(client, send, 98.0, 3, 98.25)
     assert [order.side for order in broker.orders.values()] == [Side.BUY]
     run(client, send, 80.0, 4)
-    run(client, send, 104.99, 5)
+    run(client, send, 100 + EMA5_TARGET - 0.01, 5)
     assert len(broker.orders) == 1
 
     stopped = client.post(f"/api/strategies/{row['id']}/stop", headers=AUTH)
     assert stopped.status_code == 200, stopped.text
     start_strategy(client, deployment.key)
-    run(client, send, 105.0, 6)
+    run(client, send, 100 + EMA5_TARGET, 6)
     assert [order.side for order in broker.orders.values()] == [Side.BUY, Side.SELL]
     run(client, send, 98.0, 7)
     run(client, send, 94.0, 8)
     assert [order.side for order in broker.orders.values()] == [Side.BUY, Side.SELL, Side.BUY]
 
-    run(client, send, 102.99, 60)  # The completed close at 94 moves the EMA from 100 to 98.
+    run(client, send, 98 + EMA5_TARGET - 0.01, 60)  # The completed close at 94 moves the EMA from 100 to 98.
     assert len(broker.orders) == 3
-    run(client, send, 103.0, 61)
+    run(client, send, 98 + EMA5_TARGET, 61)
     assert [order.side for order in broker.orders.values()] == [Side.BUY, Side.SELL, Side.BUY, Side.SELL]
-    run(client, send, 94.0, 120)  # Opens below the updated entry level.
+    run(client, send, 93.0, 120, 94.0)  # The broker fills one point above the opening tick.
     assert [order.side for order in broker.orders.values()] == [Side.BUY, Side.SELL, Side.BUY, Side.SELL, Side.BUY]
     assert broker.positions[symbol].avg_price == 94
+    run(client, send, 74.01, 121)
+    assert len(broker.orders) == 5
+    run(client, send, 74.0, 122)
+    assert len(broker.orders) == 6 and symbol not in broker.positions
+    assert any(item["reason"] == "20-point stop-loss" for item in signals(client, row["id"]))
+    run(client, send, 94, 123)
+    assert len(broker.orders) == 7
 
     async def check_clock(at):
         running = next(iter(runner.running.values()))
@@ -394,12 +402,12 @@ def test_ema5_requires_first_cross_and_trades_at_the_current_ema_offsets(deploy,
 
     cutoff = start.replace(hour=15, minute=15)
     run(client, check_clock, cutoff - timedelta(seconds=1))
-    assert len(broker.orders) == 5
+    assert len(broker.orders) == 7
     run(client, check_clock, cutoff)  # The square-off needs no new price tick.
     assert [order.side for order in broker.orders.values()][-1] == Side.SELL
-    assert len(broker.orders) == 6
+    assert len(broker.orders) == 8
     run(client, send, 90, int((cutoff - start).total_seconds()) + 1)
-    assert len(broker.orders) == 6
+    assert len(broker.orders) == 8
     assert any(item["reason"] == "15:15 IST square-off" for item in signals(client, row["id"]))
     rest_depth.assert_not_awaited()
     recorded = signals(client, row["id"])
