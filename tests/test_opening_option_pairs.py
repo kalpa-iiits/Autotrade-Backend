@@ -563,8 +563,12 @@ def test_auto_basket_reverses_and_halts_at_combined_target(client, monkeypatch, 
     service = runtime(client).service
     broker = service.broker
     now = [SELECTION]
-    for module in (db, opening, runner_module, broker_service):
+    for module in (db, opening, runner_module, broker_service, ema_live):
         monkeypatch.setattr(module, "utcnow", lambda: now[0])
+    # Replay time advances with the injected ticks, independently of CI scheduling delays.
+    receipt = monotonic_ns()
+    for module in (runner_module, broker_service, ema_live):
+        monkeypatch.setattr(module, "monotonic_ns", lambda: receipt)
     monkeypatch.setattr(service, "name", broker_name)
     monkeypatch.setattr(service._orders_limit, "acquire", AsyncMock())
     call, put = option(24_200, "CE"), option(24_500, "PE")
@@ -599,12 +603,14 @@ def test_auto_basket_reverses_and_halts_at_combined_target(client, monkeypatch, 
     assert ce.strategy.basket is pe.strategy.basket
 
     async def tick(offset, ce_price, pe_price):
+        nonlocal receipt
         now[0] = SELECTION.replace(minute=20, second=0) + timedelta(seconds=offset)
+        receipt = monotonic_ns()
         for inst, price in ((ce, ce_price), (pe, pe_price)):
             price = 100 + direction * (price - 100)
             await prime_ema(inst.strategy, now[0])
             broker.prices[inst.symbol] = price
-            await runner.on_tick(ACCOUNT, inst.symbol, price, at=now[0], received_ns=monotonic_ns(),
+            await runner.on_tick(ACCOUNT, inst.symbol, price, at=now[0], received_ns=receipt,
                                  traded_epoch=int(now[0].timestamp()))
         await asyncio.gather(ce.ticks.join(), pe.ticks.join())
         for inst in (ce, pe):

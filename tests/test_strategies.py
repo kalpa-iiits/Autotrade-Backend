@@ -2680,7 +2680,17 @@ def test_cancelled_placement_caller_still_owns_late_shielded_broker_result(optio
     broker = runtime(quiet).service.broker
     started = asyncio.Event()
     release = asyncio.Event()
+    recorded_fill = asyncio.Event()
     placements = []
+    publish = runner.accounts.publish
+
+    async def observe_signal(account_id, message):
+        await publish(account_id, message)
+        signal = message.get("signal", {})
+        if signal.get("order_id") == "shielded-fill-after-caller-cancel" and signal.get("outcome") == "placed":
+            recorded_fill.set()
+
+    monkeypatch.setattr(runner.accounts, "publish", observe_signal)
 
     async def delayed_fill(req):
         placements.append(req.client_order_id)
@@ -2716,7 +2726,8 @@ def test_cancelled_placement_caller_still_owns_late_shielded_broker_result(optio
         assert pending.submission_unknown is True
         assert running.unknown_submission_ids == {placements[0]}
         release.set()
-        await asyncio.sleep(0.15)
+        await asyncio.wait_for(recorded_fill.wait(), timeout=5)
+        await runner.drain()
 
     run(quiet, cancel_caller_not_send)
 
