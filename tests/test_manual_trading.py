@@ -165,6 +165,8 @@ def test_zerodha_manual_trading_uses_kite_depth_for_buy_and_protection(client, m
     config = prepared.json()
     runner = client.app.state.strategy_runner
     monkeypatch.setattr(runner.settings, "option_exit_max_buffer_pct", 8.0)
+    # Keep the single replayed WebSocket book fresh through the exit repricer's next check.
+    monkeypatch.setattr(runner.settings, "option_exit_stream_bbo_max_age", 2.0)
     inst = runner.running[config["instance_id"]]
     run(client, until, lambda: connect.ws is not None and {"a": "mode", "v": ["full", [token]]} in connect.ws.sent)
 
